@@ -82,12 +82,12 @@ except ImportError:
         def estimate(self, *args, **kwargs): return 0.5
 
 import pyroomacoustics as pra
-from pedalboard import Convolution, Pedalboard
+from pedalboard import Convolution, Pedalboard, Gain
 
 # --- PySide6 Imports ---
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QPushButton, QLabel, QLineEdit, QFileDialog, QSlider, QCheckBox, QGridLayout, QTabWidget,
+    QPushButton, QLabel, QLineEdit, QFileDialog, QSlider, QCheckBox, QGridLayout, QTabWidget, QSizePolicy,
     QProgressBar, QTextEdit, QGroupBox, QScrollArea, QComboBox, QListWidget, 
     QListWidgetItem, QMessageBox, QSplitter
 )
@@ -585,6 +585,7 @@ def extract_speaker_times(rttm_file, target_speaker):
 
 # --- WaveformWidget (QPainter version, from previous diff) ---
 class WaveformWidget(QWidget): 
+    markerClicked = Signal(float, float) # Emit start_sec, end_sec of a clicked visual marker
 
     clickedPosition = Signal(float) 
     selectionFinalized = Signal(float, float)
@@ -744,6 +745,20 @@ class WaveformWidget(QWidget):
                     self.update()
                     return  # Consume event
 
+            # Check if clicking on a visual marker
+            # This check should happen BEFORE starting a new selection or general seek,
+            # if marker click is meant to be a distinct action.
+            clicked_on_marker = False
+            for i, (m_start_s, m_end_s, _) in enumerate(self.visual_markers):
+                marker_x_start = self._time_to_x(m_start_s)
+                marker_x_end = self._time_to_x(m_end_s)
+                if marker_x_start <= event.pos().x() <= marker_x_end:
+                    self.markerClicked.emit(m_start_s, m_end_s)
+                    clicked_on_marker = True
+                    # If a marker is clicked, we might not want to immediately start a new selection
+                    # or seek, depending on desired UX. For now, we let it proceed.
+                    break 
+
             # If not dragging cursor, proceed with normal click (seek and/or start selection)
             self.clickedPosition.emit(time_sec)
             self.is_selecting = True # Start selection process
@@ -862,8 +877,6 @@ class MainWindow(QMainWindow):
         self.player.positionChanged.connect(self._update_waveform_cursor_on_play)
         self.player.playbackStateChanged.connect(self._on_playback_state_changed)
         
-        self.current_worker = None
-
         self._init_ui()
         self._connect_signals()
 
@@ -872,12 +885,21 @@ class MainWindow(QMainWindow):
         self.hf_token = HUGGING_FACE_TOKEN_PLACEHOLDER 
         self.hf_token_edit.setText(self.hf_token) 
         self.clearvoice_se_model_name = 'MossFormer2_SE_48K' # Default SE model
-        self.swapped_audio_waveform_widget.hide() 
+        self.swapped_audio_waveform_widget.hide()
+        self.current_worker = None # Explicitly initialize after UI setup
 
     def _init_ui(self):
+        # --- Top Row Container for Height Adjustment ---
+        top_row_container = QWidget()
+        # Estimate current height or set a fixed one. Let's try 220px for a +30px feel.
+        # Original might be around 150-190px depending on font and spacing.
+        # Minimum height of input files group + config group + margins.
+        # An input file row is (LineEdit + Button) ~30-35px. 3 rows = ~100px. Groupbox title ~20px. Total ~120px.
+        # Config group has multiple elements, let's say ~120-150px. Tab bar itself.
+        top_row_container.setMinimumHeight(210) # Increased height for the top row
+        top_row_layout = QHBoxLayout(top_row_container)
         # ... (UI setup as before, ensuring WaveformWidget(self) is used) ...
         # --- Top Row: File Inputs & Room/HF Token ---
-        top_row_layout = QHBoxLayout()
         
         # --- Left Pane for Top Row (Input Files & Global Config) ---
         left_top_pane_widget = QWidget()
@@ -953,9 +975,10 @@ class MainWindow(QMainWindow):
 
         config_layout.addLayout(hf_scene_layout) # Keep adding to config_layout
         config_group.setLayout(config_layout) # Set layout for the group
-        top_row_layout.addWidget(left_top_pane_widget, 1) 
-        
-        self.main_layout.addLayout(top_row_layout)
+        config_group.setCheckable(True) # Make it collapsible
+        config_group.setChecked(False)  # Start collapsed
+
+        top_row_layout.addWidget(left_top_pane_widget, 0) # Stretch factor 0 for left_top_pane
         
         # --- VC Parameters Scroll Area (moved to top row, right side) ---
         vc_params_scroll_area = QScrollArea()
@@ -1104,17 +1127,21 @@ class MainWindow(QMainWindow):
         self.settings_tab_widget.addTab(scene_detection_tab, "Scene Detection")
 
         vc_params_scroll_area.setWidget(self.settings_tab_widget) # Set TabWidget to ScrollArea
-        top_row_layout.addWidget(vc_params_scroll_area, 1) # Add to top row
+        top_row_layout.addWidget(vc_params_scroll_area, 1) # Add to top row, stretch factor 1 for settings
 
+        self.main_layout.addWidget(top_row_container) # Add the sized top_row_container
+        
+        # --- Middle Area: Tab Widget for Steps ---
+        self.step_tab_widget = QTabWidget()
+        
+        # --- Row 1: Source Audio & VC Marking ---
+        row1_widget = QWidget()
+        row1_layout = QHBoxLayout(row1_widget)
 
-        # --- Main Splitter (Left: Source, Right: Swapped/RIR) ---
-        main_splitter = QSplitter(Qt.Horizontal)
-
-        # --- Source Audio Pane (Left side of Splitter) ---
+        # Row 1 - Left: Source Audio Pane
         source_audio_pane = QWidget()
         source_audio_layout = QVBoxLayout(source_audio_pane)
         source_audio_pane.setMinimumWidth(200)
-
         source_waveform_group = QGroupBox("Source Audio (Voice Conversion Marking)")
         source_waveform_layout = QVBoxLayout()
         self.source_waveform_widget = WaveformWidget(self) 
@@ -1130,44 +1157,69 @@ class MainWindow(QMainWindow):
         audio_ctrl_layout.addWidget(self.pause_source_button)
         audio_ctrl_layout.addWidget(self.stop_source_button)
         source_audio_layout.addLayout(audio_ctrl_layout)
+        row1_layout.addWidget(source_audio_pane, 1) # Stretch factor 1
 
-        marker_controls_group = QGroupBox("Time Markers / Speaker Diarization")
-        marker_controls_layout = QVBoxLayout()
+        # Row 1 - Right: Time Markers / Speaker Diarization
+        source_controls_group = QGroupBox("Time Markers / Speaker Diarization")
+        source_controls_main_layout = QVBoxLayout(source_controls_group) # Main layout for the group
 
-        add_apply_marker_buttons_layout = QHBoxLayout() 
+        self.source_controls_tab_widget = QTabWidget()
+
+        # --- Tab 1: Manual Marking ---
+        manual_marking_tab = QWidget()
+        manual_marking_layout = QVBoxLayout(manual_marking_tab)
+
         self.mark_full_audio_button = QPushButton("Mark Full Audio for swap")
         self.mark_full_audio_button.setToolTip("Clears existing markers and adds a single marker spanning the entire source audio duration.")
-        add_apply_marker_buttons_layout.addWidget(self.mark_full_audio_button)
+        manual_marking_layout.addWidget(self.mark_full_audio_button)
 
-        speaker_diar_layout = QHBoxLayout()
-        self.detect_speakers_button = QPushButton("Detect Speakers")
-        if not PYANNOTE_AVAILABLE:
-            self.detect_speakers_button.setEnabled(False)
-            self.detect_speakers_button.setToolTip("pyannote.audio not installed")
-        speaker_diar_layout.addWidget(self.detect_speakers_button)
-        self.speaker_list_combo = QComboBox()
-        self.speaker_list_combo.setPlaceholderText("Detected Speakers")
-        speaker_diar_layout.addWidget(self.speaker_list_combo)
-        marker_controls_layout.addLayout(speaker_diar_layout)
-
-        self.apply_speaker_markers_button = QPushButton("Apply Speaker Markers")
-        add_apply_marker_buttons_layout.addWidget(self.apply_speaker_markers_button)
-        marker_controls_layout.addLayout(add_apply_marker_buttons_layout)
-        marker_controls_layout.addWidget(QLabel("Current Time Markers (Start - End seconds):"))
+        manual_marking_layout.addWidget(QLabel("Current Time Markers (Start - End seconds):"))
         self.source_marker_list_widget = QListWidget()
-        self.source_marker_list_widget.setSelectionMode(QListWidget.ExtendedSelection) 
-        marker_controls_layout.addWidget(self.source_marker_list_widget)
+        self.source_marker_list_widget.setSelectionMode(QListWidget.ExtendedSelection)
+        manual_marking_layout.addWidget(self.source_marker_list_widget, 1) # Stretch list
+
         marker_buttons_layout = QHBoxLayout()
         self.remove_selected_source_markers_button = QPushButton("Remove Selection Markers")
         self.clear_source_markers_button = QPushButton("Clear All Markers")
         marker_buttons_layout.addWidget(self.remove_selected_source_markers_button)
         marker_buttons_layout.addWidget(self.clear_source_markers_button)
-        marker_controls_layout.addLayout(marker_buttons_layout)
-        marker_controls_group.setLayout(marker_controls_layout)
-        source_audio_layout.addWidget(marker_controls_group, stretch=1)
-        main_splitter.addWidget(source_audio_pane)
+        manual_marking_layout.addLayout(marker_buttons_layout)
+        self.source_controls_tab_widget.addTab(manual_marking_tab, "Manual Marking")
 
-        # --- Swapped Audio Pane (Right side of Splitter) ---
+        # --- Tab 2: Speaker Diarization ---
+        speaker_diarization_tab = QWidget()
+        speaker_diarization_layout = QVBoxLayout(speaker_diarization_tab)
+
+        self.detect_speakers_button = QPushButton("Detect Speakers")
+        if not PYANNOTE_AVAILABLE:
+            self.detect_speakers_button.setEnabled(False)
+            self.detect_speakers_button.setToolTip("pyannote.audio not installed")
+        speaker_diarization_layout.addWidget(self.detect_speakers_button)
+
+        self.speaker_list_combo = QComboBox()
+        self.speaker_list_combo.setPlaceholderText("Detected Speakers")
+        speaker_diarization_layout.addWidget(self.speaker_list_combo)
+
+        self.apply_speaker_markers_button = QPushButton("Apply Speaker Markers")
+        speaker_diarization_layout.addWidget(self.apply_speaker_markers_button)
+        speaker_diarization_layout.addStretch(1)
+        self.source_controls_tab_widget.addTab(speaker_diarization_tab, "Speaker Diarization")
+
+        source_controls_main_layout.addWidget(self.source_controls_tab_widget)
+
+        self.swap_voice_button = QPushButton("Swap Voice") # Create button instance here
+        self.swap_voice_button.setToolTip("Process Marked Segments for Voice Conversion")
+        self.swap_voice_button.setStyleSheet("QPushButton { background-color: #2196F3; color: white; padding: 5px; border-radius: 4px; }")
+        source_controls_main_layout.addWidget(self.swap_voice_button)
+
+        row1_layout.addWidget(source_controls_group, 1) # Stretch factor 1
+        self.step_tab_widget.addTab(row1_widget, "1. Mark Swap Sections")
+
+        # --- Row 2: Swapped Audio & RIR Configuration ---
+        row2_widget = QWidget()
+        row2_layout = QHBoxLayout(row2_widget)
+
+        # Row 2 - Left: Swapped Audio Pane
         swapped_audio_pane = QWidget()
         swapped_audio_layout = QVBoxLayout(swapped_audio_pane)
         swapped_audio_pane.setMinimumWidth(200) # Consistent minimum width
@@ -1185,10 +1237,13 @@ class MainWindow(QMainWindow):
         swapped_audio_ctrl_layout.addWidget(self.pause_swapped_button)
         swapped_audio_ctrl_layout.addWidget(self.stop_swapped_button)
         swapped_audio_layout.addLayout(swapped_audio_ctrl_layout)
+        row2_layout.addWidget(swapped_audio_pane, 1) # Stretch factor 1
 
-        rir_marker_group = QGroupBox("RIR Configuration Mode") 
-        rir_marker_layout = QVBoxLayout()
-        
+        # Row 2 - Right: RIR Configuration Mode
+        rir_config_group = QGroupBox("RIR Configuration Mode")
+        rir_config_main_layout = QVBoxLayout(rir_config_group) # Main layout for the group
+
+        # Speech2RIR Global Checkbox (remains at the top)
         self.use_speech2rir_checkbox = QCheckBox("Auto RIR from Source (Speech2RIR) - static environment")
         self.use_speech2rir_checkbox.setToolTip(
             "If checked, RIR will be estimated from the original video's audio and applied globally.\n"
@@ -1203,11 +1258,23 @@ class MainWindow(QMainWindow):
              self.use_speech2rir_checkbox.setText("Auto RIR from Source (Speech2RIR)- static environment")
              
         self.use_speech2rir_checkbox.setChecked(False) 
-        rir_marker_layout.addWidget(self.use_speech2rir_checkbox)
-        
-        self.manual_rir_group = QGroupBox("Manual/Simulated RIR Markers")
-        manual_rir_layout = QVBoxLayout()
+        rir_config_main_layout.addWidget(self.use_speech2rir_checkbox)
 
+        self.rir_config_tab_widget = QTabWidget()
+
+        # --- Tab 1: Manual & Auto-Segmented RIR ---
+        # This tab was previously self.manual_rir_group
+        manual_auto_rir_tab = QWidget()
+        # manual_rir_layout will be the layout for this tab
+        manual_rir_layout = QVBoxLayout()
+        manual_auto_rir_tab.setLayout(manual_rir_layout) # Set layout for the tab early
+
+        # --- Collapsible Group: Auto-Segmentation Settings ---
+        auto_segment_group = QGroupBox("Auto-Segmentation Settings")
+        auto_segment_group.setCheckable(True)
+        auto_segment_group.setChecked(False) # Start collapsed
+        auto_segment_layout = QVBoxLayout(auto_segment_group)
+        
         auto_rir_config_layout = QHBoxLayout()
         auto_rir_config_layout.addWidget(QLabel("Auto Speech2RIR Segment (s):"))
         self.auto_rir_segment_duration_edit = QLineEdit(str(self.auto_rir_segment_duration_sec))
@@ -1216,27 +1283,32 @@ class MainWindow(QMainWindow):
         double_validator.setNotation(QDoubleValidator.StandardNotation)
         self.auto_rir_segment_duration_edit.setValidator(double_validator)
         auto_rir_config_layout.addWidget(self.auto_rir_segment_duration_edit)
-        manual_rir_layout.addLayout(auto_rir_config_layout)
+        auto_segment_layout.addLayout(auto_rir_config_layout)
         
         # --- Moved Detect Scene Cuts Button Here ---
         self.detect_scene_cuts_button = QPushButton("Detect Scene Changes in Video")
         if not SCENEDETECT_AVAILABLE:
             self.detect_scene_cuts_button.setEnabled(False)
             self.detect_scene_cuts_button.setToolTip("PySceneDetect library not installed.")
-        manual_rir_layout.addWidget(self.detect_scene_cuts_button) # Add it before Auto RIR button
+        auto_segment_layout.addWidget(self.detect_scene_cuts_button)
 
         gen_auto_rir_scene_layout = QHBoxLayout()
         self.generate_auto_rir_markers_button = QPushButton("Auto Generate RIR Markers (Speech2RIR/segment)")
         self.generate_auto_rir_markers_button.setToolTip("Automatically segment original source audio and estimate an RIR for each segment using Speech2RIR.\nThese RIRs are then applied to the corresponding segments of the swapped audio.")
         gen_auto_rir_scene_layout.addWidget(self.generate_auto_rir_markers_button)
-        
         self.use_scene_cuts_for_auto_rir_checkbox = QCheckBox("Use detected scene changes for Auto RIR") # Simplified
         self.use_scene_cuts_for_auto_rir_checkbox.setToolTip("If scene cuts are detected and this is checked, Auto RIR will use scenes as segments.")
         self.use_scene_cuts_for_auto_rir_checkbox.setEnabled(False) 
         gen_auto_rir_scene_layout.addWidget(self.use_scene_cuts_for_auto_rir_checkbox)
-        manual_rir_layout.addLayout(gen_auto_rir_scene_layout)
+        auto_segment_layout.addLayout(gen_auto_rir_scene_layout)
+        manual_rir_layout.addWidget(auto_segment_group)
 
-
+        # --- Collapsible Group: Manual RIR Marker Settings ---
+        manual_marker_group = QGroupBox("Manual RIR Marker Settings")
+        manual_marker_group.setCheckable(True)
+        manual_marker_group.setChecked(False) # Start collapsed
+        manual_marker_layout = QVBoxLayout(manual_marker_group)
+        
         add_rir_rt60_layout = QHBoxLayout()
         self.add_rir_marker_button = QPushButton("Add RIR Marker for Selection")
         add_rir_rt60_layout.addWidget(self.add_rir_marker_button)
@@ -1244,57 +1316,149 @@ class MainWindow(QMainWindow):
         self.use_estimated_rt60_checkbox.setToolTip("Use Estimated BlindRT60 value for RIR markers")
         self.use_estimated_rt60_checkbox.setChecked(False) 
         add_rir_rt60_layout.addWidget(self.use_estimated_rt60_checkbox)
-        manual_rir_layout.addLayout(add_rir_rt60_layout)
+        manual_marker_layout.addLayout(add_rir_rt60_layout)
 
         rir_param_layout = QHBoxLayout()
         rir_param_layout.addWidget(QLabel("Target RT60 (s) for new RIR marker:"))
         self.rir_target_rt60_edit = QLineEdit("0.5") 
         self.rir_target_rt60_edit.setPlaceholderText("e.g., 0.5")
         rir_param_layout.addWidget(self.rir_target_rt60_edit)
-        manual_rir_layout.addLayout(rir_param_layout)
+        manual_marker_layout.addLayout(rir_param_layout)
+        manual_rir_layout.addWidget(manual_marker_group)
+
+        # --- RIR Marker List (remains directly in the tab layout) ---
         manual_rir_layout.addWidget(QLabel("Current RIR Markers (Start - End, Params):"))
         self.rir_marker_list_widget = QListWidget()
-        manual_rir_layout.addWidget(self.rir_marker_list_widget)
+        manual_rir_layout.addWidget(self.rir_marker_list_widget, 1) # Add stretch here
         rir_buttons_layout = QHBoxLayout()
         self.remove_selected_rir_markers_button = QPushButton("Remove Selected RIR Markers")
         self.clear_rir_markers_button = QPushButton("Clear All RIR Markers")
         rir_buttons_layout.addWidget(self.remove_selected_rir_markers_button)
         rir_buttons_layout.addWidget(self.clear_rir_markers_button)
         manual_rir_layout.addLayout(rir_buttons_layout)
-        self.manual_rir_group.setLayout(manual_rir_layout)
-        rir_marker_layout.addWidget(self.manual_rir_group)
+        self.rir_config_tab_widget.addTab(manual_auto_rir_tab, "Manual & Auto-Segmented RIR")
 
-        self.s2r_mix_layout = QHBoxLayout()
-        self.s2r_mix_label = QLabel("Speech2RIR Dry/Wet Mix (Wet %):")
+        # --- Tab 2: Global Speech2RIR Settings ---
+        global_s2r_tab = QWidget()
+        global_s2r_layout = QVBoxLayout(global_s2r_tab)
+        
+        self.s2r_mix_layout = QHBoxLayout() # Keep this as QHBoxLayout
+        self.s2r_mix_label = QLabel("Speech2RIR Dry/Wet Mix (Wet %):") # This label is part of s2r_mix_layout
         self.s2r_mix_slider = QSlider(Qt.Horizontal)
         self.s2r_mix_slider.setRange(0, 100); self.s2r_mix_slider.setValue(30) 
         self.s2r_mix_value_label = QLabel("30%")
         self.s2r_mix_layout.addWidget(self.s2r_mix_label)
         self.s2r_mix_layout.addWidget(self.s2r_mix_slider)
         self.s2r_mix_layout.addWidget(self.s2r_mix_value_label)
-        rir_marker_layout.addLayout(self.s2r_mix_layout)
+        global_s2r_layout.addLayout(self.s2r_mix_layout)
+        global_s2r_layout.addWidget(QLabel("Note: When 'Auto RIR from Source' is checked,\n RIR is estimated globally and applied with this mix."))
+        global_s2r_layout.addStretch(1)
+        global_s2r_tab.setLayout(global_s2r_layout)
+        self.rir_config_tab_widget.addTab(global_s2r_tab, "Global Speech2RIR")
+
+        rir_config_main_layout.addWidget(self.rir_config_tab_widget)
+
+        # New button for generating full preview based on Row 2 RIR settings
+        self.generate_full_preview_button = QPushButton("Apply RIRs for Final mix")
+        self.generate_full_preview_button.setToolTip(
+            "Generates an audio preview using the current RIR markers or global Speech2RIR settings from this section."
+        )
+        rir_config_main_layout.addWidget(self.generate_full_preview_button)
+
+        row2_layout.addWidget(rir_config_group, 1) # Stretch factor 1
+        self.step_tab_widget.addTab(row2_widget, "2. Apply RIR Values")
+
+        # --- Row 3: Final Mix Preview & RIR Adjustment ---
+        self.final_mix_rir_settings = [] # For storing adjusted RIRs for final mix
+        row3_widget = QWidget()
+        row3_layout = QHBoxLayout(row3_widget)
+
+        # Row 3 - Left: Final Mix Waveform Pane
+        final_mix_waveform_pane = QWidget()
+        final_mix_waveform_layout = QVBoxLayout(final_mix_waveform_pane)
+        final_mix_waveform_group = QGroupBox("Final Mix Preview (with RIR adjustments)")
+        final_mix_waveform_group_layout = QVBoxLayout(final_mix_waveform_group)
+        self.final_mix_waveform_widget = WaveformWidget(self)
+        self.final_mix_waveform_widget.hide() # Initially hidden
+        final_mix_waveform_group_layout.addWidget(self.final_mix_waveform_widget, 1)
         
-        rir_marker_group.setLayout(rir_marker_layout)
-        swapped_audio_layout.addWidget(rir_marker_group, stretch=1)
-        main_splitter.addWidget(swapped_audio_pane)
+        final_mix_audio_ctrl_layout = QHBoxLayout()
+        self.play_final_mix_button = QPushButton("Play Preview Mix")
+        self.pause_final_mix_button = QPushButton("Pause Preview Mix")
+        self.stop_final_mix_button = QPushButton("Stop Preview Mix")
+        final_mix_audio_ctrl_layout.addWidget(self.play_final_mix_button)
+        final_mix_audio_ctrl_layout.addWidget(self.pause_final_mix_button)
+        final_mix_audio_ctrl_layout.addWidget(self.stop_final_mix_button)
+        final_mix_waveform_group_layout.addLayout(final_mix_audio_ctrl_layout)
+        final_mix_waveform_layout.addWidget(final_mix_waveform_group)
+        row3_layout.addWidget(final_mix_waveform_pane, 1)
+
+        # Row 3 - Right: RIR Adjustment Controls
+        final_mix_controls_group = QGroupBox("RIR Adjustments for Final Mix")
+        final_mix_controls_layout = QGridLayout(final_mix_controls_group) # Use QGridLayout
+        self.final_mix_segment_list = QListWidget() # To show segments for adjustment
+        self.final_mix_segment_list.itemSelectionChanged.connect(self._on_final_mix_segment_selected) # Keep this
+
+        final_mix_controls_layout.addWidget(QLabel("Segments for Effect Adjustment:"), 0, 0, 1, 2) # Span 2 columns
+        final_mix_controls_layout.addWidget(self.final_mix_segment_list, 1, 0, 1, 2) 
+
+        # --- Effect Parameters Tab Widget ---
+        self.effects_settings_tab_widget = QTabWidget()
+
+        # --- Tab 1: Basic RIR & Volume ---
+        basic_effects_tab = QWidget()
+        basic_effects_layout = QGridLayout(basic_effects_tab)
+
+        basic_effects_layout.addWidget(QLabel("Simulated RT60 (s):"), 0, 0)
+        self.final_mix_rt60_edit = QLineEdit("0.5")
+        basic_effects_layout.addWidget(self.final_mix_rt60_edit, 0, 1)
+        basic_effects_layout.addWidget(QLabel("Sim. Room Dim (X,Y,Z m):"), 1, 0)
+        self.final_mix_room_dim_edit = QLineEdit("6,4,2.8") # Default
+        basic_effects_layout.addWidget(self.final_mix_room_dim_edit, 1, 1)
+        basic_effects_layout.addWidget(QLabel("Volume (dB):"), 2, 0)
+        self.final_mix_volume_edit = QLineEdit("0.0")
+        basic_effects_layout.addWidget(self.final_mix_volume_edit, 2, 1)
+        basic_effects_layout.setRowStretch(3, 1) # Add stretch
+        self.effects_settings_tab_widget.addTab(basic_effects_tab, "RIR & Volume")
+
+        # --- Tab 2: Gain Effect ---
+        gain_effect_tab = QWidget()
+        gain_effect_layout = QGridLayout(gain_effect_tab)
+        self.final_fx_gain_enable_checkbox = QCheckBox("Enable Gain")
+        gain_effect_layout.addWidget(self.final_fx_gain_enable_checkbox, 0, 0, 1, 2)
+        gain_effect_layout.addWidget(QLabel("Gain Amount (dB):"), 1, 0)
+        self.final_fx_gain_slider = QSlider(Qt.Horizontal)
+        self.final_fx_gain_slider.setRange(-24, 24); self.final_fx_gain_slider.setValue(0)
+        self.final_fx_gain_label = QLabel("0 dB")
+        gain_effect_layout.addWidget(self.final_fx_gain_slider, 1, 1)
+        gain_effect_layout.addWidget(self.final_fx_gain_label, 1, 2)
+        gain_effect_layout.setRowStretch(2,1)
+        self.effects_settings_tab_widget.addTab(gain_effect_tab, "Gain")
         
-        main_splitter.setSizes([1, 1]) # Request equal initial sizes
-        self.main_layout.addWidget(main_splitter, stretch=1)
+        # --- Add more effect tabs here (Compressor, EQ, Reverb etc.) ---
+        # Example:
+        # reverb_effect_tab = QWidget()
+        # ... setup layout and controls for pedalboard.Reverb ...
+        # self.effects_settings_tab_widget.addTab(reverb_effect_tab, "Reverb")
+
+        final_mix_controls_layout.addWidget(self.effects_settings_tab_widget, 2, 0, 1, 2) # Span 2 columns
+
+        self.apply_segment_effects_button = QPushButton("Apply & Preview Segment Effects")
+        final_mix_controls_layout.addWidget(self.apply_segment_effects_button, 3, 0, 1, 2) # Adjusted row
+
+        self.final_process_button = QPushButton("Final Process") # Create button instance here
+        self.final_process_button.setToolTip("Apply RIR & Create Final Video using adjustments from this section.")
+        self.final_process_button.setStyleSheet("QPushButton { background-color: #4CAF50; color: white; padding: 5px; border-radius: 4px; font-weight: bold; }")
+        final_mix_controls_layout.addWidget(self.final_process_button, 5, 0, 1, 2)
+        final_mix_controls_layout.setRowStretch(1, 1) # Segment list stretches
+        row3_layout.addWidget(final_mix_controls_group, 1)
+        self.step_tab_widget.addTab(row3_widget, "3. Final Mix and Preview")
 
         # --- Bottom Section: Processing & Status ---
         bottom_section_layout = QHBoxLayout()
         process_status_group = QGroupBox("Processing Controls & Status")
         process_status_layout = QVBoxLayout()
-        process_buttons_layout = QHBoxLayout()
-        self.swap_voice_button = QPushButton("Swap Voice")
-        self.swap_voice_button.setToolTip("Process Marked Segments for Voice Conversion")
-        self.swap_voice_button.setStyleSheet("QPushButton { background-color: #2196F3; color: white; padding: 5px; border-radius: 4px; }") 
-        process_buttons_layout.addWidget(self.swap_voice_button)
-        self.final_process_button = QPushButton("Final Process")
-        self.final_process_button.setToolTip("Apply RIR & Create Final Video")
-        self.final_process_button.setStyleSheet("QPushButton { background-color: #4CAF50; color: white; padding: 5px; border-radius: 4px; font-weight: bold; }") 
-        process_buttons_layout.addWidget(self.final_process_button)
-        process_status_layout.addLayout(process_buttons_layout)
+        # process_buttons_layout is removed as buttons are relocated
         self.progress_bar = QProgressBar()
         process_status_layout.addWidget(self.progress_bar)
         self.status_box = QTextEdit()
@@ -1310,7 +1474,8 @@ class MainWindow(QMainWindow):
         process_status_group.setLayout(process_status_layout)
         bottom_section_layout.addWidget(process_status_group, stretch=1) 
         
-        self.main_layout.addLayout(bottom_section_layout)
+        self.main_layout.addWidget(self.step_tab_widget, 1) # Add the tab widget with stretch
+        self.main_layout.addLayout(bottom_section_layout) # Add the bottom section to the main layout
         self._update_ui_for_model_availability() # Initial check
         self._on_environment_changed() 
 
@@ -1362,21 +1527,34 @@ class MainWindow(QMainWindow):
         self.clear_source_markers_button.clicked.connect(self.clear_all_source_markers_action)
         
         self.swapped_audio_waveform_widget.selectionFinalized.connect(self.add_current_rir_selection_as_marker) 
+        # Connect new buttons for final mix preview
+        self.play_final_mix_button.clicked.connect(lambda: self.play_audio_segment(is_source=False, is_final_mix_preview=True))
+        self.pause_final_mix_button.clicked.connect(self.pause_audio)
+        self.stop_final_mix_button.clicked.connect(self.stop_audio)
+        self.final_mix_waveform_widget.clickedPosition.connect(lambda t: self.seek_audio(t, is_source=False, is_final_mix_preview=True))
+        self.final_mix_waveform_widget.markerClicked.connect(self._on_final_mix_waveform_marker_clicked)
         self.add_rir_marker_button.clicked.connect(self.add_current_rir_selection_as_marker) 
         self.remove_selected_rir_markers_button.clicked.connect(self.remove_selected_rir_markers_from_list)
         self.clear_rir_markers_button.clicked.connect(self.clear_all_rir_markers_action)
         self.use_estimated_rt60_checkbox.toggled.connect(self._update_rir_rt60_input_state)
         self.generate_auto_rir_markers_button.clicked.connect(self.run_auto_rir_generation_thread)
         self.auto_rir_segment_duration_edit.textChanged.connect(self._update_auto_rir_segment_duration)
+        self.generate_full_preview_button.clicked.connect(self.initiate_full_rir_preview_generation)
         
         self.use_speech2rir_checkbox.toggled.connect(self._on_speech2rir_toggled)
         self.s2r_mix_slider.valueChanged.connect(lambda v: self.s2r_mix_value_label.setText(f"{v}%"))
-
+        
         self.swap_voice_button.clicked.connect(self.initiate_voice_swap_pipeline)
         
         self.clean_target_voice_button.clicked.connect(self.run_target_voice_cleaning_thread)        
 
+        self.apply_segment_effects_button.clicked.connect(self.apply_and_preview_segment_effects)
+
         self.final_process_button.clicked.connect(self.initiate_final_processing_pipeline)
+        
+        # Connect signals for Gain effect example
+        self.final_fx_gain_enable_checkbox.toggled.connect(self._update_current_segment_effects_params)
+        self.final_fx_gain_slider.valueChanged.connect(lambda v: [self.final_fx_gain_label.setText(f"{v} dB"), self._update_current_segment_effects_params()])
         
         self.environment_combo.currentTextChanged.connect(self._on_environment_changed)
 
@@ -1418,24 +1596,36 @@ class MainWindow(QMainWindow):
         is_outside = self.environment_combo.currentText() == "Outside"
         
         # Manual RIR group is enabled if S2R is NOT checked AND it's not "Outside"
-        # AND S2R_Generator is available (otherwise generate_auto_rir_markers_button will be disabled anyway)
         manual_rir_active = not checked and not is_outside
-        self.manual_rir_group.setEnabled(manual_rir_active)
+        
+        # Enable/disable the "Manual & Auto-Segmented RIR" tab
+        manual_auto_tab_index = self.rir_config_tab_widget.indexOf(self.rir_config_tab_widget.findChild(QWidget, "manual_auto_rir_tab_widget_name")) # Find tab by object name if set, or by index
+        # Assuming "Manual & Auto-Segmented RIR" is tab 0 and "Global Speech2RIR" is tab 1
+        manual_auto_tab_index = 0 
+        global_s2r_tab_index = 1
+
+        self.rir_config_tab_widget.setTabEnabled(manual_auto_tab_index, manual_rir_active)
+        
+        # Enable/disable controls within the "Manual & Auto-Segmented RIR" tab
+        # These controls are children of manual_auto_rir_tab (formerly manual_rir_group)
         self.generate_auto_rir_markers_button.setEnabled(
             manual_rir_active and S2R_Generator is not None and self.swapped_audio_full_path is not None
         )
         self.use_scene_cuts_for_auto_rir_checkbox.setEnabled(
             manual_rir_active and S2R_Generator is not None and len(self.scene_cuts_sec) > 0
         )
+        # Other controls within this tab (like add_rir_marker_button, rir_target_rt60_edit etc.)
+        # will also effectively be controlled by the tab's enabled state.
 
-
-        # S2R Mix slider is enabled if S2R IS checked AND it's not "Outside"
+        # S2R Mix slider (in "Global Speech2RIR" tab) is enabled if S2R IS checked AND it's not "Outside"
         s2r_mix_active = checked and not is_outside and S2R_Generator is not None
         self.s2r_mix_label.setEnabled(s2r_mix_active)
         self.s2r_mix_slider.setEnabled(s2r_mix_active)
         self.s2r_mix_value_label.setEnabled(s2r_mix_active)
+        self.rir_config_tab_widget.setTabEnabled(global_s2r_tab_index, s2r_mix_active)
 
         if checked and S2R_Generator is not None and not is_outside: # S2R mode enabled and possible
+            self.rir_config_tab_widget.setCurrentIndex(global_s2r_tab_index) # Switch to Global S2R tab
             self.estimated_rir_path = None 
             if self.source_audio_full_path:
                 self.log_status("Speech2RIR enabled, source audio loaded. Triggering RIR estimation.")
@@ -1451,6 +1641,7 @@ class MainWindow(QMainWindow):
             return 
         else: # Speech2RIR mode is OFF
             self.log_status("Speech2RIR mode disabled. Manual RIR marking is now active (if not 'Outside').")
+            if manual_rir_active: self.rir_config_tab_widget.setCurrentIndex(manual_auto_tab_index) # Switch to Manual tab
 
     @Slot()
     def _update_frame_skip_from_seconds_input(self):
@@ -1496,10 +1687,17 @@ class MainWindow(QMainWindow):
 
     def log_status(self, message, is_error=False):
         timestamp = time.strftime("%H:%M:%S")
-        prefix = "ERROR: " if is_error else "INFO: "
-        self.status_box.append(f"[{timestamp}] {prefix}{message}")
-        if is_error: print(f"ERROR LOGGED: {message}") # Also print errors to console
-        QApplication.processEvents()
+        prefix = "ERROR: " if is_error else "INFO: "        
+        try:
+            # Check if the widget and its C++ part still exist
+            if self.status_box and self.status_box.parent(): # Basic check
+                self.status_box.append(f"[{timestamp}] {prefix}{message}")
+                if is_error: print(f"ERROR LOGGED: {message}") # Also print errors to console
+                QApplication.processEvents()
+            else:
+                print(f"Skipped logging to GUI (status_box likely deleted): [{timestamp}] {prefix}{message}")
+        except RuntimeError: # Catch the specific error if the object is already deleted
+            print(f"Failed to log to GUI (RuntimeError): [{timestamp}] {prefix}{message}")
 
     @Slot(str, bool)
     def _handle_worker_log_message(self, message, is_error):
@@ -1559,14 +1757,21 @@ class MainWindow(QMainWindow):
                     active_waveform.set_playback_cursor(0)
                 # Otherwise, keep cursor at current stopped position if not explicitly reset by stop_audio
                 # (stop_audio already handles resetting to 0 or selection start)
+            elif self.player.source().isValid() and hasattr(self, 'final_mix_preview_audio_path') and self.final_mix_preview_audio_path and source_file == self.final_mix_preview_audio_path:
+                active_waveform = self.final_mix_waveform_widget
+                # duration_sec = active_waveform.duration_sec # Already handled by waveform widget
 
 
-    def play_audio_segment(self, is_source=True):
-        audio_path_to_play = self.source_audio_full_path if is_source else self.swapped_audio_full_path
-        waveform_widget_to_use = self.source_waveform_widget if is_source else self.swapped_audio_waveform_widget
-        
+    def play_audio_segment(self, is_source=True, is_final_mix_preview=False):
+        if is_final_mix_preview:
+            audio_path_to_play = getattr(self, 'final_mix_preview_audio_path', None)
+            waveform_widget_to_use = self.final_mix_waveform_widget
+        else:
+            audio_path_to_play = self.source_audio_full_path if is_source else self.swapped_audio_full_path
+            waveform_widget_to_use = self.source_waveform_widget if is_source else self.swapped_audio_waveform_widget
+
         if not audio_path_to_play:
-            self.log_status(f"Audio path for {'source' if is_source else 'swapped'} not set.", is_error=True)
+            self.log_status(f"Audio path for {'source' if is_source else ('swapped' if not is_final_mix_preview else 'final mix preview')} not set.", is_error=True)
             return
         if not Path(audio_path_to_play).exists():
             self.log_status(f"Audio file not found: {audio_path_to_play}", is_error=True)
@@ -1650,13 +1855,15 @@ class MainWindow(QMainWindow):
                 active_waveform = self.source_waveform_widget
             elif self.swapped_audio_full_path and source_file == self.swapped_audio_full_path:
                 active_waveform = self.swapped_audio_waveform_widget
+            elif hasattr(self, 'final_mix_preview_audio_path') and self.final_mix_preview_audio_path and source_file == self.final_mix_preview_audio_path:
+                active_waveform = self.final_mix_waveform_widget
         
         if active_waveform:
              current_cursor_pos = active_waveform.playback_cursor_pos_sec
              # Reset to 0 only if no selection or if cursor is at the very end.
              # Otherwise, keep cursor at the stopped position for context.
              start_sel, end_sel = active_waveform.get_current_selection()
-             if start_sel is None or current_cursor_pos >= active_waveform.duration_sec - 0.05 :
+             if start_sel is None or (active_waveform.duration_sec > 0 and current_cursor_pos >= active_waveform.duration_sec - 0.05) :
                  active_waveform.set_playback_cursor(0)
              # Ensure cursor is visible
              active_waveform.show_playback_cursor = True 
@@ -1754,6 +1961,11 @@ class MainWindow(QMainWindow):
             self.swapped_audio_waveform_widget.hide()
             self.swapped_audio_full_path = None
             self.clear_all_rir_markers_action()
+            self.final_mix_waveform_widget.load_audio(np.array([0.0]), 1, 0) # Clear final mix waveform
+            self.final_mix_waveform_widget.hide()
+            self.final_mix_preview_audio_path = None
+            self.final_mix_segment_list.clear()
+            self.final_mix_rir_settings.clear()
             self.estimated_rir_path = None 
             self._on_speech2rir_toggled(self.use_speech2rir_checkbox.isChecked())
         else:
@@ -1761,6 +1973,8 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Audio Extraction Error", f"Could not extract or load audio: {message}")
             self.source_audio_full_path = None
             self.source_video_fps = None
+            self.final_mix_preview_audio_path = None
+            self.final_mix_waveform_widget.hide()
             self._update_frame_skip_from_seconds_input()
         self.current_worker = None 
 
@@ -1768,6 +1982,16 @@ class MainWindow(QMainWindow):
         audio_path_to_seek = self.source_audio_full_path if is_source else self.swapped_audio_full_path
         waveform_widget_to_update = self.source_waveform_widget if is_source else self.swapped_audio_waveform_widget
         duration_to_check = self.source_audio_duration_sec if is_source else waveform_widget_to_update.duration_sec
+
+    def seek_audio(self, time_sec, is_source=True, is_final_mix_preview=False):
+        if is_final_mix_preview:
+            audio_path_to_seek = getattr(self, 'final_mix_preview_audio_path', None)
+            waveform_widget_to_update = self.final_mix_waveform_widget
+            duration_to_check = waveform_widget_to_update.duration_sec
+        else:
+            audio_path_to_seek = self.source_audio_full_path if is_source else self.swapped_audio_full_path
+            waveform_widget_to_update = self.source_waveform_widget if is_source else self.swapped_audio_waveform_widget
+            duration_to_check = self.source_audio_duration_sec if is_source else waveform_widget_to_update.duration_sec
 
         if audio_path_to_seek and 0 <= time_sec <= duration_to_check:
             current_player_source_path = Path(self.player.source().toLocalFile()) if self.player.source().isValid() else None
@@ -1784,7 +2008,10 @@ class MainWindow(QMainWindow):
             if is_playing and current_player_source_path != audio_path_to_seek:
                 # If it was playing a different source, restart play for the new source
                 # Use a small delay if setSource was just called.
-                QTimer.singleShot(50, lambda: self.play_audio_segment(is_source=is_source))
+                if is_final_mix_preview:
+                    QTimer.singleShot(50, lambda: self.play_audio_segment(is_final_mix_preview=True))
+                else:
+                    QTimer.singleShot(50, lambda: self.play_audio_segment(is_source=is_source))
             elif is_playing: # If it was playing the same source, it will continue from new position
                 pass 
             # If it was paused or stopped, it remains so at the new position.
@@ -1827,6 +2054,7 @@ class MainWindow(QMainWindow):
         self.source_marker_list_widget.clear()
         self.source_waveform_widget.clear_all_visual_markers() 
         for start_s, end_s, source_text in self.source_time_markers:
+            # ... (rest of the method)
             item_text = f"{source_text}: {start_s:.2f}s - {end_s:.2f}s"
             self.source_marker_list_widget.addItem(QListWidgetItem(item_text))
             color = QColor(0, 255, 0, 90) if "Speaker" in source_text else QColor(255, 165, 0, 90) 
@@ -2045,6 +2273,7 @@ class MainWindow(QMainWindow):
         self.swapped_audio_markers.append((start_s, end_s, rir_params))
         self.swapped_audio_markers.sort()
         self._update_rir_marker_display()
+        self._update_final_mix_segment_list() # Update the list in the third row
         self.log_status(f"Added RIR marker: {start_s:.2f}s - {end_s:.2f}s, Params: {rir_params}")
 
     def _update_rir_marker_display(self):
@@ -2070,11 +2299,35 @@ class MainWindow(QMainWindow):
             removed_marker = self.swapped_audio_markers.pop(index)
             self.log_status(f"Removed RIR marker: {removed_marker[0]:.2f}s - {removed_marker[1]:.2f}s")
         self._update_rir_marker_display()
+        self._update_final_mix_segment_list()
 
     def clear_all_rir_markers_action(self):
         self.swapped_audio_markers.clear()
         self._update_rir_marker_display()
+        self._update_final_mix_segment_list()
         self.log_status("All RIR markers cleared.")
+
+    def _update_final_mix_segment_list(self):
+        self.final_mix_segment_list.clear()
+        self.final_mix_rir_settings = [] # Reset adjustments when base markers change
+        for i, (start_s, end_s, rir_params) in enumerate(self.swapped_audio_markers):
+            # Create a copy of rir_params for final_mix_rir_settings
+            self.final_mix_rir_settings.append({'start_s': start_s, 'end_s': end_s, 'params': dict(rir_params)})
+            item_text = f"Segment {i+1}: {start_s:.2f}s - {end_s:.2f}s"
+            if 'rir_path' in rir_params:
+                est_rt60_str = ""
+                if rir_params.get('estimated_rt60') is not None:
+                    est_rt60_str = f", Est. RT60: {rir_params['estimated_rt60']:.3f}s"
+                item_text += f" (S2R: {Path(rir_params['rir_path']).name}{est_rt60_str})"
+            elif 'rt60' in rir_params:
+                item_text += f" (Sim: RT60 {rir_params.get('rt60', 'N/A')})"
+            else:
+                item_text += " (No RIR)"
+            
+            # Add default volume for display, actual params are in self.final_mix_rir_settings
+            # This part will be refined when _on_full_rir_preview_finished is updated
+            # item_text += f", Vol: {rir_params.get('volume_db', 0.0):.1f}dB"
+            self.final_mix_segment_list.addItem(QListWidgetItem(item_text))
 
     def initiate_voice_swap_pipeline(self):
         if self.current_worker and self.current_worker.isRunning():
@@ -2136,8 +2389,11 @@ class MainWindow(QMainWindow):
                 S2R_Generator is not None and self.swapped_audio_full_path is not None and not self.use_speech2rir_checkbox.isChecked() and not is_outside
             )
             self.clear_all_rir_markers_action() 
+            self._update_final_mix_segment_list() # Populate final mix segment list
+            self.final_mix_waveform_widget.hide() # Hide final mix until a preview is generated
             QMessageBox.information(self, "Voice Swap Complete", f"Voice swapping finished.\nSwapped audio ready for RIR marking: {self.swapped_audio_full_path}")
             self.output_video_label.setText(f"Swapped audio ready: {self.swapped_audio_full_path.name}")
+            self.step_tab_widget.setCurrentIndex(1) # Switch to "2. Apply RIR Values" tab
         else:
             self.log_status(f"Voice swap failed: {message}", is_error=True)
             self.output_video_label.setText("Voice swap failed.")
@@ -2174,24 +2430,39 @@ class MainWindow(QMainWindow):
         except ValueError as e:
             QMessageBox.critical(self, "Invalid Default Room Dimensions", str(e))
             return
+
+        # Determine which RIR settings to use
+        final_rir_config_to_use = []
+        if self.final_mix_rir_settings and any(item['params'] for item in self.final_mix_rir_settings): # Check if any adjustments were made
+            # Ensure the structure is a list of dicts, as expected by the processing loop
+            final_rir_config_to_use = [dict(item) for item in self.final_mix_rir_settings]
+            self.log_status("Using effect settings from the Final Mix Adjustment section for final processing.")
+        else: # Should not happen if preview generation populates final_mix_rir_settings
+            # Convert from self.swapped_audio_markers (list of tuples) to list of dicts
+            final_rir_config_to_use = [{'start_s': s_time, 'end_s': e_time, 'params': dict(r_params)} for s_time, e_time, r_params in self.swapped_audio_markers]
+            self.log_status("Warning: Using RIR settings from Row 2 for final processing (Row 3 settings empty).", is_error=True)
+
         self.log_status("Starting final processing (RIR application and video merge)...")
         self.progress_bar.setValue(0)
         self.set_ui_enabled_for_processing(False)
         self.output_video_label.setText("Finalizing video...")
-        self.current_worker = WorkerThread(self._perform_final_mixdown_task,
-                                           str(self.input_mp4_path), str(self.swapped_audio_full_path),
-                                           self.output_dir_path, list(self.swapped_audio_markers), 
-                                           use_s2r_mode=use_s2r_mode, s2r_wet_mix_percentage=s2r_wet_mix_percentage
+        self.current_worker = WorkerThread(self._perform_final_mixdown_task, 
+                                           str(self.input_mp4_path), 
+                                           str(self.swapped_audio_full_path), 
+                                           self.output_dir_path, 
+                                           final_rir_config_to_use, # This is now a list of dicts
+                                           use_s2r_mode=use_s2r_mode, 
+                                           s2r_wet_mix_percentage=s2r_wet_mix_percentage,
+                                           estimated_s2r_rir_path_global=self.estimated_rir_path # Pass global S2R RIR path
                                           )
         self.current_worker.progress.connect(self.handle_gui_progress_update)
         self.current_worker.finished.connect(self.on_final_processing_pipeline_finished)
         self.current_worker.log_message.connect(self._handle_worker_log_message)
         self.current_worker.start()
 
-
     def handle_gui_progress_update(self, value, description):
         self.progress_bar.setValue(value)
-        self.log_status(f"{description} ({value}%)") # Keep this call to log_status
+        self.log_status(f"{description} ({value}%)")
 
     def on_final_processing_pipeline_finished(self, result_path, message):
         self.set_ui_enabled_for_processing(True)
@@ -2527,7 +2798,8 @@ class MainWindow(QMainWindow):
 
     def _perform_final_mixdown_task(self, original_mp4_path_str, swapped_audio_path_str,
                                     output_directory_path_obj, rir_markers,
-                                    use_s2r_mode, s2r_wet_mix_percentage, progress_callback, log_callback):
+                                    use_s2r_mode, s2r_wet_mix_percentage, 
+                                    estimated_s2r_rir_path_global, progress_callback, log_callback):
         original_mp4_path = Path(original_mp4_path_str)
         swapped_audio_path = Path(swapped_audio_path_str) 
 
@@ -2545,8 +2817,9 @@ class MainWindow(QMainWindow):
         estimated_s2r_rir_sr = None 
 
         if use_s2r_mode:
-            if self.estimated_rir_path and self.estimated_rir_path.exists():
-                estimated_s2r_rir_waveform_data, estimated_s2r_rir_sr = librosa.load(str(self.estimated_rir_path), sr=None, mono=True)
+            # Use the passed global S2R RIR path
+            if estimated_s2r_rir_path_global and estimated_s2r_rir_path_global.exists():
+                estimated_s2r_rir_waveform_data, estimated_s2r_rir_sr = librosa.load(str(estimated_s2r_rir_path_global), sr=None, mono=True)
                 log_callback(f"Loaded estimated RIR for application. SR: {estimated_s2r_rir_sr}")
                 if estimated_s2r_rir_sr != swapped_audio_sr:
                     log_callback(f"Warning: Estimated RIR SR ({estimated_s2r_rir_sr}) differs from swapped audio SR ({swapped_audio_sr}). Pedalboard will resample RIR.")
@@ -2571,61 +2844,75 @@ class MainWindow(QMainWindow):
             progress_callback(80, "Global Speech2RIR RIR application complete.")
 
         elif rir_markers: 
-            progress_callback(10, "Applying RIRs based on markers...")
+            progress_callback(10, "Applying effects based on Row 3 settings...")
             final_output_samples_list = []
-            last_rir_processed_end_time_ms = 0
-            total_rir_segments = len(rir_markers)
-            for i, (start_s, end_s, rir_params) in enumerate(rir_markers):
-                segment_progress_percentage = (70 / total_rir_segments) if total_rir_segments > 0 else 70
+            last_processed_end_time_ms = 0
+            total_segments = len(rir_markers)
+
+            for i, segment_info in enumerate(rir_markers): # Iterate over list of dicts
+                start_s = segment_info['start_s']
+                end_s = segment_info['end_s']
+                segment_params = segment_info['params'] # This is the dict with all effect settings
+
+                segment_progress_percentage = (70.0 / total_segments) if total_segments > 0 else 70.0
                 segment_progress_base = 10 + int(segment_progress_percentage * i)
-                progress_callback(segment_progress_base, f"Applying RIR to segment {i+1}/{total_rir_segments}")
-                start_ms = int(start_s * 1000); end_ms = int(end_s * 1000)
-                if start_ms > last_rir_processed_end_time_ms:
-                    y_interlude, _ = librosa.load(str(swapped_audio_path), sr=swapped_audio_sr, 
-                                                  offset=last_rir_processed_end_time_ms/1000.0, 
-                                                  duration=(start_ms - last_rir_processed_end_time_ms)/1000.0)
+                progress_callback(segment_progress_base, f"Processing segment {i+1}/{total_segments} with effects")
+
+                try:
+                    start_ms = int(float(start_s) * 1000) # Ensure start_s is float before int conversion
+                    end_ms = int(float(end_s) * 1000)     # Ensure end_s is float before int conversion
+                except ValueError as e:
+                    log_callback(f"Error converting segment times for segment {i+1} (start: {start_s}, end: {end_s}): {e}", is_error=True)
+                    # Decide how to handle: skip segment, use defaults, or raise error
+                    # For now, let's skip this segment if times are invalid
+                    if last_processed_end_time_ms < swapped_audio_duration_ms: # If there's a gap, fill with original
+                         y_interlude_error, _ = librosa.load(str(swapped_audio_path), sr=swapped_audio_sr, offset=last_processed_end_time_ms/1000.0, duration=(swapped_audio_duration_ms - last_processed_end_time_ms)/1000.0)
+                         final_output_samples_list.append(y_interlude_error)
+                         last_processed_end_time_ms = swapped_audio_duration_ms # Mark as processed up to end
+                    continue # Skip to next segment
+
+                if start_ms > last_processed_end_time_ms:
+                    y_interlude, _ = librosa.load(str(swapped_audio_path), sr=swapped_audio_sr,
+                                                  offset=last_processed_end_time_ms / 1000.0,
+                                                  duration=(start_ms - last_processed_end_time_ms) / 1000.0)
                     final_output_samples_list.append(y_interlude)
 
-                segment_to_reverb_path = TMP_DIR / f"marker_segment_{i}_input.wav"
-                y_segment_to_reverb, _ = librosa.load(str(swapped_audio_path), sr=swapped_audio_sr, offset=start_s, duration=(end_s-start_s))
-                sf.write(str(segment_to_reverb_path), y_segment_to_reverb, swapped_audio_sr)
-                reverbed_segment_output_path = TMP_DIR / f"marker_segment_{i}_output.wav"
-                if 'rir_path' in rir_params: 
-                    specific_rir_path = Path(rir_params['rir_path'])
-                    if specific_rir_path.exists():
-                        rir_waveform_data, rir_sr_data = librosa.load(str(specific_rir_path), sr=None, mono=True)
-                        # This method uses self.log_status
-                        self.apply_specific_rir_to_segment(
-                            str(segment_to_reverb_path), str(reverbed_segment_output_path),
-                            target_sr=swapped_audio_sr, rir_waveform=rir_waveform_data, rir_sr=rir_sr_data,
-                            progress_callback=lambda v,d: progress_callback(int(segment_progress_base + (v/100.0 * segment_progress_percentage * 0.9)),d))
-                    else:
-                        log_callback(f"Warning: RIR file {specific_rir_path} not found for marker {i+1}. Using original segment.", True)
-                        shutil.copy(str(segment_to_reverb_path), str(reverbed_segment_output_path))
-                elif 'rt60' in rir_params and 'room_dim' in rir_params: 
-                    apply_reverb_to_audio_segment( 
-                        str(segment_to_reverb_path), str(reverbed_segment_output_path),
-                        target_sr=swapped_audio_sr, room_dim_list=rir_params.get('room_dim'),
-                        rt60_target=rir_params.get('rt60'),
-                        progress_callback=lambda v,d: progress_callback(int(segment_progress_base + (v/100.0 * segment_progress_percentage * 0.9)),d))
-                else: 
-                    log_callback(f"Warning: Unknown RIR params for marker {i+1}. Using original segment.", True)
-                    shutil.copy(str(segment_to_reverb_path), str(reverbed_segment_output_path))
-                y_reverbed_segment, _ = librosa.load(str(reverbed_segment_output_path), sr=swapped_audio_sr)
-                final_output_samples_list.append(y_reverbed_segment)
-                last_rir_processed_end_time_ms = end_ms
-            if last_rir_processed_end_time_ms < swapped_audio_duration_ms:
-                y_tail, _ = librosa.load(str(swapped_audio_path), sr=swapped_audio_sr, offset=last_rir_processed_end_time_ms/1000.0)
+                # Load original audio for the current segment
+                y_segment_original, _ = librosa.load(str(swapped_audio_path), sr=swapped_audio_sr,
+                                                     offset=start_s, duration=(end_s - start_s))
+                
+                processed_segment_data = self._apply_effects_to_segment_audio_data(
+                    y_segment_original,
+                    swapped_audio_sr,
+                    segment_params
+                )
+                final_output_samples_list.append(processed_segment_data)
+                last_processed_end_time_ms = end_ms
+
+            if last_processed_end_time_ms < swapped_audio_duration_ms:
+                y_tail, _ = librosa.load(str(swapped_audio_path), sr=swapped_audio_sr, offset=last_processed_end_time_ms / 1000.0)
                 final_output_samples_list.append(y_tail)
             
             if not final_output_samples_list:
-                shutil.copy(str(swapped_audio_path), str(TMP_DIR / "final_audio_with_sim_rir.wav"))
+                # This case means rir_markers was empty, or all segments were zero length.
+                # If rir_markers was empty, it implies no effects were intended.
+                # So, copy the original swapped audio.
+                log_callback("No RIR markers or segments to process for final mix. Using original swapped audio.", True)
+                final_audio_for_video_path = swapped_audio_path
             else:
                 final_audio_stitched_np = np.concatenate(final_output_samples_list)
-                sf.write(str(TMP_DIR / "final_audio_with_sim_rir.wav"), final_audio_stitched_np, swapped_audio_sr)
-            final_audio_for_video_path = TMP_DIR / "final_audio_with_sim_rir.wav" 
-            progress_callback(80, "Simulated RIR application complete.")
+                final_processed_audio_path = TMP_DIR / "final_audio_with_all_effects.wav"
+                sf.write(str(final_processed_audio_path), final_audio_stitched_np, swapped_audio_sr)
+                final_audio_for_video_path = final_processed_audio_path
+
+            progress_callback(80, "Segment effect application complete.")
+
         else: 
+            # No S2R mode and no markers. This means we should apply effects from final_mix_rir_settings
+            # if it was populated (e.g. by loading a dry preview and then adding effects in Row 3).
+            # However, the current logic assumes rir_markers (from Row 2) dictates segmentation.
+            # If final_mix_rir_settings has a single "full audio" segment with effects, that's not handled here.
+            # For now, if no markers from Row 2, assume no effects.
             final_audio_for_video_path = swapped_audio_path 
             progress_callback(80, "No RIR to apply. Using swapped audio as is.")
 
@@ -2669,7 +2956,7 @@ class MainWindow(QMainWindow):
         self.use_speech2rir_checkbox.setEnabled(enabled and s2r_globally_available_and_not_outside)
         
         manual_mode_active_and_possible = enabled and not self.use_speech2rir_checkbox.isChecked() and not is_outside
-        self.manual_rir_group.setEnabled(manual_mode_active_and_possible)
+        #self.manual_rir_group.setEnabled(manual_mode_active_and_possible)
         
         self.use_scene_cuts_for_auto_rir_checkbox.setEnabled(
             manual_mode_active_and_possible and S2R_Generator is not None and len(self.scene_cuts_sec) > 0
@@ -2681,7 +2968,7 @@ class MainWindow(QMainWindow):
         s2r_mix_slider_active = enabled and self.use_speech2rir_checkbox.isChecked() and s2r_globally_available_and_not_outside
         self.s2r_mix_label.setEnabled(s2r_mix_slider_active)
         self.s2r_mix_slider.setEnabled(s2r_mix_slider_active)
-        self.s2r_mix_value_label.setEnabled(s2r_mix_slider_active)
+        self.s2r_mix_value_label.setEnabled(s2r_mix_slider_active)        
 
     def run_target_voice_cleaning_thread(self):
         if not CLEARVOICE_AVAILABLE:
@@ -2767,6 +3054,7 @@ class MainWindow(QMainWindow):
             shutil.copy(input_segment_path_str, output_segment_path_str) 
             progress_callback(100, "SE failed, used original.")
 
+    @Slot()
     def unload_s2r_model(self):
         global S2R_MODEL_CACHE
         if S2R_MODEL_CACHE is not None:
@@ -3037,12 +3325,6 @@ class MainWindow(QMainWindow):
         if self.current_worker and self.current_worker.isRunning(): QMessageBox.warning(self, "Busy", "A process is already running."); return
         if not self.input_mp4_path: QMessageBox.warning(self, "No Video", "Please select an input MP4 file first."); return
         self.log_status("Starting scene cut detection...")
-        self.set_ui_enabled_for_processing(False); self.progress_bar.setRange(0, 0) 
-        self.current_worker = WorkerThread(self._perform_scene_cut_detection_task, str(self.input_mp4_path))
-        self.current_worker.finished.connect(self._on_scene_cut_detection_finished)
-        self.current_worker.start()
-        # The lines above this were from an older version of the code in the prompt, the actual code is below
-        self.log_status("Starting scene cut detection...")
         self.set_ui_enabled_for_processing(False)
         self.progress_bar.setRange(0, 0)
 
@@ -3306,6 +3588,459 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Auto RIR Error", f"Could not generate RIR markers: {message}")
         self.current_worker = None
 
+    def initiate_full_rir_preview_generation(self):
+        if self.current_worker and self.current_worker.isRunning():
+            QMessageBox.warning(self, "Busy", "A process is already running.")
+            return
+        if not self.swapped_audio_full_path or not self.swapped_audio_full_path.exists():
+            QMessageBox.warning(self, "No Swapped Audio", "Please perform 'Swap Voice' first.")
+            return
+
+        use_s2r_mode_row2 = self.use_speech2rir_checkbox.isChecked()
+        s2r_wet_mix_row2 = self.s2r_mix_slider.value()
+        estimated_rir_path_row2 = self.estimated_rir_path
+        rir_markers_row2 = list(self.swapped_audio_markers) # Use a copy
+
+        if use_s2r_mode_row2 and (not estimated_rir_path_row2 or not estimated_rir_path_row2.exists()):
+            QMessageBox.warning(self, "S2R RIR Missing", "Speech2RIR mode is selected, but no estimated RIR found. Please ensure RIR estimation was run.")
+            return
+        if not use_s2r_mode_row2 and not rir_markers_row2:
+            QMessageBox.information(self, "No RIR Defined", "No manual RIR markers are defined, and Speech2RIR mode is not active. Preview will be the dry swapped audio.")
+            # Load dry swapped audio into preview
+            self.final_mix_preview_audio_path = self.swapped_audio_full_path
+            y_preview, sr_preview = librosa.load(str(self.final_mix_preview_audio_path), sr=None, mono=True)
+            self.final_mix_waveform_widget.load_audio(y_preview / np.max(np.abs(y_preview)) if np.max(np.abs(y_preview)) > 0 else y_preview, sr_preview, len(y_preview)/sr_preview)
+            self.final_mix_waveform_widget.show()
+            self.log_status("Loaded dry swapped audio into final mix preview as no RIRs from RIR marking step were active.")
+            return
+
+        self.log_status("Starting generation of full RIR preview...")
+        self.progress_bar.setValue(0)
+        self.set_ui_enabled_for_processing(False)
+        self.output_video_label.setText("Generating Preview...")
+
+        self.current_worker = WorkerThread(
+            self._perform_full_rir_preview_task,
+            str(self.swapped_audio_full_path),
+            rir_markers_row2,
+            use_s2r_mode_row2,
+            s2r_wet_mix_row2,
+            estimated_rir_path_row2
+        )
+        self.current_worker.progress.connect(self.handle_gui_progress_update)
+        self.current_worker.finished.connect(self._on_full_rir_preview_finished)
+        self.current_worker.log_message.connect(self._handle_worker_log_message)
+        self.current_worker.start()
+
+    def _on_full_rir_preview_finished(self, result_preview_audio_path, message):
+        self.set_ui_enabled_for_processing(True)
+        self.progress_bar.setValue(100 if result_preview_audio_path else 0)
+        if result_preview_audio_path:
+            self.final_mix_preview_audio_path = Path(result_preview_audio_path)
+            self.log_status(f"Full RIR preview generated: {self.final_mix_preview_audio_path}")
+            try:
+                y_preview, sr_preview = librosa.load(str(self.final_mix_preview_audio_path), sr=None, mono=True)
+                self.final_mix_waveform_widget.load_audio(y_preview / np.max(np.abs(y_preview)) if np.max(np.abs(y_preview)) > 0 else y_preview, sr_preview, len(y_preview)/sr_preview)
+                self.final_mix_waveform_widget.show()
+                self.output_video_label.setText(f"Final Mix Preview Ready: {self.final_mix_preview_audio_path.name}")
+                QMessageBox.information(self, "Preview Ready", f"Full RIR preview loaded into final mix display.")
+                self.step_tab_widget.setCurrentIndex(2) # Switch to "3. Final Mix and Preview" tab
+            except Exception as e:
+                self.log_status(f"Error loading generated preview audio: {e}", is_error=True)
+                QMessageBox.critical(self, "Preview Load Error", f"Could not load generated preview audio: {e}")
+        else:
+            self.log_status(f"Full RIR preview generation failed or no RIRs applied: {message}", is_error=True)
+            self.output_video_label.setText("Preview Generation Failed.")
+            QMessageBox.critical(self, "Preview Generation Error", f"Could not generate full RIR preview: {message}")
+
+        # Populate Row 3 segment list based on the RIRs used for the preview
+        self.final_mix_segment_list.clear()
+        self.final_mix_rir_settings.clear()
+        
+        # rir_markers_row2 was passed to the worker, it holds the config used for preview
+        # If use_s2r_mode_row2 was true, rir_markers_row2 might be empty,
+        # in which case we'd create a single segment for the whole audio with the global S2R RIR.
+        # For simplicity, we'll assume rir_markers_row2 reflects the segmentation.
+        # A more robust solution would pass back the exact RIR config applied from the worker.
+        
+        active_rir_config_for_preview = []
+        if self.current_worker and len(self.current_worker.args) > 1:
+            # args[1] is rir_markers_from_row2
+            # args[2] is use_s2r_mode_from_row2
+            # args[4] is estimated_s2r_rir_path_from_row2
+            row2_markers = self.current_worker.args[1]
+            row2_s2r_mode = self.current_worker.args[2]
+            row2_s2r_path = self.current_worker.args[4]
+
+            if row2_s2r_mode and row2_s2r_path:
+                 # Create a single segment for the entire duration with S2R RIR info
+                swapped_duration = librosa.get_duration(path=str(self.swapped_audio_full_path))
+                active_rir_config_for_preview.append(
+                    (0.0, swapped_duration, {'s2r_rir_path': str(row2_s2r_path), 'estimated_rt60': None}) # RT60 can be estimated later if needed
+                )
+            elif row2_markers:
+                active_rir_config_for_preview = row2_markers
+        
+        for i, (start_s, end_s, rir_params) in enumerate(active_rir_config_for_preview):
+            # Add default volume and pan
+            adjusted_params = {'volume_db': 0.0, 'effects': {'Gain': {'enabled': False, 'gain_db': 0.0}}} # Add default for Gain
+            if 'rir_path' in rir_params: # S2R from Row 2
+                adjusted_params['s2r_rir_path'] = rir_params['rir_path']
+                adjusted_params['estimated_rt60'] = rir_params.get('estimated_rt60')
+            elif 'rt60' in rir_params and 'room_dim' in rir_params: # Simulated from Row 2
+                adjusted_params['simulated_rir'] = {'rt60': rir_params['rt60'], 'room_dim': list(rir_params['room_dim'])}
+            
+            self.final_mix_rir_settings.append({'start_s': start_s, 'end_s': end_s, 'params': dict(adjusted_params)})
+
+            # Construct item_text for the list, similar to _update_final_mix_segment_list
+            item_text = f"Segment {i+1}: {start_s:.2f}s - {end_s:.2f}s"
+            if 's2r_rir_path' in adjusted_params: # Check adjusted_params which now holds the S2R info
+                est_rt60_str = ""
+                if adjusted_params.get('estimated_rt60') is not None:
+                    est_rt60_str = f", Est. RT60: {adjusted_params['estimated_rt60']:.3f}s"
+                item_text += f" (S2R: {Path(adjusted_params['s2r_rir_path']).name}{est_rt60_str})"
+            elif 'simulated_rir' in adjusted_params:
+                sim_params = adjusted_params['simulated_rir']
+                item_text += f" (Sim: RT60 {sim_params.get('rt60', 'N/A')})"
+            else:
+                item_text += " (No RIR)"
+            item_text += f", Vol: {adjusted_params.get('volume_db', 0.0):.1f}dB" # Add volume info
+
+            self.final_mix_segment_list.addItem(QListWidgetItem(item_text))
+
+        self.current_worker = None
+        # Auto-select the first segment in the final mix list if available
+        if self.final_mix_segment_list.count() > 0:
+            self.final_mix_segment_list.setCurrentRow(0)
+            # _on_final_mix_segment_selected will be triggered, highlighting the segment
+
+    def apply_and_preview_segment_effects(self):
+        """
+        Applies all configured effects (RIR, Volume, Pedalboard FX) from Row 3 
+        to the selected segment of the original swapped audio and plays it.
+        Updates the internal settings for this segment.
+        """
+        # Determine which audio to use as the "original" for this segment's processing.
+        # If a full preview (self.final_mix_preview_audio_path) exists, it means Row 2 RIRs were applied.
+        # However, for segment-specific adjustments in Row 3, we should always start from the "dry" swapped audio
+        # from Row 1, and Row 3 controls will define *all* effects for that segment.
+        base_audio_for_segment_processing = self.swapped_audio_full_path
+        if not base_audio_for_segment_processing or not base_audio_for_segment_processing.exists():
+            QMessageBox.warning(self, "No Swapped Audio", "Please perform 'Swap Voice' first.")
+            return
+
+        selected_items = self.final_mix_segment_list.selectedItems()
+        if not selected_items:
+            QMessageBox.warning(self, "No Segment Selected", "Please select a segment from the 'Segments for RIR Adjustment' list.")
+            return
+        
+        selected_index = self.final_mix_segment_list.row(selected_items[0])
+        if not (0 <= selected_index < len(self.final_mix_rir_settings)):
+            self.log_status("Selected segment index out of bounds for final_mix_rir_settings.", is_error=True)
+            return
+
+        segment_info = self.final_mix_rir_settings[selected_index]
+        start_s = segment_info['start_s']
+        end_s = segment_info['end_s']
+        current_segment_params = segment_info['params'] # This is a reference, so updates are direct
+
+        # --- Update params from UI ---
+        try: # Basic RIR & Volume Tab
+            current_segment_params['simulated_rir'] = {
+                'rt60': float(self.final_mix_rt60_edit.text()),
+                'room_dim': [float(d.strip()) for d in self.final_mix_room_dim_edit.text().split(',')]
+            }
+            if len(current_segment_params['simulated_rir']['room_dim']) != 3 or \
+               not all(d > 0 for d in current_segment_params['simulated_rir']['room_dim']):
+                raise ValueError("Room dimensions must be three positive comma-separated numbers.")
+            current_segment_params['volume_db'] = float(self.final_mix_volume_edit.text())
+        except ValueError as e:
+            QMessageBox.critical(self, "Invalid Basic Parameters", f"Please enter valid RIR/Volume parameters: {e}")
+            return
+
+        # Gain Effect Tab
+        if 'effects' not in current_segment_params: current_segment_params['effects'] = {}
+        current_segment_params['effects']['Gain'] = {
+            'enabled': self.final_fx_gain_enable_checkbox.isChecked(),
+            'gain_db': float(self.final_fx_gain_slider.value())
+        }
+        # ... Update for other effects from their UI elements ...
+
+        self.log_status(f"Updated effects for segment {selected_index+1}. Previewing...")
+
+        # --- Generate Audio for this Segment with all effects ---
+        try:
+            # Load original swapped audio for this segment
+            y_segment_original, sr = librosa.load(
+                str(base_audio_for_segment_processing), 
+                sr=None, 
+                offset=start_s, 
+                duration=(end_s - start_s)
+            )
+
+            processed_segment_data = self._apply_effects_to_segment_audio_data(
+                y_segment_original, sr, current_segment_params
+            )
+
+            temp_preview_segment_path = TMP_DIR / f"preview_effect_segment_{selected_index}.wav"
+            sf.write(str(temp_preview_segment_path), processed_segment_data, sr)
+
+            # Play just this segment
+            self.player.stop()
+            self.player.setSource(QUrl.fromLocalFile(str(temp_preview_segment_path)))
+            self.player.play()
+            self.log_status(f"Playing preview of segment {selected_index+1} with applied effects.")
+
+            # Update list item text (optional, can get long)
+            # self.final_mix_segment_list.item(selected_index).setText(...)
+
+        except Exception as e:
+            self.log_status(f"Error generating/playing effect preview for segment: {e}", is_error=True)
+            QMessageBox.critical(self, "Preview Error", f"Could not generate/play effect preview: {e}")
+
+    def _update_current_segment_effects_params(self):
+        """Called when an effect's UI control changes, to update the stored params."""
+        selected_items = self.final_mix_segment_list.selectedItems()
+        if not selected_items: return
+        selected_index = self.final_mix_segment_list.row(selected_items[0])
+        if not (0 <= selected_index < len(self.final_mix_rir_settings)): return
+
+        params_ref = self.final_mix_rir_settings[selected_index]['params']
+        if 'effects' not in params_ref: params_ref['effects'] = {}
+
+        # Update Gain from UI
+        params_ref['effects']['Gain'] = {
+            'enabled': self.final_fx_gain_enable_checkbox.isChecked(),
+            'gain_db': float(self.final_fx_gain_slider.value())
+        }
+        # Update other effects similarly
+        # self.log_status(f"Effect param changed for segment {selected_index + 1}", is_error=False) # Optional: for debugging
+
+    def _on_final_mix_segment_selected(self):
+        # This method is called when a segment in the Row 3 list is selected.
+        # It populates the RT60, Room Dimension, Volume, and other effect controls
+        # based on the stored settings for that segment.
+        selected_items = self.final_mix_segment_list.selectedItems()
+        if not selected_items:
+            # No item selected, clear selection on waveform
+            self.final_mix_waveform_widget.clear_selection()
+            return
+
+        selected_index = self.final_mix_segment_list.row(selected_items[0])
+        if 0 <= selected_index < len(self.final_mix_rir_settings):
+            segment_data = self.final_mix_rir_settings[selected_index]
+            start_s = segment_data['start_s']
+            end_s = segment_data['end_s']
+
+            # Update waveform selection to highlight the segment
+            self.final_mix_waveform_widget.selection_start_sec = start_s
+            self.final_mix_waveform_widget.selection_end_sec = end_s
+            self.final_mix_waveform_widget.update() # Trigger repaint
+            params = segment_data.get('params', {})
+            
+
+            # RT60 and Room Dim are always editable in Row 3.
+            # If the user edits them, it implies they want a simulated RIR for this segment.
+            self.final_mix_rt60_edit.setReadOnly(False)
+            self.final_mix_room_dim_edit.setReadOnly(False)
+
+            is_s2r_segment = 's2r_rir_path' in params # Check if it *was* an S2R segment
+
+            if is_s2r_segment:
+                # If it was S2R, populate RT60 with its estimated value.
+                # Populate Room Dim with global defaults, as editing these implies switching to simulated.
+                self.final_mix_rt60_edit.setText(str(params.get('estimated_rt60', '0.5'))) # Default to 0.5 if not found
+                self.final_mix_room_dim_edit.setText(self.room_dim_edit.text()) # Use global room dims as default
+            else: # Simulated RIR or no RIR
+                sim_rir_params = params.get('simulated_rir', {'rt60': 0.5, 'room_dim': [6,4,2.8]})
+                self.final_mix_rt60_edit.setText(str(sim_rir_params.get('rt60', '0.5')))
+                room_dim = sim_rir_params.get('room_dim', [6,4,2.8])
+                self.final_mix_room_dim_edit.setText(','.join(map(str, room_dim)))
+            
+            self.final_mix_volume_edit.setText(str(params.get('volume_db', '0.0')))
+
+            # Effects
+            effects_params = params.get('effects', {})
+            # Gain
+            gain_p = effects_params.get('Gain', {'enabled': False, 'gain_db': 0.0})
+            # Block signals temporarily to prevent _update_current_segment_effects_params from firing prematurely
+            self.final_fx_gain_enable_checkbox.blockSignals(True)
+            self.final_fx_gain_slider.blockSignals(True)
+            self.final_fx_gain_enable_checkbox.setChecked(gain_p.get('enabled', False)) # SetValue may trigger if not blocked
+            self.final_fx_gain_slider.setValue(int(float(gain_p.get('gain_db', 0.0)))) # Ensure float then int
+            self.final_fx_gain_label.setText(f"{int(float(gain_p.get('gain_db', 0.0)))} dB")
+            self.final_fx_gain_enable_checkbox.blockSignals(False)
+            self.final_fx_gain_slider.blockSignals(False)
+            # ... Load other effect UI elements ...
+
+        else: # Should not happen if list and data are in sync
+            self.log_status("Error: Selected segment in final mix list out of sync with data.", is_error=True)
+            self.final_mix_waveform_widget.clear_selection()
+
+    def _perform_full_rir_preview_task(self, swapped_audio_path_str,
+                                       # rir_markers_from_row2 are the markers active in Row 2 when "Generate Full Preview" was clicked
+                                       # These define the *initial* state of the segments for Row 3.
+                                       # Row 3 then allows further per-segment modification of these initial RIRs/effects.
+                                       # The preview generated by this task reflects the Row 2 settings.
+                                       rir_markers_from_row2, use_s2r_mode_from_row2,
+                                       s2r_wet_mix_percentage_from_row2, estimated_s2r_rir_path_from_row2,
+                                       progress_callback, log_callback):
+        
+        swapped_audio_path = Path(swapped_audio_path_str)
+        preview_output_audio_path = TMP_DIR / "row3_full_preview_temp.wav"
+
+        progress_callback(0, "Initializing RIR preview generation...")
+
+        try:
+            swapped_audio_info = sf.info(str(swapped_audio_path))
+            swapped_audio_sr = swapped_audio_info.samplerate
+            swapped_audio_duration_ms = int(swapped_audio_info.duration * 1000)
+        except Exception as e:
+            raise Exception(f"Failed to get info for swapped audio {swapped_audio_path}: {e}")
+
+        if use_s2r_mode_from_row2:
+            if estimated_s2r_rir_path_from_row2 and estimated_s2r_rir_path_from_row2.exists():
+                rir_waveform_data, rir_sr_data = librosa.load(str(estimated_s2r_rir_path_from_row2), sr=None, mono=True)
+                log_callback(f"Preview: Loaded estimated RIR. SR: {rir_sr_data}")
+                
+                progress_callback(10, "Preview: Applying global Speech2RIR estimated RIR...")
+                temp_reverbed_for_preview = TMP_DIR / "preview_reverbed_s2r.wav"
+                self.apply_reverb_with_rir_waveform_and_mix(
+                    str(swapped_audio_path), str(temp_reverbed_for_preview),
+                    str(preview_output_audio_path),
+                    target_sr=swapped_audio_sr,
+                    rir_waveform=rir_waveform_data, rir_sr=rir_sr_data,
+                    wet_mix_percentage=s2r_wet_mix_percentage_from_row2,
+                    progress_callback=lambda v,d: progress_callback(10 + int(v*0.8), f"Preview S2R: {d}")
+                )
+                progress_callback(90, "Preview: Global Speech2RIR RIR application complete.")
+            else:
+                raise Exception("Preview: S2R mode selected, but estimated RIR path is invalid.")
+        elif rir_markers_from_row2:
+            progress_callback(10, "Preview: Applying RIRs based on Row 2 markers for full preview...")
+            # This part is similar to _perform_final_mixdown_task's marker processing
+            # We can simplify by calling a shared helper or duplicating the logic carefully
+            # For now, let's assume a simplified version of the marker logic from _perform_final_mixdown_task
+            # is applied here, saving to preview_output_audio_path.
+            # This would involve iterating rir_markers_from_row2, applying reverb to segments, and stitching.
+            # This is a placeholder for the detailed segment processing logic:
+            log_callback("Preview: Marker-based RIR application for preview (simplified for now).")
+            # In a full implementation, you'd iterate through rir_markers_from_row2,
+            # call apply_specific_rir_to_segment or apply_reverb_to_audio_segment for each,
+            # and then stitch them together.
+            # For this example, we'll just copy the swapped audio if markers exist but processing is complex.
+            # A more complete solution would reuse the logic from _perform_final_mixdown_task's RIR loop.
+            
+            # --- Actual marker processing for preview ---
+            final_output_samples_list = []
+            last_rir_processed_end_time_ms = 0
+            total_rir_segments = len(rir_markers_from_row2)
+
+            for i, (start_s, end_s, rir_params) in enumerate(rir_markers_from_row2):
+                segment_progress_percentage = (80.0 / total_rir_segments) if total_rir_segments > 0 else 80.0
+                segment_progress_base = 10 + int(segment_progress_percentage * i)
+                progress_callback(segment_progress_base, f"Preview RIR Seg {i+1}/{total_rir_segments}")
+
+                start_ms = int(start_s * 1000); end_ms = int(end_s * 1000)
+                if start_ms > last_rir_processed_end_time_ms:
+                    y_interlude, _ = librosa.load(str(swapped_audio_path), sr=swapped_audio_sr, offset=last_rir_processed_end_time_ms/1000.0, duration=(start_ms - last_rir_processed_end_time_ms)/1000.0)
+                    final_output_samples_list.append(y_interlude)
+
+                segment_to_reverb_path = TMP_DIR / f"preview_marker_segment_{i}_input.wav"
+                y_segment_to_reverb, _ = librosa.load(str(swapped_audio_path), sr=swapped_audio_sr, offset=start_s, duration=(end_s-start_s))
+                sf.write(str(segment_to_reverb_path), y_segment_to_reverb, swapped_audio_sr)
+                reverbed_segment_output_path = TMP_DIR / f"preview_marker_segment_{i}_output.wav"
+
+                if 'rir_path' in rir_params: # Auto S2R per segment
+                    # Simplified: Assume rir_path is valid and apply it (full logic in final mixdown)
+                    # For preview, we might just copy or apply a generic effect if too complex
+                    shutil.copy(str(segment_to_reverb_path), str(reverbed_segment_output_path)) # Placeholder
+                elif 'rt60' in rir_params and 'room_dim' in rir_params: # Simulated
+                    apply_reverb_to_audio_segment(str(segment_to_reverb_path), str(reverbed_segment_output_path), target_sr=swapped_audio_sr, room_dim_list=rir_params['room_dim'], rt60_target=rir_params['rt60'], progress_callback=lambda v,d: progress_callback(int(segment_progress_base + (v/100.0 * segment_progress_percentage * 0.9)),d))
+                else: # No RIR for this segment
+                    shutil.copy(str(segment_to_reverb_path), str(reverbed_segment_output_path))
+                
+                y_reverbed_segment, _ = librosa.load(str(reverbed_segment_output_path), sr=swapped_audio_sr)
+                final_output_samples_list.append(y_reverbed_segment)
+                last_rir_processed_end_time_ms = end_ms
+            
+            if last_rir_processed_end_time_ms < swapped_audio_duration_ms:
+                y_tail, _ = librosa.load(str(swapped_audio_path), sr=swapped_audio_sr, offset=last_rir_processed_end_time_ms/1000.0)
+                final_output_samples_list.append(y_tail)
+            final_audio_stitched_np = np.concatenate(final_output_samples_list) if final_output_samples_list else np.array([])
+            sf.write(str(preview_output_audio_path), final_audio_stitched_np, swapped_audio_sr)
+            
+            progress_callback(90, "Preview: Marker-based RIR (placeholder) complete.")
+        else:
+            # Should have been caught by the initiator, but as a fallback:
+            log_callback("Preview: No RIR to apply. Using swapped audio as is for preview.")
+            shutil.copy(str(swapped_audio_path), str(preview_output_audio_path))
+            progress_callback(90, "Preview: No RIR to apply.")
+
+        progress_callback(100, "RIR Preview generation complete.")
+        return str(preview_output_audio_path)
+
+    def _apply_effects_to_segment_audio_data(self, audio_data_np, sr, segment_params_dict):
+        """
+        Applies all configured effects from segment_params_dict to audio_data_np (which should be the original/dry audio for the segment).
+        This method is responsible for applying RIR (Convolution), Volume (as Gain), and other pedalboard effects.
+        segment_params_dict is an item from self.final_mix_rir_settings[...]['params']
+        """
+        board_fx = []
+
+        # 1. Volume (applied as a Gain pedalboard effect for consistency)
+        volume_db = segment_params_dict.get('volume_db', 0.0)
+        # We can choose to apply this as the first or last Gain, or integrate it.
+        # For simplicity, let's assume it's an initial gain stage if non-zero.
+        if volume_db != 0.0: # Only add if non-zero to avoid unnecessary processing
+             board_fx.append(Gain(gain_db=volume_db)) # Use direct Gain import
+
+        # 2. RIR (Convolution)
+        sim_rir_config = segment_params_dict.get('simulated_rir')
+        s2r_rir_path_str = segment_params_dict.get('s2r_rir_path')
+
+        if s2r_rir_path_str: # Prefer S2R RIR if path is provided
+            s2r_rir_p = Path(s2r_rir_path_str)
+            if s2r_rir_p.exists():
+                try:
+                    rir_wf, rir_s_original = librosa.load(str(s2r_rir_p), sr=None, mono=True)
+                    board_fx.append(Convolution(rir_wf, sample_rate=rir_s_original)) # Pedalboard handles resampling
+                except Exception as e:
+                    self.log_status(f"Error loading S2R RIR {s2r_rir_p} for effect application: {e}", is_error=True)
+            else:
+                self.log_status(f"S2R RIR path not found: {s2r_rir_p}", is_error=True)
+        elif sim_rir_config: # Fallback to simulated RIR
+            rt60 = sim_rir_config.get('rt60', 0.5)
+            room_dim = sim_rir_config.get('room_dim', [6,4,2.8])
+            try: # Simplified RIR generation from apply_reverb_to_audio_segment
+                V = np.prod(room_dim); Sx, Sy, Sz = room_dim; S_total = 2 * (Sx*Sy + Sx*Sz + Sy*Sz)
+                alpha = np.clip(0.161 * V / (rt60 * S_total) if S_total > 0 and rt60 > 0 else 0.5, 0.01, 0.99)
+                room = pra.ShoeBox(room_dim, fs=sr, materials=pra.Material(alpha), max_order=3) # max_order=3 for speed
+                room.add_source([room_dim[0]/2, room_dim[1]/2, room_dim[2]/2])
+                mic_pos = [min(max(room.source_locs[0][i] + (0.1 if i==0 else 0), 0.01), room_dim[i]-0.01) for i in range(3)]
+                room.add_microphone_array(pra.MicrophoneArray(np.array([mic_pos]).T, fs=sr))
+                room.compute_rir()
+                if room.rir and room.rir[0] and room.rir[0][0] is not None and len(room.rir[0][0]) > 0:
+                    board_fx.append(Convolution(room.rir[0][0].astype(np.float32), sample_rate=sr))
+            except Exception as e:
+                self.log_status(f"Error generating simulated RIR for effect application: {e}", is_error=True)
+
+        # 3. Other Pedalboard Effects from the 'effects' sub-dictionary
+        effects_config = segment_params_dict.get('effects', {})
+        
+        gain_effect_config = effects_config.get('Gain', {'enabled': False, 'gain_db': 0.0})
+        if gain_effect_config.get('enabled', False):
+            board_fx.append(Gain(gain_db=float(gain_effect_config.get('gain_db', 0.0)))) # Use direct Gain import
+        
+        # ... Add logic for Compressor, EQ, Reverb, etc. based on effects_config ...
+
+        if not board_fx: return audio_data_np # No effects to apply
+
+        board = Pedalboard(board_fx) # Constructor does not take sample_rate
+
+        processed_audio = board(audio_data_np.T if audio_data_np.ndim > 1 else audio_data_np, sample_rate=sr) # Pass sample_rate to process method
+        return processed_audio.T if audio_data_np.ndim > 1 and processed_audio.ndim > 1 else processed_audio
+
     def apply_reverb_with_rir_waveform_and_mix(self,
        input_audio_path_str: str, temp_reverbed_audio_path_str: str, 
        final_output_audio_path_str: str, target_sr: int, 
@@ -3389,6 +4124,19 @@ class MainWindow(QMainWindow):
             progress_callback(100, "Specific RIR application complete.")
         self.log_status(f"Segment processed with specific RIR: {output_audio_path_str}")
 
+    def _on_final_mix_waveform_marker_clicked(self, clicked_start_s, clicked_end_s):
+        for i, seg_info in enumerate(self.final_mix_rir_settings):
+            # Allow for small float precision issues
+            if abs(seg_info['start_s'] - clicked_start_s) < 0.01 and \
+               abs(seg_info['end_s'] - clicked_end_s) < 0.01:
+                if self.final_mix_segment_list.currentRow() != i:
+                    self.final_mix_segment_list.setCurrentRow(i)
+                # _on_final_mix_segment_selected will be called automatically by setCurrentRow
+                # or if it was already selected, we ensure its params are loaded.
+                self._on_final_mix_segment_selected() 
+                self.log_status(f"Selected segment {i+1} via waveform click.")
+                return
+        self.log_status(f"Clicked waveform region ({clicked_start_s:.2f}-{clicked_end_s:.2f}) does not match a defined segment in Row 3.", is_error=False)
 # --- Main Application Execution ---
 if __name__ == "__main__":
     app = QApplication(sys.argv)
