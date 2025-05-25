@@ -87,12 +87,12 @@ from pedalboard import Convolution, Pedalboard
 # --- PySide6 Imports ---
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QPushButton, QLabel, QLineEdit, QFileDialog, QSlider, QCheckBox,
+    QPushButton, QLabel, QLineEdit, QFileDialog, QSlider, QCheckBox, QGridLayout, QTabWidget,
     QProgressBar, QTextEdit, QGroupBox, QScrollArea, QComboBox, QListWidget, 
     QListWidgetItem, QMessageBox, QSplitter
 )
-from PySide6.QtCore import Qt, QThread, Signal, Slot, QUrl, QTimer, QRectF, QPointF
-from PySide6.QtGui import QIcon, QPainter, QPen, QColor, QBrush, QPolygonF
+from PySide6.QtCore import Qt, QThread, Signal, Slot, QUrl, QTimer, QRectF, QPointF, QMetaObject
+from PySide6.QtGui import QIcon, QPainter, QPen, QColor, QBrush, QPolygonF, QDoubleValidator
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtWidgets import QWidget
 
@@ -212,8 +212,6 @@ def _process_whisper_features_robust(audio_16k_tensor, whisper_model, whisper_fe
 
         if not features_list:
             print("Warning: Whisper feature list is empty after chunking. Input audio might be too short or all chunks were skipped.")
-            # If original audio was very short but still processed by the first 'if' block, this won't be hit.
-            # This case is for when long audio processing yields no usable features.
             return torch.empty((1,0,d_model), device=device, dtype=torch.float32)
 
         features = torch.cat(features_list, dim=1)
@@ -557,7 +555,7 @@ def estimate_rt60_from_audio(audio_path_str, progress_callback=None):
     audio, fs = librosa.load(audio_path_str, sr=None, mono=True)
     if progress_callback: progress_callback(50, "Estimating RT60...")
     estimator = BlindRT60(fs=fs)
-    rt60 = estimator.estimate(audio) 
+    rt60 = estimator.estimate(audio, fs) 
     if progress_callback: progress_callback(100, f"Estimated RT60: {rt60:.3f}s")
     return rt60
 
@@ -725,8 +723,9 @@ class WaveformWidget(QWidget):
                 cursor_x = self._time_to_x(self.playback_cursor_pos_sec)
                 painter.drawLine(QPointF(cursor_x, 0), QPointF(cursor_x, height))
         else:
-            painter.setPen(Qt.white)
+            painter.setPen(Qt.white) # Or another contrasting color for your theme
             painter.drawText(self.rect(), Qt.AlignCenter, "No audio loaded")
+
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton and self.y_data_normalized is not None and self.duration_sec > 0:
@@ -793,29 +792,37 @@ class WaveformWidget(QWidget):
 
 # --- Worker Thread ---
 class WorkerThread(QThread):
+    progress = Signal(int, str)
+    finished = Signal(object, str)
+    log_message = Signal(str, bool) # message, is_error
 
-    progress = Signal(int, str) 
-    finished = Signal(object, str) 
-    
     def __init__(self, func, *args, **kwargs):
         super().__init__()
         self.func = func
         self.args = args
         self.kwargs = kwargs
 
+    def _progress_callback_adapter(self, value, desc):
+        self.progress.emit(int(value), desc)
+
+    def _log_callback_adapter(self, message, is_error=False):
+        self.log_message.emit(message, is_error)
+
     def run(self):
         try:
-            self.kwargs['progress_callback'] = self.progress_callback_adapter
+            self.kwargs['progress_callback'] = self._progress_callback_adapter
+            # Add log_callback if the target function expects it
+            if 'log_callback' in self.func.__code__.co_varnames:
+                 self.kwargs['log_callback'] = self._log_callback_adapter
             result = self.func(*self.args, **self.kwargs)
             self.finished.emit(result, "Task completed successfully.")
         except Exception as e:
             import traceback
             tb_str = traceback.format_exc()
             print(f"Error in worker thread: {e}\n{tb_str}")
-            self.finished.emit(None, f"Error: {str(e)}") 
-            
-    def progress_callback_adapter(self, value, desc):
-        self.progress.emit(int(value), desc)
+            self.log_message.emit(f"Worker Error: {str(e)}\n{tb_str}", True)
+            self.finished.emit(None, f"Error: {str(e)}")
+
 
 # --- Main Window ---
 class MainWindow(QMainWindow):
@@ -836,7 +843,9 @@ class MainWindow(QMainWindow):
         self.source_audio_full_path = None 
         self.source_audio_sr = None
         self.source_audio_duration_sec = 0
+        self.source_video_fps = None # To store video FPS
         self.source_time_markers = [] 
+
 
         self.swapped_audio_full_path = None
         self.swapped_audio_markers = [] 
@@ -908,39 +917,10 @@ class MainWindow(QMainWindow):
         input_files_layout.addLayout(output_dir_layout)
         input_files_group.setLayout(input_files_layout)
         left_top_pane_layout.addWidget(input_files_group) # Add to left pane
-
         config_group = QGroupBox("Global Configuration")
         config_layout = QVBoxLayout()
-
-        env_room_layout = QHBoxLayout()
-        env_layout = QVBoxLayout()
-        env_layout.addWidget(QLabel("BlindRT60 - Environment:"))
-        self.environment_combo = QComboBox()
-        self.environment_combo.addItems(["Living Room", "Outside"]) # Consistent casing
-        env_layout.addWidget(self.environment_combo)
-        env_room_layout.addLayout(env_layout)
-
-        # room_dim_layout_v = QVBoxLayout()
-        # room_dim_layout_v.addWidget(QLabel("Room Dimensions (X,Y,Z m):"))
-        # self.room_dim_edit = QLineEdit("8,7,3.2") 
-        # room_dim_layout_v.addWidget(self.room_dim_edit)
-        # env_room_layout.addLayout(room_dim_layout_v)
-        # config_layout.addLayout(env_room_layout)
-
-        # rt60_calc_layout = QHBoxLayout()
-        # self.calculate_rt60_button = QPushButton("Calc RT60 (Source)")
-        # rt60_calc_layout.addWidget(self.calculate_rt60_button)
-        # rt60_display_v_layout = QVBoxLayout()
-        # rt60_display_v_layout.addWidget(QLabel("BlindRT60 - Estimated Source RT60 (s):"))
-        # self.rt60_display_edit = QLineEdit()
-        # self.rt60_display_edit.setReadOnly(True); self.rt60_display_edit.setPlaceholderText("N/A")
-        # rt60_display_v_layout.addWidget(self.rt60_display_edit)
-        # rt60_calc_layout.addLayout(rt60_display_v_layout)
-        # config_layout.addLayout(rt60_calc_layout)
-        # --- Top Area with Two Columns ---
         top_columns_layout = QHBoxLayout()
 
-        # Left Column
         left_column_v_layout = QVBoxLayout()
         left_column_v_layout.addWidget(QLabel("BlindRT60 - Environment:"))
         self.environment_combo = QComboBox()
@@ -948,19 +928,18 @@ class MainWindow(QMainWindow):
         left_column_v_layout.addWidget(self.environment_combo)
         self.calculate_rt60_button = QPushButton("Calc RT60 (Source)")
         left_column_v_layout.addWidget(self.calculate_rt60_button)
-        left_column_v_layout.addStretch(1) # Push elements to the top
+        left_column_v_layout.addStretch(1) 
         top_columns_layout.addLayout(left_column_v_layout)
 
-        # Right Column
         right_column_v_layout = QVBoxLayout()
         right_column_v_layout.addWidget(QLabel("Room Dimensions (X,Y,Z m):"))
-        self.room_dim_edit = QLineEdit("8,7,3.2") # Default from existing code in main_app2.py
+        self.room_dim_edit = QLineEdit("8,7,3.2") 
         right_column_v_layout.addWidget(self.room_dim_edit)
         right_column_v_layout.addWidget(QLabel("BlindRT60 - Estimated Source RT60 (s):"))
         self.rt60_display_edit = QLineEdit()
         self.rt60_display_edit.setReadOnly(True); self.rt60_display_edit.setPlaceholderText("N/A")
         right_column_v_layout.addWidget(self.rt60_display_edit)
-        right_column_v_layout.addStretch(1) # Push elements to the top
+        right_column_v_layout.addStretch(1) 
         top_columns_layout.addLayout(right_column_v_layout)
 
         config_layout.addLayout(top_columns_layout)
@@ -972,33 +951,176 @@ class MainWindow(QMainWindow):
         hf_layout_v.addWidget(self.hf_token_edit)
         hf_scene_layout.addLayout(hf_layout_v)
 
-        self.detect_scene_cuts_button = QPushButton("Detect Scene Cuts in Video")
-        if not SCENEDETECT_AVAILABLE:
-            self.detect_scene_cuts_button.setEnabled(False)
-            self.detect_scene_cuts_button.setToolTip("PySceneDetect library not installed.")
-        hf_scene_layout.addWidget(self.detect_scene_cuts_button, 0, Qt.AlignBottom) # Align to bottom if text is shorter
-        config_layout.addLayout(hf_scene_layout)
-        config_group.setLayout(config_layout)
-        left_top_pane_layout.addWidget(config_group) # Add to left pane
-        
-        top_row_layout.addWidget(left_top_pane_widget, 1) # Add left pane to top_row with stretch 1
+        config_layout.addLayout(hf_scene_layout) # Keep adding to config_layout
+        config_group.setLayout(config_layout) # Set layout for the group
+        top_row_layout.addWidget(left_top_pane_widget, 1) 
         
         self.main_layout.addLayout(top_row_layout)
         
-        # --- Main Splitter (Define it before trying to add widgets to its children) ---
+        # --- VC Parameters Scroll Area (moved to top row, right side) ---
+        vc_params_scroll_area = QScrollArea()
+        vc_params_scroll_area.setMinimumWidth(300) # Adjusted width
+        vc_params_scroll_area.setWidgetResizable(True)
+
+        # --- Create Tab Widget and Individual Tabs ---
+        self.settings_tab_widget = QTabWidget()
+
+        # --- Tab 0: Global Configuration (Moved Here) ---
+        global_config_tab = QWidget()
+        global_config_layout = QVBoxLayout(global_config_tab)
+        # config_group is already created and populated from above
+        global_config_layout.addWidget(config_group)
+        global_config_layout.addStretch(1)
+        self.settings_tab_widget.addTab(global_config_tab, "Global Config")
+
+        # --- Tab 1: Source Pre-processing ---
+        source_preproc_tab = QWidget()
+        source_preproc_layout = QVBoxLayout(source_preproc_tab)
+        echo_reduction_group = QGroupBox("Source Pre-processing")
+        echo_reduction_layout = QVBoxLayout()
+        self.reduce_source_echo_checkbox = QCheckBox("Reduce Source Echo (via ClearVoice SE before Voice Conversion)")
+        echo_reduction_layout.addWidget(self.reduce_source_echo_checkbox)
+        self.source_echo_rt60_threshold_edit = QLineEdit("0.7")
+        echo_reduction_layout.addWidget(QLabel("RT60 Threshold for Echo Reduction (s):"))
+        echo_reduction_layout.addWidget(self.source_echo_rt60_threshold_edit)
+        echo_reduction_group.setLayout(echo_reduction_layout)
+        source_preproc_layout.addWidget(echo_reduction_group)
+        source_preproc_layout.addStretch(1)
+        self.settings_tab_widget.addTab(source_preproc_tab, "Source Pre-process")
+
+        # --- Tab 2: Voice Conversion Model Parameters ---
+        vc_params_tab = QWidget()
+        vc_params_tab_layout = QVBoxLayout(vc_params_tab)
+        vc_params_group = QGroupBox("Voice Conversion Model Parameters")
+        vc_params_sliders_layout = QGridLayout() # Use QGridLayout for better alignment
+        # Diffusion Steps
+        vc_params_sliders_layout.addWidget(QLabel("Diffusion Steps:"), 0, 0)
+        self.diffusion_steps_slider = QSlider(Qt.Horizontal)
+        self.diffusion_steps_slider.setRange(10, 100); self.diffusion_steps_slider.setValue(25)
+        vc_params_sliders_layout.addWidget(self.diffusion_steps_slider, 0, 1)
+        self.diffusion_steps_label = QLabel("25")
+        vc_params_sliders_layout.addWidget(self.diffusion_steps_label, 0, 2)
+
+        # Length Adjustment
+        vc_params_sliders_layout.addWidget(QLabel("Length Adjustment:"), 1, 0)
+        self.length_adjust_slider = QSlider(Qt.Horizontal)
+        self.length_adjust_slider.setRange(50, 150); self.length_adjust_slider.setValue(100) 
+        vc_params_sliders_layout.addWidget(self.length_adjust_slider, 1, 1)
+        self.length_adjust_label = QLabel("1.00")
+        vc_params_sliders_layout.addWidget(self.length_adjust_label, 1, 2)
+        
+        # Inference CFG Rate
+        vc_params_sliders_layout.addWidget(QLabel("Inference CFG Rate:"), 2, 0)
+        self.cfg_rate_slider = QSlider(Qt.Horizontal)
+        self.cfg_rate_slider.setRange(10, 200); self.cfg_rate_slider.setValue(70) 
+        vc_params_sliders_layout.addWidget(self.cfg_rate_slider, 2, 1)
+        self.cfg_rate_label = QLabel("0.70")
+        vc_params_sliders_layout.addWidget(self.cfg_rate_label, 2, 2)
+        
+        # Pitch Shift
+        vc_params_sliders_layout.addWidget(QLabel("Pitch Shift (Semitones):"), 3, 0)
+        self.pitch_shift_slider = QSlider(Qt.Horizontal)
+        self.pitch_shift_slider.setRange(-12, 12); self.pitch_shift_slider.setValue(0)
+        vc_params_sliders_layout.addWidget(self.pitch_shift_slider, 3, 1)
+        self.pitch_shift_label = QLabel("0")
+        vc_params_sliders_layout.addWidget(self.pitch_shift_label, 3, 2)
+        
+        vc_params_sliders_layout.setColumnStretch(1, 1) # Make slider column stretch
+        
+        # Layout for inside the VC Params GroupBox
+        vc_params_group_internal_layout = QVBoxLayout()
+        vc_params_group_internal_layout.addLayout(vc_params_sliders_layout)
+        
+        f0_checkboxes_layout = QHBoxLayout()
+        self.f0_checkbox = QCheckBox("Use F0 Conditioned Model")
+        self.auto_f0_checkbox = QCheckBox("Auto Adjust F0"); self.auto_f0_checkbox.setChecked(True)
+        f0_checkboxes_layout.addWidget(self.f0_checkbox)
+        f0_checkboxes_layout.addWidget(self.auto_f0_checkbox)
+        vc_params_group_internal_layout.addLayout(f0_checkboxes_layout)
+        vc_params_group.setLayout(vc_params_group_internal_layout)
+        vc_params_tab_layout.addWidget(vc_params_group)
+        vc_params_tab_layout.addStretch(1)
+        self.settings_tab_widget.addTab(vc_params_tab, "Voice Conversion Params")
+
+        # --- Tab 3: Scene Detection Speed Options ---
+        scene_detection_tab = QWidget()
+        scene_detection_layout = QVBoxLayout(scene_detection_tab)
+        scene_detection_options_group = QGroupBox("Scene Detection Options")
+        scene_detection_options_layout = QVBoxLayout()
+
+        scene_detection_options_layout.addWidget(QLabel("Detector:"))
+        self.sd_detector_combo = QComboBox()
+        self.sd_detector_combo.addItems([
+            "ContentDetector (Default)", "HashDetector (Faster)", 
+            "AdaptiveDetector", "HistogramDetector (Faster, Experimental)"
+        ])
+        self.sd_detector_combo.setToolTip("Choose the algorithm for scene detection.\nFaster options might be less accurate.")
+        scene_detection_options_layout.addWidget(self.sd_detector_combo)
+
+        self.sd_auto_downscale_checkbox = QCheckBox("Enable Auto Downscaling (Recommended)")
+        self.sd_auto_downscale_checkbox.setChecked(True)
+        self.sd_auto_downscale_checkbox.setToolTip("Automatically reduces video resolution during detection for speed.\nRecommended for faster processing, especially on high-res videos.")
+        scene_detection_options_layout.addWidget(self.sd_auto_downscale_checkbox)
+        
+        downscale_layout = QHBoxLayout()
+        downscale_layout.addWidget(QLabel("Manual Downscale Factor:")) # Text updated
+        self.sd_manual_downscale_edit = QLineEdit("1") 
+        self.sd_manual_downscale_edit.setToolTip("Integer >= 1. Higher values are faster but less accurate (e.g., 2 means half resolution).\nOnly used if Auto Downscaling is disabled.")
+        downscale_layout.addWidget(self.sd_manual_downscale_edit)
+        scene_detection_options_layout.addLayout(downscale_layout)
+
+        # New UI for "Check 1 frame every X seconds"
+        skip_layout_seconds = QHBoxLayout()
+        skip_layout_seconds.addWidget(QLabel("Process 1 frame every (seconds):"))
+        self.sd_check_every_seconds_edit = QLineEdit("0.5") # Default to 0.5 second
+        self.sd_check_every_seconds_edit.setToolTip("e.g., 0.5, 1, 2.0. Determines Frame Skip based on video FPS.\nProcessing fewer frames significantly speeds up detection but reduces accuracy.")
+        double_validator_positive = QDoubleValidator(0.01, 3600.0, 2) # Min 0.01s, Max 1hr, 2 decimals
+        double_validator_positive.setNotation(QDoubleValidator.StandardNotation)
+        self.sd_check_every_seconds_edit.setValidator(double_validator_positive)
+        skip_layout_seconds.addWidget(self.sd_check_every_seconds_edit)
+        
+        self.sd_calculated_frame_skip_label = QLabel("Approx. Frame Skip: N/A")
+        skip_layout_seconds.addWidget(self.sd_calculated_frame_skip_label)
+        scene_detection_options_layout.addLayout(skip_layout_seconds)
+
+        skip_layout = QHBoxLayout()
+        skip_layout.addWidget(QLabel("Manual Frame Skip:")) # Text updated
+        self.sd_frame_skip_edit = QLineEdit("0") 
+        self.sd_frame_skip_edit.setToolTip("Integer >= 0. Higher values skip more frames (faster, less accurate).\nThis is automatically calculated if 'Process 1 frame every X seconds' is used.")
+        self.sd_frame_skip_edit.setReadOnly(True) # Make it read-only as it's auto-calculated now
+        skip_layout.addWidget(self.sd_frame_skip_edit)
+        scene_detection_options_layout.addLayout(skip_layout)
+        
+        threshold_layout = QHBoxLayout()
+        threshold_layout.addWidget(QLabel("ContentDetector Threshold:"))
+        self.sd_content_threshold_edit = QLineEdit("27.0")
+        self.sd_content_threshold_edit.setToolTip("Threshold for ContentDetector. Lower is more sensitive. Default: 27.0")
+        threshold_layout.addWidget(self.sd_content_threshold_edit)
+        scene_detection_options_layout.addLayout(threshold_layout)
+        
+        scene_detection_options_group.setLayout(scene_detection_options_layout)
+        scene_detection_layout.addWidget(scene_detection_options_group)
+        scene_detection_layout.addStretch(1)
+        self.settings_tab_widget.addTab(scene_detection_tab, "Scene Detection")
+
+        vc_params_scroll_area.setWidget(self.settings_tab_widget) # Set TabWidget to ScrollArea
+        top_row_layout.addWidget(vc_params_scroll_area, 1) # Add to top row
+
+
+        # --- Main Splitter (Left: Source, Right: Swapped/RIR) ---
         main_splitter = QSplitter(Qt.Horizontal)
 
         # --- Source Audio Pane (Left side of Splitter) ---
         source_audio_pane = QWidget()
         source_audio_layout = QVBoxLayout(source_audio_pane)
-        source_audio_pane.setMinimumWidth(200) # Adjusted from 400 to give more space to center
+        source_audio_pane.setMinimumWidth(200)
 
         source_waveform_group = QGroupBox("Source Audio (Voice Conversion Marking)")
         source_waveform_layout = QVBoxLayout()
         self.source_waveform_widget = WaveformWidget(self) 
         source_waveform_layout.addWidget(self.source_waveform_widget, stretch=1)
         source_waveform_group.setLayout(source_waveform_layout) 
-        source_audio_layout.addWidget(source_waveform_group, stretch=0) # Waveform group takes minimum height
+        source_audio_layout.addWidget(source_waveform_group, stretch=0) 
 
         audio_ctrl_layout = QHBoxLayout()
         self.play_source_button = QPushButton("Play Source") 
@@ -1009,194 +1131,11 @@ class MainWindow(QMainWindow):
         audio_ctrl_layout.addWidget(self.stop_source_button)
         source_audio_layout.addLayout(audio_ctrl_layout)
 
-        marker_controls_group = QGroupBox("Time Markers & Speaker Diarization")
+        marker_controls_group = QGroupBox("Time Markers / Speaker Diarization")
         marker_controls_layout = QVBoxLayout()
 
         add_apply_marker_buttons_layout = QHBoxLayout() 
-        self.mark_full_audio_button = QPushButton("Mark Full Audio")
-        self.mark_full_audio_button.setToolTip("Clears existing markers and adds a single marker spanning the entire source audio duration.")
-        add_apply_marker_buttons_layout.addWidget(self.mark_full_audio_button)
-
-        speaker_diar_layout = QHBoxLayout()
-        self.detect_speakers_button = QPushButton("Detect Speakers")
-        if not PYANNOTE_AVAILABLE:
-            self.detect_speakers_button.setEnabled(False)
-            self.detect_speakers_button.setToolTip("pyannote.audio not installed")
-        speaker_diar_layout.addWidget(self.detect_speakers_button)
-        self.speaker_list_combo = QComboBox()
-        self.speaker_list_combo.setPlaceholderText("Detected Speakers")
-        speaker_diar_layout.addWidget(self.speaker_list_combo)
-        marker_controls_layout.addLayout(speaker_diar_layout)
-
-        self.apply_speaker_markers_button = QPushButton("Apply Speaker Markers")
-        add_apply_marker_buttons_layout.addWidget(self.apply_speaker_markers_button)
-        marker_controls_layout.addLayout(add_apply_marker_buttons_layout)
-        marker_controls_layout.addWidget(QLabel("Current Time Markers (Start - End seconds):"))
-        self.source_marker_list_widget = QListWidget()
-        self.source_marker_list_widget.setSelectionMode(QListWidget.ExtendedSelection) 
-        marker_controls_layout.addWidget(self.source_marker_list_widget)
-        marker_buttons_layout = QHBoxLayout()
-        self.remove_selected_source_markers_button = QPushButton("Remove Selection Markers")
-        self.clear_source_markers_button = QPushButton("Clear All Markers")
-        marker_buttons_layout.addWidget(self.remove_selected_source_markers_button)
-        marker_buttons_layout.addWidget(self.clear_source_markers_button)
-        marker_controls_layout.addLayout(marker_buttons_layout)
-        marker_controls_group.setLayout(marker_controls_layout)
-        source_audio_layout.addWidget(marker_controls_group, stretch=1)
-        
-        # Example: Add UI elements for scene detection speedup
-        # In your QGroupBox for scene detection or a new one:
-        scene_detection_options_group = QGroupBox("Scene Detection Speed Options")
-        scene_detection_options_layout = QVBoxLayout()
-
-        self.sd_detector_combo = QComboBox()
-        self.sd_detector_combo.addItems(["ContentDetector (Default)", "HashDetector (Faster)", "AdaptiveDetector", "HistogramDetector (Faster)"])
-        scene_detection_options_layout.addWidget(QLabel("Detector:"))
-        scene_detection_options_layout.addWidget(self.sd_detector_combo)
-
-        self.sd_auto_downscale_checkbox = QCheckBox("Enable Auto Downscaling (Recommended)")
-        self.sd_auto_downscale_checkbox.setChecked(True)
-        scene_detection_options_layout.addWidget(self.sd_auto_downscale_checkbox)
-        
-        downscale_layout = QHBoxLayout()
-        downscale_layout.addWidget(QLabel("Manual Downscale Factor (if auto disabled):"))
-        self.sd_manual_downscale_edit = QLineEdit("1") # 1 means no downscale if auto is off
-        self.sd_manual_downscale_edit.setToolTip("Integer >= 1. Higher values are faster but less accurate.")
-        downscale_layout.addWidget(self.sd_manual_downscale_edit)
-        scene_detection_options_layout.addLayout(downscale_layout)
-
-        skip_layout = QHBoxLayout()
-        skip_layout.addWidget(QLabel("Frame Skip:"))
-        self.sd_frame_skip_edit = QLineEdit("0") # 0 means no frame skip
-        self.sd_frame_skip_edit.setToolTip("Integer >= 0. Higher values skip more frames (faster, less accurate).")
-        skip_layout.addWidget(self.sd_frame_skip_edit)
-        scene_detection_options_layout.addLayout(skip_layout)
-        
-        # Detector-specific threshold (example for ContentDetector)
-        threshold_layout = QHBoxLayout()
-        threshold_layout.addWidget(QLabel("ContentDetector Threshold:"))
-        self.sd_content_threshold_edit = QLineEdit("27.0")
-        self.sd_content_threshold_edit.setToolTip("Lower is more sensitive. Default: 27.0")
-        threshold_layout.addWidget(self.sd_content_threshold_edit)
-        scene_detection_options_layout.addLayout(threshold_layout)
-        
-        # Add similar QLineEdit for HashDetector threshold if you implement it as selectable
-        # self.sd_hash_threshold_edit = QLineEdit("0.25") ...
-
-        scene_detection_options_group.setLayout(scene_detection_options_layout)
-        
-        # Add this group to your main layout, e.g.,
-        # self.main_layout.addWidget(scene_detection_options_group) 
-        # Or, more likely, within a specific settings pane. For this example, I'll assume
-
-        source_audio_layout.addWidget(scene_detection_options_group) # Add to source_audio_layout
-
-        vc_params_scroll_area = QScrollArea()
-        vc_params_scroll_area.setMinimumWidth(250)
-        vc_params_scroll_area.setWidgetResizable(True)
-        vc_params_widget = QWidget()
-        vc_params_main_layout = QVBoxLayout(vc_params_widget)
-        vc_params_group = QGroupBox("Voice Conversion Model Parameters")
-        vc_params_layout = QVBoxLayout()
-
-        # Echo Reduction Pre-processing
-        echo_reduction_group = QGroupBox("Source Pre-processing")
-        echo_reduction_layout = QVBoxLayout()
-        self.reduce_source_echo_checkbox = QCheckBox("Reduce Source Echo (via ClearVoice SE before Voice Conversion)")
-        echo_reduction_layout.addWidget(self.reduce_source_echo_checkbox)
-        self.source_echo_rt60_threshold_edit = QLineEdit("0.7")
-        echo_reduction_layout.addWidget(QLabel("RT60 Threshold for Echo Reduction (s):"))
-        echo_reduction_layout.addWidget(self.source_echo_rt60_threshold_edit)
-        echo_reduction_group.setLayout(echo_reduction_layout)
-        vc_params_layout.addWidget(echo_reduction_group)
-
-        # --- Row 1: Diffusion Steps & Length Adjustment ---
-        vc_params_row1_layout = QHBoxLayout()
-
-        # Diffusion Steps VBox
-        diffusion_steps_v_layout = QVBoxLayout()
-        diffusion_steps_v_layout.addWidget(QLabel("Diffusion Steps:"))
-        self.diffusion_steps_slider = QSlider(Qt.Horizontal)
-        self.diffusion_steps_slider.setRange(10, 100); self.diffusion_steps_slider.setValue(25)
-        self.diffusion_steps_label = QLabel("25")
-        ds_layout = QHBoxLayout(); ds_layout.addWidget(self.diffusion_steps_slider); ds_layout.addWidget(self.diffusion_steps_label)
-        diffusion_steps_v_layout.addLayout(ds_layout)
-        vc_params_row1_layout.addLayout(diffusion_steps_v_layout)
-
-        # Length Adjustment VBox
-        length_adjust_v_layout = QVBoxLayout()
-        length_adjust_v_layout.addWidget(QLabel("Length Adjustment:"))
-        self.length_adjust_slider = QSlider(Qt.Horizontal)
-        self.length_adjust_slider.setRange(50, 150); self.length_adjust_slider.setValue(100) 
-        self.length_adjust_label = QLabel("1.00")
-        la_layout = QHBoxLayout(); la_layout.addWidget(self.length_adjust_slider); la_layout.addWidget(self.length_adjust_label)
-        length_adjust_v_layout.addLayout(la_layout)
-        vc_params_row1_layout.addLayout(length_adjust_v_layout)
-        
-        #vc_params_layout.addLayout(vc_params_row1_layout) # Add first row of paired sliders
-
-        # --- Row 2: Inference CFG Rate & Pitch Shift ---
-        #vc_params_row2_layout = QHBoxLayout()
-
-        # Inference CFG Rate VBox
-        cfg_rate_v_layout = QVBoxLayout()
-        cfg_rate_v_layout.addWidget(QLabel("Inference CFG Rate:"))
-        self.cfg_rate_slider = QSlider(Qt.Horizontal)
-        self.cfg_rate_slider.setRange(10, 200); self.cfg_rate_slider.setValue(70) 
-        self.cfg_rate_label = QLabel("0.70")
-        cf_layout = QHBoxLayout(); cf_layout.addWidget(self.cfg_rate_slider); cf_layout.addWidget(self.cfg_rate_label)
-        cfg_rate_v_layout.addLayout(cf_layout)
-        vc_params_row1_layout.addLayout(cfg_rate_v_layout)
-        
-        # Pitch Shift VBox
-        pitch_shift_v_layout = QVBoxLayout()
-        pitch_shift_v_layout.addWidget(QLabel("Pitch Shift (Semitones):"))
-        self.pitch_shift_slider = QSlider(Qt.Horizontal)
-        self.pitch_shift_slider.setRange(-12, 12); self.pitch_shift_slider.setValue(0)
-        self.pitch_shift_label = QLabel("0")
-        ps_layout = QHBoxLayout(); ps_layout.addWidget(self.pitch_shift_slider); ps_layout.addWidget(self.pitch_shift_label)
-        pitch_shift_v_layout.addLayout(ps_layout)
-        vc_params_row1_layout.addLayout(pitch_shift_v_layout)
-
-        vc_params_layout.addLayout(vc_params_row1_layout) # Add second row of paired sliders
-        
-        f0_checkboxes_layout = QHBoxLayout()
-        self.f0_checkbox = QCheckBox("Use F0 Conditioned Model")
-        self.auto_f0_checkbox = QCheckBox("Auto Adjust F0"); self.auto_f0_checkbox.setChecked(True)
-        f0_checkboxes_layout.addWidget(self.f0_checkbox)
-        f0_checkboxes_layout.addWidget(self.auto_f0_checkbox)
-        vc_params_layout.addLayout(f0_checkboxes_layout)
-        vc_params_group.setLayout(vc_params_layout)
-        vc_params_main_layout.addWidget(vc_params_group)
-        vc_params_main_layout.addStretch(1) 
-        vc_params_scroll_area.setWidget(vc_params_widget)
-        top_row_layout.addWidget(vc_params_scroll_area, 1) # Add stretch factor
-
-
-        main_splitter = QSplitter(Qt.Horizontal)
-
-        source_audio_pane = QWidget()
-        source_audio_layout = QVBoxLayout(source_audio_pane)
-        source_audio_pane.setMinimumWidth(200)
-        source_waveform_group = QGroupBox("Source Audio (Voice Conversion Marking)")
-        source_waveform_layout = QVBoxLayout()
-        self.source_waveform_widget = WaveformWidget(self) 
-        source_waveform_layout.addWidget(self.source_waveform_widget, stretch=1)
-        source_waveform_group.setLayout(source_waveform_layout) 
-        source_audio_layout.addWidget(source_waveform_group, stretch=0) # Waveform group takes minimum height
-        audio_ctrl_layout = QHBoxLayout()
-        self.play_source_button = QPushButton("Play Source") # Shorter
-        self.pause_source_button = QPushButton("Pause")
-        self.stop_source_button = QPushButton("Stop")
-        audio_ctrl_layout.addWidget(self.play_source_button)
-        audio_ctrl_layout.addWidget(self.pause_source_button)
-        audio_ctrl_layout.addWidget(self.stop_source_button)
-        source_audio_layout.addLayout(audio_ctrl_layout)
-        marker_controls_group = QGroupBox("Time Markers & Speaker Diarization")
-        marker_controls_layout = QVBoxLayout()
-
-        add_apply_marker_buttons_layout = QHBoxLayout() # Keep this layout for future buttons if needed
-        self.mark_full_audio_button = QPushButton("Mark Full Audio")
+        self.mark_full_audio_button = QPushButton("Mark Full Audio for swap")
         self.mark_full_audio_button.setToolTip("Clears existing markers and adds a single marker spanning the entire source audio duration.")
         add_apply_marker_buttons_layout.addWidget(self.mark_full_audio_button)
 
@@ -1228,36 +1167,33 @@ class MainWindow(QMainWindow):
         source_audio_layout.addWidget(marker_controls_group, stretch=1)
         main_splitter.addWidget(source_audio_pane)
 
-
+        # --- Swapped Audio Pane (Right side of Splitter) ---
         swapped_audio_pane = QWidget()
         swapped_audio_layout = QVBoxLayout(swapped_audio_pane)
-        swapped_audio_pane.setMinimumWidth(400)
+        swapped_audio_pane.setMinimumWidth(200) # Consistent minimum width
         swapped_waveform_group = QGroupBox("Swapped Audio (RIR / Preview)")
         swapped_waveform_layout = QVBoxLayout()
         self.swapped_audio_waveform_widget = WaveformWidget(self)
         swapped_waveform_layout.addWidget(self.swapped_audio_waveform_widget, stretch=1)
         swapped_waveform_group.setLayout(swapped_waveform_layout)
-        swapped_audio_layout.addWidget(swapped_waveform_group, stretch=0) # Changed stretch to 0
+        swapped_audio_layout.addWidget(swapped_waveform_group, stretch=0) 
         swapped_audio_ctrl_layout = QHBoxLayout()
-        self.play_swapped_button = QPushButton("Play Swapped") # Shorter
-        self.pause_swapped_button = QPushButton("Pause Swapped") # Consider connecting to self.pause_audio
-        self.stop_swapped_button = QPushButton("Stop Swapped")   # Consider connecting to self.stop_audio
+        self.play_swapped_button = QPushButton("Play Swapped") 
+        self.pause_swapped_button = QPushButton("Pause Swapped") 
+        self.stop_swapped_button = QPushButton("Stop Swapped")   
         swapped_audio_ctrl_layout.addWidget(self.play_swapped_button)
         swapped_audio_ctrl_layout.addWidget(self.pause_swapped_button)
         swapped_audio_ctrl_layout.addWidget(self.stop_swapped_button)
         swapped_audio_layout.addLayout(swapped_audio_ctrl_layout)
 
-        rir_marker_group = QGroupBox("RIR Configuration Mode") # Renamed Group
+        rir_marker_group = QGroupBox("RIR Configuration Mode") 
         rir_marker_layout = QVBoxLayout()
         
-        # Speech2RIR Checkbox
         self.use_speech2rir_checkbox = QCheckBox("Auto RIR from Source (Speech2RIR) - static environment")
         self.use_speech2rir_checkbox.setToolTip(
             "If checked, RIR will be estimated from the original video's audio and applied globally.\n"
             "Manual RIR markers below will be disabled."
-
         )
-        # Check if S2R_Generator class was successfully imported
         if S2R_Generator is None:
              self.use_speech2rir_checkbox.setEnabled(False)
              self.use_speech2rir_checkbox.setToolTip("Speech2RIR model components not found or failed to import.")
@@ -1266,10 +1202,9 @@ class MainWindow(QMainWindow):
              self.use_speech2rir_checkbox.setEnabled(True)
              self.use_speech2rir_checkbox.setText("Auto RIR from Source (Speech2RIR)- static environment")
              
-        self.use_speech2rir_checkbox.setChecked(False) # Default to manual
+        self.use_speech2rir_checkbox.setChecked(False) 
         rir_marker_layout.addWidget(self.use_speech2rir_checkbox)
         
-        # Group for Manual/Simulated RIR (enabled/disabled by S2R checkbox)
         self.manual_rir_group = QGroupBox("Manual/Simulated RIR Markers")
         manual_rir_layout = QVBoxLayout()
 
@@ -1277,30 +1212,35 @@ class MainWindow(QMainWindow):
         auto_rir_config_layout.addWidget(QLabel("Auto Speech2RIR Segment (s):"))
         self.auto_rir_segment_duration_edit = QLineEdit(str(self.auto_rir_segment_duration_sec))
         self.auto_rir_segment_duration_edit.setToolTip("Duration in seconds for segments when using 'Generate Auto RIR Markers'.")
-        # Basic validation for the QLineEdit
-        from PySide6.QtGui import QDoubleValidator
-        double_validator = QDoubleValidator(1.0, 300.0, 1) # Min 1s, Max 300s, 1 decimal
+        double_validator = QDoubleValidator(1.0, 300.0, 1) 
         double_validator.setNotation(QDoubleValidator.StandardNotation)
         self.auto_rir_segment_duration_edit.setValidator(double_validator)
         auto_rir_config_layout.addWidget(self.auto_rir_segment_duration_edit)
         manual_rir_layout.addLayout(auto_rir_config_layout)
-
-        self.use_scene_cuts_for_auto_rir_checkbox = QCheckBox("Use Scene Cuts for Auto RIR (if detected) - dynamic environment")
-        self.use_scene_cuts_for_auto_rir_checkbox.setToolTip("If scene cuts are detected and this is checked, Auto RIR will use scenes as segments.")
-        self.use_scene_cuts_for_auto_rir_checkbox.setEnabled(False) # Enabled after scene cuts are detected
-        manual_rir_layout.addWidget(self.use_scene_cuts_for_auto_rir_checkbox)
         
+        # --- Moved Detect Scene Cuts Button Here ---
+        self.detect_scene_cuts_button = QPushButton("Detect Scene Changes in Video")
+        if not SCENEDETECT_AVAILABLE:
+            self.detect_scene_cuts_button.setEnabled(False)
+            self.detect_scene_cuts_button.setToolTip("PySceneDetect library not installed.")
+        manual_rir_layout.addWidget(self.detect_scene_cuts_button) # Add it before Auto RIR button
+
         gen_auto_rir_scene_layout = QHBoxLayout()
         self.generate_auto_rir_markers_button = QPushButton("Auto Generate RIR Markers (Speech2RIR/segment)")
         self.generate_auto_rir_markers_button.setToolTip("Automatically segment original source audio and estimate an RIR for each segment using Speech2RIR.\nThese RIRs are then applied to the corresponding segments of the swapped audio.")
         gen_auto_rir_scene_layout.addWidget(self.generate_auto_rir_markers_button)
+        
+        self.use_scene_cuts_for_auto_rir_checkbox = QCheckBox("Use detected scene changes for Auto RIR") # Simplified
+        self.use_scene_cuts_for_auto_rir_checkbox.setToolTip("If scene cuts are detected and this is checked, Auto RIR will use scenes as segments.")
+        self.use_scene_cuts_for_auto_rir_checkbox.setEnabled(False) 
         gen_auto_rir_scene_layout.addWidget(self.use_scene_cuts_for_auto_rir_checkbox)
         manual_rir_layout.addLayout(gen_auto_rir_scene_layout)
+
 
         add_rir_rt60_layout = QHBoxLayout()
         self.add_rir_marker_button = QPushButton("Add RIR Marker for Selection")
         add_rir_rt60_layout.addWidget(self.add_rir_marker_button)
-        self.use_estimated_rt60_checkbox = QCheckBox("Use Estimated BlindRT60 value") # Shortened
+        self.use_estimated_rt60_checkbox = QCheckBox("Use Estimated BlindRT60 value from Global Config") 
         self.use_estimated_rt60_checkbox.setToolTip("Use Estimated BlindRT60 value for RIR markers")
         self.use_estimated_rt60_checkbox.setChecked(False) 
         add_rir_rt60_layout.addWidget(self.use_estimated_rt60_checkbox)
@@ -1324,11 +1264,10 @@ class MainWindow(QMainWindow):
         self.manual_rir_group.setLayout(manual_rir_layout)
         rir_marker_layout.addWidget(self.manual_rir_group)
 
-        # S2R Dry/Wet Mix Control (Visible only when S2R is checked)
         self.s2r_mix_layout = QHBoxLayout()
         self.s2r_mix_label = QLabel("Speech2RIR Dry/Wet Mix (Wet %):")
         self.s2r_mix_slider = QSlider(Qt.Horizontal)
-        self.s2r_mix_slider.setRange(0, 100); self.s2r_mix_slider.setValue(30) # Default 30% wet
+        self.s2r_mix_slider.setRange(0, 100); self.s2r_mix_slider.setValue(30) 
         self.s2r_mix_value_label = QLabel("30%")
         self.s2r_mix_layout.addWidget(self.s2r_mix_label)
         self.s2r_mix_layout.addWidget(self.s2r_mix_slider)
@@ -1338,55 +1277,67 @@ class MainWindow(QMainWindow):
         rir_marker_group.setLayout(rir_marker_layout)
         swapped_audio_layout.addWidget(rir_marker_group, stretch=1)
         main_splitter.addWidget(swapped_audio_pane)
-        # Set initial sizes to be equal. The splitter will then scale them to fit.
-        # Using large equal numbers signals an intent for equal distribution.
-        main_splitter.setSizes([1000, 1000]) 
+        
+        main_splitter.setSizes([1, 1]) # Request equal initial sizes
         self.main_layout.addWidget(main_splitter, stretch=1)
 
+        # --- Bottom Section: Processing & Status ---
         bottom_section_layout = QHBoxLayout()
         process_status_group = QGroupBox("Processing Controls & Status")
         process_status_layout = QVBoxLayout()
         process_buttons_layout = QHBoxLayout()
         self.swap_voice_button = QPushButton("Swap Voice")
         self.swap_voice_button.setToolTip("Process Marked Segments for Voice Conversion")
-        self.swap_voice_button.setStyleSheet("QPushButton { background-color: #2196F3; color: white; padding: 5px; border-radius: 4px; }") # Reduced padding
+        self.swap_voice_button.setStyleSheet("QPushButton { background-color: #2196F3; color: white; padding: 5px; border-radius: 4px; }") 
         process_buttons_layout.addWidget(self.swap_voice_button)
         self.final_process_button = QPushButton("Final Process")
         self.final_process_button.setToolTip("Apply RIR & Create Final Video")
-        self.final_process_button.setStyleSheet("QPushButton { background-color: #4CAF50; color: white; padding: 5px; border-radius: 4px; font-weight: bold; }") # Reduced padding
+        self.final_process_button.setStyleSheet("QPushButton { background-color: #4CAF50; color: white; padding: 5px; border-radius: 4px; font-weight: bold; }") 
         process_buttons_layout.addWidget(self.final_process_button)
         process_status_layout.addLayout(process_buttons_layout)
         self.progress_bar = QProgressBar()
         process_status_layout.addWidget(self.progress_bar)
-        #process_status_layout.addWidget(QLabel("Status Log:")) # Re-add label if it was meant to be there
         self.status_box = QTextEdit()
-        self.status_box.setReadOnly(True); self.status_box.setFixedHeight(96) # 80% of 120
+        self.status_box.setReadOnly(True); self.status_box.setFixedHeight(96) 
         process_status_layout.addWidget(self.status_box)
         
-        output_video_path_layout = QHBoxLayout() # Create a new QHBoxLayout
+        output_video_path_layout = QHBoxLayout() 
         output_video_path_layout.addWidget(QLabel("Output Video Path:"))
         self.output_video_label = QLineEdit("Output will appear here.")
         self.output_video_label.setReadOnly(True)
-        output_video_path_layout.addWidget(self.output_video_label) # Add QLineEdit to the QHBoxLayout
-        process_status_layout.addLayout(output_video_path_layout) # Add the QHBoxLayout to the QVBoxLayout
+        output_video_path_layout.addWidget(self.output_video_label) 
+        process_status_layout.addLayout(output_video_path_layout) 
         process_status_group.setLayout(process_status_layout)
-        bottom_section_layout.addWidget(process_status_group, stretch=1) # Changed stretch to 1, removed addStretch
-        self.s2r_mix_slider.valueChanged.connect(lambda v: self.s2r_mix_value_label.setText(f"{v}%"))
-
-        # Initial UI state setup based on default values
-        self._on_environment_changed() # This will also call _on_speech2rir_toggled
-        # The call to _on_speech2rir_toggled below is now redundant due to the above call.
-        # self._on_speech2rir_toggled(self.use_speech2rir_checkbox.isChecked()) 
+        bottom_section_layout.addWidget(process_status_group, stretch=1) 
+        
         self.main_layout.addLayout(bottom_section_layout)
+        self._update_ui_for_model_availability() # Initial check
+        self._on_environment_changed() 
+
+    def _update_ui_for_model_availability(self):
+        """Updates UI elements based on whether S2R or ClearVoice models are available."""
+        s2r_available = S2R_Generator is not None
+        self.use_speech2rir_checkbox.setEnabled(s2r_available)
+        self.generate_auto_rir_markers_button.setEnabled(s2r_available and self.swapped_audio_full_path is not None)
+        if not s2r_available:
+            self.use_speech2rir_checkbox.setToolTip("Speech2RIR model components not found or failed to import.")
+            self.use_speech2rir_checkbox.setText("Auto RIR from Source (Speech2RIR) - N/A")
+            self.generate_auto_rir_markers_button.setToolTip("Speech2RIR model components not found.")
+
+        self.clean_target_voice_button.setEnabled(CLEARVOICE_AVAILABLE and self.target_voice_path is not None)
+        if not CLEARVOICE_AVAILABLE:
+            self.clean_target_voice_button.setToolTip("ClearVoice library not found or import error.")
+
 
     def _connect_signals(self):
-        # ... (most signals connected as before) ...
         self.mp4_button.clicked.connect(self.select_mp4_file)
         self.wav_button.clicked.connect(self.select_wav_file)
         self.output_dir_button.clicked.connect(self.select_output_dir)
         self.calculate_rt60_button.clicked.connect(self.run_rt60_estimation_thread)
 
         self.detect_scene_cuts_button.clicked.connect(self.run_scene_cut_detection_thread)       
+        self.sd_check_every_seconds_edit.textChanged.connect(self._update_frame_skip_from_seconds_input)
+
         self.diffusion_steps_slider.valueChanged.connect(lambda v: self.diffusion_steps_label.setText(str(v)))
         self.length_adjust_slider.valueChanged.connect(lambda v: self.length_adjust_label.setText(f"{v/100.0:.2f}"))
         self.cfg_rate_slider.valueChanged.connect(lambda v: self.cfg_rate_label.setText(f"{v/100.0:.2f}"))
@@ -1402,7 +1353,6 @@ class MainWindow(QMainWindow):
         self.stop_swapped_button.clicked.connect(self.stop_audio)   
         self.swapped_audio_waveform_widget.clickedPosition.connect(lambda t: self.seek_audio(t, is_source=False))
 
-        # Source Marker & Diarization (add_selection_as_marker_button changed to mark_full_audio_button)
         self.source_waveform_widget.selectionFinalized.connect(self.add_current_selection_as_marker) 
         self.mark_full_audio_button.clicked.connect(self.mark_full_source_audio_action)
         
@@ -1436,102 +1386,127 @@ class MainWindow(QMainWindow):
         self.log_status(f"Environment preset changed to: {current_environment}")
         
         # Update default room dimensions based on preset
-        if current_environment == "Living room":
+        if current_environment == "Living Room": # Match exact string from combo box
             self.room_dim_edit.setText("6,4,2.8")
         elif current_environment == "Outside":
             # For "Outside", RIR simulation might use large, open parameters
             self.room_dim_edit.setText("100,100,20") # Example large dimensions
 
-        # Determine if Speech2RIR features should be generally available for this environment
-        # S2R_Generator must be available, and environment must not be "Outside"
         s2r_features_conditionally_available = (S2R_Generator is not None) and (not is_outside)
 
         self.use_speech2rir_checkbox.setEnabled(s2r_features_conditionally_available)
         
         if not s2r_features_conditionally_available:
-            # If S2R features become unavailable (e.g., switched to "Outside", or S2R_Generator is None),
-            # ensure the global S2R checkbox is unchecked.
             if self.use_speech2rir_checkbox.isChecked():
-                self.use_speech2rir_checkbox.setChecked(False) # This will trigger _on_speech2rir_toggled
+                self.use_speech2rir_checkbox.setChecked(False) 
             
             self.use_speech2rir_checkbox.setToolTip(
                 "Speech2RIR features are unavailable for the 'Outside' environment or S2R model components are not loaded."
             )
-        else: # s2r_features_conditionally_available is True
+            self.use_speech2rir_checkbox.setText("Auto RIR from Source (Speech2RIR) - N/A (Unavailable for Outside/No Model)")
+        else: 
              self.use_speech2rir_checkbox.setToolTip(
                 "If checked, RIR will be estimated from the original video's audio and applied globally.\n"
                 "Manual RIR markers below will be disabled."
             )
+             self.use_speech2rir_checkbox.setText("Auto RIR from Source (Speech2RIR)- static environment")
         
         self._on_speech2rir_toggled(self.use_speech2rir_checkbox.isChecked())
 
     def _on_speech2rir_toggled(self, checked):
         self.log_status(f"Speech2RIR mode toggled: {'Enabled' if checked else 'Disabled'}")
         is_outside = self.environment_combo.currentText() == "Outside"
-
-        # Manual RIR group is enabled if S2R is NOT checked AND it's not "Outside"
-        self.manual_rir_group.setEnabled(not checked and not is_outside)
         
-        # S2R Mix slider is enabled if S2R IS checked AND it's not "Outside"
-        self.s2r_mix_label.setEnabled(checked and not is_outside)
-        self.s2r_mix_slider.setEnabled(checked and not is_outside)
-        self.s2r_mix_value_label.setEnabled(checked and not is_outside)
+        # Manual RIR group is enabled if S2R is NOT checked AND it's not "Outside"
+        # AND S2R_Generator is available (otherwise generate_auto_rir_markers_button will be disabled anyway)
+        manual_rir_active = not checked and not is_outside
+        self.manual_rir_group.setEnabled(manual_rir_active)
+        self.generate_auto_rir_markers_button.setEnabled(
+            manual_rir_active and S2R_Generator is not None and self.swapped_audio_full_path is not None
+        )
+        self.use_scene_cuts_for_auto_rir_checkbox.setEnabled(
+            manual_rir_active and S2R_Generator is not None and len(self.scene_cuts_sec) > 0
+        )
 
-        if checked:
-            # Speech2RIR mode is ON
-            self.estimated_rir_path = None # Clear any previously estimated RIR path
-            if self.source_audio_full_path and S2R_Generator is not None and not is_outside:
+
+        # S2R Mix slider is enabled if S2R IS checked AND it's not "Outside"
+        s2r_mix_active = checked and not is_outside and S2R_Generator is not None
+        self.s2r_mix_label.setEnabled(s2r_mix_active)
+        self.s2r_mix_slider.setEnabled(s2r_mix_active)
+        self.s2r_mix_value_label.setEnabled(s2r_mix_active)
+
+        if checked and S2R_Generator is not None and not is_outside: # S2R mode enabled and possible
+            self.estimated_rir_path = None 
+            if self.source_audio_full_path:
                 self.log_status("Speech2RIR enabled, source audio loaded. Triggering RIR estimation.")
                 self.run_s2r_rir_estimation_thread()
-            elif not self.source_audio_full_path:
+            else:
                 self.log_status("Speech2RIR enabled, but no source audio loaded. RIR will be estimated when audio is loaded.", is_error=False)
-            elif S2R_Generator is None:
-                self.log_status("Speech2RIR cannot be enabled: S2R_Generator component is missing.", is_error=True)
-                self.use_speech2rir_checkbox.setChecked(False) # Force uncheck
-                return 
-            elif is_outside:
-                self.log_status("Speech2RIR cannot be enabled for 'Outside' environment.", is_error=True)
-                self.use_speech2rir_checkbox.setChecked(False) # Force uncheck
-                return
-
             if self.swapped_audio_markers:
                 self.log_status("Speech2RIR mode enabled, clearing existing manual RIR markers.")
                 self.clear_all_rir_markers_action()
-        else:
-            # Speech2RIR mode is OFF - UI for manual RIR is handled by manual_rir_group.setEnabled above
+        elif checked and (S2R_Generator is None or is_outside): # S2R mode selected but not possible
+            self.log_status("Speech2RIR cannot be enabled: S2R components missing or 'Outside' environment.", is_error=True)
+            self.use_speech2rir_checkbox.setChecked(False) # Force uncheck
+            return 
+        else: # Speech2RIR mode is OFF
             self.log_status("Speech2RIR mode disabled. Manual RIR marking is now active (if not 'Outside').")
 
-    def _update_auto_rir_segment_duration(self, text):
+    @Slot()
+    def _update_frame_skip_from_seconds_input(self):
+        if self.source_video_fps is None or self.source_video_fps <= 0:
+            self.sd_calculated_frame_skip_label.setText("Approx. Frame Skip: (Video FPS N/A)")
+            self.sd_frame_skip_edit.setText("0") # Default to 0 if FPS unknown
+            return
+        try:
+            seconds_interval_str = self.sd_check_every_seconds_edit.text().strip()
+            if not seconds_interval_str: # Empty input
+                 self.sd_calculated_frame_skip_label.setText("Approx. Frame Skip: (Enter interval)")
+                 self.sd_frame_skip_edit.setText("0")
+                 return
 
+            seconds_interval = float(seconds_interval_str)
+            if seconds_interval <= 0:
+                self.sd_frame_skip_edit.setText("0")
+                self.sd_calculated_frame_skip_label.setText("Approx. Frame Skip: 0 (Invalid interval)")
+                return
+            
+            frame_skip_value = max(0, round(self.source_video_fps * seconds_interval) - 1)
+            self.sd_frame_skip_edit.setText(str(frame_skip_value))
+            self.sd_calculated_frame_skip_label.setText(f"Approx. Frame Skip: {frame_skip_value}")
+        except ValueError:
+            self.sd_calculated_frame_skip_label.setText("Approx. Frame Skip: (Invalid input)")
+            self.sd_frame_skip_edit.setText("0") 
+
+    def _update_auto_rir_segment_duration(self, text):
         try:
             val = float(text)
-            if 1.0 <= val <= 300.0: # Min 1s, Max 300s
+            if 1.0 <= val <= 300.0: 
                 self.auto_rir_segment_duration_sec = val
         except ValueError:
             pass 
 
     def _update_rir_rt60_input_state(self, checked):
-        """
-        Enables/disables the manual RIR RT60 input based on the
-        'use_estimated_rt60_checkbox' state.
-        """
         if checked:
             self.rir_target_rt60_edit.setEnabled(False)
             self.rir_target_rt60_edit.setToolTip("RT60 will be taken from the estimated source RT60.")
-            # Optionally, you could fill it with the estimated value if available
-            # self.rir_target_rt60_edit.setText(self.rt60_display_edit.text() if self.rt60_display_edit.text() else "N/A")
         else:
             self.rir_target_rt60_edit.setEnabled(True)
             self.rir_target_rt60_edit.setToolTip("Manually enter the target RT60 in seconds for new RIR markers.")
-    def log_status(self, message, is_error=False):
 
+    def log_status(self, message, is_error=False):
         timestamp = time.strftime("%H:%M:%S")
         prefix = "ERROR: " if is_error else "INFO: "
         self.status_box.append(f"[{timestamp}] {prefix}{message}")
+        if is_error: print(f"ERROR LOGGED: {message}") # Also print errors to console
         QApplication.processEvents()
 
-    def select_output_dir(self):
+    @Slot(str, bool)
+    def _handle_worker_log_message(self, message, is_error):
+        self.log_status(message, is_error=is_error)
 
+
+    def select_output_dir(self):
         dir_path = QFileDialog.getExistingDirectory(self, "Select Output Directory", str(self.output_dir_path) if self.output_dir_path else str(Path.cwd()))
         if dir_path:
             self.output_dir_path = Path(dir_path)
@@ -1547,7 +1522,6 @@ class MainWindow(QMainWindow):
                 self.output_dir_label.setText("Error selecting directory!")
 
     def select_mp4_file(self):
-
         filepath, _ = QFileDialog.getOpenFileName(self, "Select Input MP4 File", "", "MP4 Files (*.mp4)")
         if filepath:
             self.input_mp4_path = Path(filepath)
@@ -1556,32 +1530,38 @@ class MainWindow(QMainWindow):
             self._extract_and_load_audio()
 
     def _update_waveform_cursor_on_play(self, position_ms): 
+        if self.player.source().isValid():
+            source_file = Path(self.player.source().toLocalFile())
+            if self.source_audio_full_path and source_file == self.source_audio_full_path and self.source_audio_duration_sec > 0:
+                time_sec = position_ms / 1000.0
+                self.source_waveform_widget.set_playback_cursor(time_sec)
+            elif self.swapped_audio_full_path and source_file == self.swapped_audio_full_path and self.swapped_audio_waveform_widget.duration_sec > 0:
+                time_sec = position_ms / 1000.0
+                self.swapped_audio_waveform_widget.set_playback_cursor(time_sec)
 
-        if self.player.source().toLocalFile() == self.source_audio_full_path and self.source_audio_duration_sec > 0:
-            time_sec = position_ms / 1000.0
-            self.source_waveform_widget.set_playback_cursor(time_sec)
-        elif self.player.source().toLocalFile() == self.swapped_audio_full_path and self.swapped_audio_waveform_widget.duration_sec > 0:
-            time_sec = position_ms / 1000.0
-            self.swapped_audio_waveform_widget.set_playback_cursor(time_sec)
 
     def _on_playback_state_changed(self, state): 
-
         active_waveform = None
         duration_sec = 0
-        if self.player.source().isValid() and self.player.source().toLocalFile() == self.source_audio_full_path:
-            active_waveform = self.source_waveform_widget
-            duration_sec = self.source_audio_duration_sec
-        elif self.player.source().isValid() and self.player.source().toLocalFile() == self.swapped_audio_full_path:
-            active_waveform = self.swapped_audio_waveform_widget
-            duration_sec = self.swapped_audio_waveform_widget.duration_sec
+        if self.player.source().isValid():
+            source_file = Path(self.player.source().toLocalFile())
+            if self.source_audio_full_path and source_file == self.source_audio_full_path:
+                active_waveform = self.source_waveform_widget
+                duration_sec = self.source_audio_duration_sec
+            elif self.swapped_audio_full_path and source_file == self.swapped_audio_full_path:
+                active_waveform = self.swapped_audio_waveform_widget
+                duration_sec = self.swapped_audio_waveform_widget.duration_sec
             
         if active_waveform:
             if state == QMediaPlayer.PlaybackState.StoppedState:
+                # If playback stopped near the end, reset cursor to beginning
                 if self.player.duration() > 0 and self.player.position() >= self.player.duration() - 150: 
                     active_waveform.set_playback_cursor(0)
+                # Otherwise, keep cursor at current stopped position if not explicitly reset by stop_audio
+                # (stop_audio already handles resetting to 0 or selection start)
+
 
     def play_audio_segment(self, is_source=True):
-
         audio_path_to_play = self.source_audio_full_path if is_source else self.swapped_audio_full_path
         waveform_widget_to_use = self.source_waveform_widget if is_source else self.swapped_audio_waveform_widget
         
@@ -1592,15 +1572,18 @@ class MainWindow(QMainWindow):
             self.log_status(f"Audio file not found: {audio_path_to_play}", is_error=True)
             return
 
+        current_player_source_path = Path(self.player.source().toLocalFile()) if self.player.source().isValid() else None
+
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState and \
-           self.player.source().toLocalFile() == str(audio_path_to_play):
+           current_player_source_path == audio_path_to_play:
             self.pause_audio()
             return
         
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PausedState and \
-           self.player.source().toLocalFile() == str(audio_path_to_play):
+           current_player_source_path == audio_path_to_play:
             self.player.play()
             current_pos_s = self.player.position() / 1000.0
+            # If segment timer was set, re-arm it for remaining duration
             if hasattr(self, '_segment_end_s') and self._segment_end_s is not None and self._segment_end_s > current_pos_s:
                 if hasattr(self, '_play_segment_timer'): self._play_segment_timer.stop()
                 remaining_duration_ms = int((self._segment_end_s - current_pos_s) * 1000)
@@ -1610,13 +1593,13 @@ class MainWindow(QMainWindow):
             return
 
         if self.player.playbackState() != QMediaPlayer.PlaybackState.StoppedState:
-            self.player.stop()
+            self.player.stop() # Stop if playing/paused with a different source
 
         start_s, end_s = waveform_widget_to_use.get_current_selection()
 
         if start_s is None or end_s is None: 
             start_s = waveform_widget_to_use.playback_cursor_pos_sec
-            if start_s >= waveform_widget_to_use.duration_sec - 0.05: 
+            if start_s >= waveform_widget_to_use.duration_sec - 0.05: # If at end, play from start
                 start_s = 0
             end_s = waveform_widget_to_use.duration_sec 
             self.log_status(f"Playing from cursor at {start_s:.2f}s to end.")
@@ -1636,23 +1619,23 @@ class MainWindow(QMainWindow):
 
         duration_to_play_ms = int((end_s - start_s) * 1000)
         
-        self._segment_end_s = end_s 
-        if duration_to_play_ms > 50: 
+        self._segment_end_s = end_s # Store segment end time for pause/resume logic
+        if duration_to_play_ms > 50: # Min duration to play
             self._play_segment_timer.start(duration_to_play_ms)
+            # Short delay before play() can help in some cases with QMediaPlayer state
             QTimer.singleShot(30, self.player.play) 
         else:
             self.log_status("Selected segment is too short to play or invalid.")
             self._segment_end_s = None 
 
-    def pause_audio(self):
 
+    def pause_audio(self):
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self.player.pause()
             if hasattr(self, '_play_segment_timer'): self._play_segment_timer.stop()
             self.log_status("Audio paused.")
 
     def stop_audio(self):
-
         if self.player.playbackState() != QMediaPlayer.PlaybackState.StoppedState:
             self.player.stop() 
 
@@ -1662,18 +1645,27 @@ class MainWindow(QMainWindow):
 
         active_waveform = None
         if self.player.source().isValid(): 
-            if self.player.source().toLocalFile() == self.source_audio_full_path:
+            source_file = Path(self.player.source().toLocalFile())
+            if self.source_audio_full_path and source_file == self.source_audio_full_path:
                 active_waveform = self.source_waveform_widget
-            elif self.player.source().toLocalFile() == self.swapped_audio_full_path:
+            elif self.swapped_audio_full_path and source_file == self.swapped_audio_full_path:
                 active_waveform = self.swapped_audio_waveform_widget
+        
         if active_waveform:
-             active_waveform.set_playback_cursor(0) 
+             current_cursor_pos = active_waveform.playback_cursor_pos_sec
+             # Reset to 0 only if no selection or if cursor is at the very end.
+             # Otherwise, keep cursor at the stopped position for context.
+             start_sel, end_sel = active_waveform.get_current_selection()
+             if start_sel is None or current_cursor_pos >= active_waveform.duration_sec - 0.05 :
+                 active_waveform.set_playback_cursor(0)
+             # Ensure cursor is visible
              active_waveform.show_playback_cursor = True 
+             active_waveform.update()
 
         self.log_status("Audio stopped.")
 
-    def select_wav_file(self):
 
+    def select_wav_file(self):
         filepath, _ = QFileDialog.getOpenFileName(self, "Select Target Voice File", "", "Audio Files (*.wav *.mp3)")
         if filepath:
             p_filepath = Path(filepath)
@@ -1686,7 +1678,6 @@ class MainWindow(QMainWindow):
             self.log_status(f"Selected Target WAV: {filepath}")
 
     def _extract_and_load_audio(self):
-
         if not self.input_mp4_path: return
         if self.current_worker and self.current_worker.isRunning():
             QMessageBox.warning(self, "Busy", "A process (likely audio extraction) is already running.")
@@ -1698,10 +1689,10 @@ class MainWindow(QMainWindow):
         self.current_worker = WorkerThread(self._perform_audio_extraction_task, self.input_mp4_path)
         self.current_worker.progress.connect(self.handle_gui_progress_update) 
         self.current_worker.finished.connect(self._on_audio_extraction_finished)
+        self.current_worker.log_message.connect(self._handle_worker_log_message)
         self.current_worker.start()
 
     def _handle_mp3_target_voice(self, mp3_path: Path):
-
         self.log_status(f"MP3 target voice selected: {mp3_path}. Converting to WAV...")
         try:
             audio = AudioSegment.from_mp3(mp3_path)
@@ -1715,13 +1706,13 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "MP3 Conversion Error", f"Could not convert MP3 {mp3_path.name} to WAV: {e}")
             self.target_voice_path = None
 
-    def _perform_audio_extraction_task(self, input_mp4_path, progress_callback):
-
+    def _perform_audio_extraction_task(self, input_mp4_path, progress_callback, log_callback):
         progress_callback(10, "Opening video file...")
         video_clip = VideoFileClip(str(input_mp4_path))
+        fps = video_clip.fps # Get FPS
         progress_callback(30, "Extracting audio data...")
         extracted_audio_path = TMP_DIR / f"{input_mp4_path.stem}_extracted_audio.wav"
-        video_clip.audio.write_audiofile(str(extracted_audio_path), logger=None)
+        video_clip.audio.write_audiofile(str(extracted_audio_path), logger=None) # Use logger=None for moviepy
         video_clip.close()
         progress_callback(60, "Audio extracted. Loading waveform data...")
         y, sr = librosa.load(str(extracted_audio_path), sr=None, mono=True)
@@ -1737,22 +1728,24 @@ class MainWindow(QMainWindow):
         else:
             progress_callback(90, "Preparing audio for display...")
         progress_callback(100, "Audio data ready.")
-        return {"audio_path": extracted_audio_path, "y_display": y_display, "sr": sr, "duration_sec": duration_sec}
+        return {"audio_path": extracted_audio_path, "y_display": y_display, "sr": sr, "duration_sec": duration_sec, "fps": fps}
 
 
     def _on_audio_extraction_finished(self, result, message):
-
         self.set_ui_enabled_for_processing(True)
         if result:
             self.source_audio_full_path = result["audio_path"]
             self.source_audio_sr = result["sr"]
             self.source_audio_duration_sec = result["duration_sec"]
+            self.source_video_fps = result.get("fps") # Store FPS
+            self._update_frame_skip_from_seconds_input() # Update UI that depends on FPS
+
             self.source_waveform_widget.load_audio(result["y_display"], result["sr"], result["duration_sec"])
-            self.log_status(f"Source audio loaded. Duration: {self.source_audio_duration_sec:.2f}s, SR: {self.source_audio_sr}Hz")
+            self.log_status(f"Source audio loaded. Duration: {self.source_audio_duration_sec:.2f}s, SR: {self.source_audio_sr}Hz, Video FPS: {self.source_video_fps or 'N/A'}")
             self.clear_all_source_markers_action()
             is_outside = self.environment_combo.currentText() == "Outside"
             self.scene_cuts_sec = [] 
-            self.use_scene_cuts_for_auto_rir_checkbox.setEnabled(False) # Will be re-enabled if scene cuts are detected
+            self.use_scene_cuts_for_auto_rir_checkbox.setEnabled(False) 
             self.generate_auto_rir_markers_button.setEnabled(
                 S2R_Generator is not None and self.swapped_audio_full_path is not None and not self.use_speech2rir_checkbox.isChecked() and not is_outside)
             self.speaker_list_combo.clear()
@@ -1762,38 +1755,42 @@ class MainWindow(QMainWindow):
             self.swapped_audio_full_path = None
             self.clear_all_rir_markers_action()
             self.estimated_rir_path = None 
-            # RIR estimation is now triggered by _on_speech2rir_toggled if conditions are met
             self._on_speech2rir_toggled(self.use_speech2rir_checkbox.isChecked())
         else:
-            # Audio extraction failed
             self.log_status(f"Audio extraction failed: {message}", is_error=True)
             QMessageBox.critical(self, "Audio Extraction Error", f"Could not extract or load audio: {message}")
             self.source_audio_full_path = None
+            self.source_video_fps = None
+            self._update_frame_skip_from_seconds_input()
         self.current_worker = None 
 
     def seek_audio(self, time_sec, is_source=True):
-
         audio_path_to_seek = self.source_audio_full_path if is_source else self.swapped_audio_full_path
         waveform_widget_to_update = self.source_waveform_widget if is_source else self.swapped_audio_waveform_widget
         duration_to_check = self.source_audio_duration_sec if is_source else waveform_widget_to_update.duration_sec
 
         if audio_path_to_seek and 0 <= time_sec <= duration_to_check:
-            current_player_source = self.player.source().toLocalFile() if self.player.source().isValid() else None
+            current_player_source_path = Path(self.player.source().toLocalFile()) if self.player.source().isValid() else None
             
-            if current_player_source != str(audio_path_to_seek):
-                was_playing_different_source = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+            is_playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+            
+            if current_player_source_path != audio_path_to_seek:
                 self.player.stop() 
                 self.player.setSource(QUrl.fromLocalFile(str(audio_path_to_seek)))
             
-                self.player.setPosition(int(time_sec * 1000))
-                if was_playing_different_source: 
-                    QTimer.singleShot(50, lambda: self.play_audio_segment(is_source=is_source))
-            else: 
-                self.player.setPosition(int(time_sec * 1000))
+            self.player.setPosition(int(time_sec * 1000))
             waveform_widget_to_update.set_playback_cursor(time_sec)    
             
-    def add_current_selection_as_marker(self):
+            if is_playing and current_player_source_path != audio_path_to_seek:
+                # If it was playing a different source, restart play for the new source
+                # Use a small delay if setSource was just called.
+                QTimer.singleShot(50, lambda: self.play_audio_segment(is_source=is_source))
+            elif is_playing: # If it was playing the same source, it will continue from new position
+                pass 
+            # If it was paused or stopped, it remains so at the new position.
 
+
+    def add_current_selection_as_marker(self):
         if not self.source_audio_full_path:
             QMessageBox.warning(self, "No Audio", "Please load an MP4 file first.")
             return
@@ -1817,7 +1814,6 @@ class MainWindow(QMainWindow):
         self.log_status(f"Marked full audio: 0.00s - {self.source_audio_duration_sec:.2f}s")
 
     def _add_source_marker_to_list(self, start_s, end_s, source_text):
-
         for s, e, _ in self.source_time_markers:
             if abs(s - start_s) < 0.01 and abs(e - end_s) < 0.01:
                 self.log_status(f"Marker {start_s:.2f}s - {end_s:.2f}s already exists.")
@@ -1828,7 +1824,6 @@ class MainWindow(QMainWindow):
         self.log_status(f"Added marker: {start_s:.2f}s - {end_s:.2f}s ({source_text})")
 
     def _update_source_marker_display(self):
-
         self.source_marker_list_widget.clear()
         self.source_waveform_widget.clear_all_visual_markers() 
         for start_s, end_s, source_text in self.source_time_markers:
@@ -1838,7 +1833,6 @@ class MainWindow(QMainWindow):
             self.source_waveform_widget.add_visual_marker(start_s, end_s, color=color)
 
     def remove_selected_source_markers_from_list(self):
-
         selected_items = self.source_marker_list_widget.selectedItems()
         if not selected_items:
             QMessageBox.information(self, "No Selection", "Please select markers from the list to remove.")
@@ -1850,13 +1844,11 @@ class MainWindow(QMainWindow):
         self._update_source_marker_display()
 
     def clear_all_source_markers_action(self):
-
         self.source_time_markers.clear()
         self._update_source_marker_display()
         self.log_status("All time markers cleared.")
 
     def run_speaker_diarization_thread(self):
-
         if self.current_worker and self.current_worker.isRunning():
             QMessageBox.warning(self, "Busy", "A process is already running.")
             return
@@ -1876,11 +1868,11 @@ class MainWindow(QMainWindow):
         self.progress_bar.setRange(0,0) 
         self.current_worker = WorkerThread(self._perform_diarization_task, self.source_audio_full_path, self.hf_token)
         self.current_worker.finished.connect(self._on_diarization_finished)
+        self.current_worker.log_message.connect(self._handle_worker_log_message)
         self.current_worker.start()
 
 
     def run_rt60_estimation_thread(self):
-
         if self.current_worker and self.current_worker.isRunning():
             QMessageBox.warning(self, "Busy", "A process is already running.")
             return
@@ -1893,64 +1885,56 @@ class MainWindow(QMainWindow):
         self.current_worker = WorkerThread(self._perform_rt60_estimation_task, str(self.source_audio_full_path))
         self.current_worker.progress.connect(self.handle_gui_progress_update) 
         self.current_worker.finished.connect(self._on_rt60_estimation_finished)
+        self.current_worker.log_message.connect(self._handle_worker_log_message)
         self.current_worker.start()
 
-    def _perform_rt60_estimation_task(self, audio_path_str, progress_callback):
+    def _perform_rt60_estimation_task(self, audio_path_str, progress_callback, log_callback=None):
+            # log_callback is optional for internal calls not needing full GUI logging
+            def _log(msg, is_error=False):
+                if log_callback: log_callback(msg, is_error)
+                else: print(f"RT60 Task: {'ERROR: ' if is_error else ''}{msg}")
 
             try:
-                if progress_callback:
-                    progress_callback(5, "RT60: Loading audio...")
+                if progress_callback: progress_callback(5, "RT60: Loading audio...")
                 full_audio, fs = librosa.load(audio_path_str, sr=None, mono=True)
                 duration_sec = len(full_audio) / fs
                 MAX_DURATION_FOR_RT60_SEC = 60.0 
                 TARGET_SEGMENT_DURATION_SEC = 30.0 
                 audio_to_process = full_audio
                 
-                # Determine the logging function based on progress_callback availability
-                log_fn = progress_callback if progress_callback else lambda val, msg: print(f"INFO (RT60): {msg.replace('RT60: ', '')}")
-
-                # If progress_callback is the main GUI one, we need to adapt its use or pass None
-                # For calls from _perform_auto_rir_marking_task, it's better to pass None or a dummy.
-                # The current structure in main_app2.py passes the main progress_callback, which is not ideal here.
-                # For this diff, I'll assume the logic in main_app2.py is what's intended for now,
-                # but this is a point for further refinement if progress updates are misbehaving.
-
                 if duration_sec > MAX_DURATION_FOR_RT60_SEC:
-                    log_fn(10, f"RT60: Audio is long ({duration_sec:.1f}s), selecting a segment...")
+                    _log(f"RT60: Audio is long ({duration_sec:.1f}s), selecting a segment...")
                     start_sample = int((duration_sec / 2 - TARGET_SEGMENT_DURATION_SEC / 2) * fs); end_sample = int(start_sample + TARGET_SEGMENT_DURATION_SEC * fs)
                     start_sample = max(0, start_sample)
                     end_sample = min(len(full_audio), end_sample)
                     if end_sample > start_sample + fs * 5 : 
                         audio_to_process = full_audio[start_sample:end_sample]
-                        log_fn(12, f"RT60: Using a {len(audio_to_process)/fs:.1f}s segment from the middle for estimation.")
+                        _log(f"RT60: Using a {len(audio_to_process)/fs:.1f}s segment from the middle for estimation.")
                     else: 
                         audio_to_process = full_audio[:int(MAX_DURATION_FOR_RT60_SEC * fs)]
-                        log_fn(12, f"RT60: Using the first {len(audio_to_process)/fs:.1f}s for estimation.")
+                        _log(f"RT60: Using the first {len(audio_to_process)/fs:.1f}s for estimation.")
                 else:
-                    log_fn(10, f"RT60: Processing full audio ({duration_sec:.1f}s) for estimation.")
+                    _log(f"RT60: Processing full audio ({duration_sec:.1f}s) for estimation.")
 
-                log_fn(20, "RT60: Initializing estimator...")
+                if progress_callback: progress_callback(20, "RT60: Initializing estimator...")
                 estimator = BlindRT60(fs=fs) 
-                log_fn(30, "RT60: Estimating RT60 from segment...")
-                rt60_value = estimator.estimate(audio_to_process, fs) 
+                if progress_callback: progress_callback(30, "RT60: Estimating RT60 from segment...")
+                rt60_value = estimator.estimate(audio_to_process, fs) # fs is passed in constructor
             except Exception as e:
-                print(f"RT60 estimation error: {e}")
-                # Log the error if a proper logger/callback is available,
-                # otherwise, the print statement is the main indicator.
-                # The function will now return None if estimation fails.
+                _log(f"RT60 estimation error: {e}", is_error=True)
+                # If the error was due to progress_callback being None, rt60_value might not be set yet.
+                # Ensure it's None if any exception occurs.
                 rt60_value = None
             
             if rt60_value is not None:
-                log_fn(100, f"RT60: Estimation complete. Value: {rt60_value:.3f}s")
+                if progress_callback: progress_callback(100, f"RT60: Estimation complete. Value: {rt60_value:.3f}s")
+                else: _log(f"RT60: Estimation complete. Value: {rt60_value:.3f}s") # Log if no progress_callback
             else:
-                log_fn(100, "RT60: Estimation failed or returned no value.")
+                if progress_callback: progress_callback(100, "RT60: Estimation failed or returned no value.")
+                else: _log("RT60: Estimation failed or returned no value.") # Log if no progress_callback
             return rt60_value
-        # except Exception as e: # Catch broader errors like file loading issues
-        #     print(f"Overall RT60 estimation task error: {e}")
-        #         raise Exception(f"RT60 estimation failed: {e}")
 
     def _on_rt60_estimation_finished(self, result_rt60, message):
-
         self.calculate_rt60_button.setEnabled(True)
         self.progress_bar.setRange(0,100) 
         self.progress_bar.setValue(100 if result_rt60 is not None else 0)
@@ -1964,8 +1948,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "RT60 Estimation Error", f"Could not estimate RT60: {message}")
         self.current_worker = None
 
-    def _perform_diarization_task(self, audio_path, hf_token, progress_callback): 
-
+    def _perform_diarization_task(self, audio_path, hf_token, progress_callback, log_callback): 
         progress_callback(10, "Initializing diarization pipeline...")
         try:
             pipeline = PyannotePipeline.from_pretrained("pyannote/speaker-diarization-3.1", use_auth_token=hf_token)
@@ -1983,11 +1966,10 @@ class MainWindow(QMainWindow):
             progress_callback(100, "Diarization complete.")
             return all_speaker_segments 
         except Exception as e:
-            print(f"Diarization error: {e}") 
+            log_callback(f"Diarization error: {e}", is_error=True) 
             raise Exception(f"Diarization failed: {e}")
 
     def _on_diarization_finished(self, result, message):
-
         self.progress_bar.setRange(0,100) 
         self.progress_bar.setValue(100 if result else 0)
         self.set_ui_enabled_for_processing(True) 
@@ -2009,7 +1991,6 @@ class MainWindow(QMainWindow):
         self.current_worker = None
 
     def apply_selected_speaker_to_markers(self):
-
         if not self.diarization_results:
             QMessageBox.warning(self, "No Diarization Data", "Please run speaker detection first.")
             return
@@ -2026,7 +2007,6 @@ class MainWindow(QMainWindow):
         self.log_status(f"Applied {len(speaker_segments)} markers for {selected_speaker_id}.")
 
     def add_current_rir_selection_as_marker(self):
-
         if not self.swapped_audio_full_path:
             QMessageBox.warning(self, "No Swapped Audio", "Please perform 'Swap Voice' first.")
             return
@@ -2062,19 +2042,16 @@ class MainWindow(QMainWindow):
 
 
     def _add_rir_marker_to_list(self, start_s, end_s, rir_params):
-
         self.swapped_audio_markers.append((start_s, end_s, rir_params))
         self.swapped_audio_markers.sort()
         self._update_rir_marker_display()
         self.log_status(f"Added RIR marker: {start_s:.2f}s - {end_s:.2f}s, Params: {rir_params}")
 
     def _update_rir_marker_display(self):
-
         self.rir_marker_list_widget.clear()
         self.swapped_audio_waveform_widget.clear_all_visual_markers()
         for start_s, end_s, rir_params in self.swapped_audio_markers:
             if 'rir_path' in rir_params:
-                #item_text = f"{start_s:.2f}s - {end_s:.2f}s (Auto Speech2RIR: {Path(rir_params['rir_path']).name})"
                 rt60_val_str = f", Estimated RT60: {rir_params['estimated_rt60']:.3f}s" if rir_params.get('estimated_rt60') is not None else ""
                 item_text = f"{start_s:.2f}s - {end_s:.2f}s (Auto Speech2RIR: {Path(rir_params['rir_path']).name}{rt60_val_str})"
                 self.swapped_audio_waveform_widget.add_visual_marker(start_s, end_s, color=QColor(0, 200, 200, 90)) 
@@ -2084,7 +2061,6 @@ class MainWindow(QMainWindow):
             self.rir_marker_list_widget.addItem(QListWidgetItem(item_text))
 
     def remove_selected_rir_markers_from_list(self):
-
         selected_items = self.rir_marker_list_widget.selectedItems()
         if not selected_items:
             QMessageBox.information(self, "No Selection", "Please select RIR markers from the list to remove.")
@@ -2096,13 +2072,11 @@ class MainWindow(QMainWindow):
         self._update_rir_marker_display()
 
     def clear_all_rir_markers_action(self):
-
         self.swapped_audio_markers.clear()
         self._update_rir_marker_display()
         self.log_status("All RIR markers cleared.")
 
     def initiate_voice_swap_pipeline(self):
-
         if self.current_worker and self.current_worker.isRunning():
             QMessageBox.warning(self, "Busy", "A process is already running. Please wait.")
             return
@@ -2131,18 +2105,18 @@ class MainWindow(QMainWindow):
         self.output_video_label.setText("Swapping voices...") 
 
         self.current_worker = WorkerThread(self._perform_voice_swap_task,
-                                           str(self.source_audio_full_path), # Path to the *full* extracted source audio
+                                           str(self.source_audio_full_path), 
                                            self.source_audio_sr,
                                            str(self.target_voice_path),
                                            vc_params,
-                                           list(self.source_time_markers) # List of (start_s, end_s, text) tuples
+                                           list(self.source_time_markers) 
                                           )
         self.current_worker.progress.connect(self.handle_gui_progress_update)
         self.current_worker.finished.connect(self.on_voice_swap_pipeline_finished)
+        self.current_worker.log_message.connect(self._handle_worker_log_message)
         self.current_worker.start()
 
     def on_voice_swap_pipeline_finished(self, result_swapped_audio_path, message):
-
         self.set_ui_enabled_for_processing(True)
         if result_swapped_audio_path:
             self.swapped_audio_full_path = Path(result_swapped_audio_path)
@@ -2172,7 +2146,6 @@ class MainWindow(QMainWindow):
         self.unload_vc_models() 
 
     def initiate_final_processing_pipeline(self):
-
         if self.current_worker and self.current_worker.isRunning():
             QMessageBox.warning(self, "Busy", "A process is already running.")
             return
@@ -2212,16 +2185,15 @@ class MainWindow(QMainWindow):
                                           )
         self.current_worker.progress.connect(self.handle_gui_progress_update)
         self.current_worker.finished.connect(self.on_final_processing_pipeline_finished)
+        self.current_worker.log_message.connect(self._handle_worker_log_message)
         self.current_worker.start()
 
 
     def handle_gui_progress_update(self, value, description):
-
         self.progress_bar.setValue(value)
-        self.log_status(f"{description} ({value}%)")
+        self.log_status(f"{description} ({value}%)") # Keep this call to log_status
 
     def on_final_processing_pipeline_finished(self, result_path, message):
-
         self.set_ui_enabled_for_processing(True)
         self.progress_bar.setValue(100 if result_path else 0)
         if result_path:
@@ -2235,7 +2207,6 @@ class MainWindow(QMainWindow):
         self.current_worker = None
 
     def clear_cuda_cache_and_gc(self):
-
         self.log_status("Clearing CUDA cache and running garbage collection...")
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -2243,7 +2214,6 @@ class MainWindow(QMainWindow):
         self.log_status("CUDA cache cleared and GC run.")
 
     def unload_vc_models(self):
-
         global VOICE_MODELS_CACHE
         if VOICE_MODELS_CACHE is not None:
             self.log_status("Unloading Voice Conversion models from memory...")
@@ -2270,29 +2240,26 @@ class MainWindow(QMainWindow):
         else:
             self.log_status("Voice Conversion models already unloaded or not loaded.", is_error=False)
 
-    def load_clearvoice_model(self, progress_callback):
+    def load_clearvoice_model(self, progress_callback, log_callback): # Added log_callback
         global CLEARVOICE_MODEL_CACHE
         if CLEARVOICE_MODEL_CACHE is not None:
             progress_callback(100, "ClearVoice SE model already loaded.")
             return True
         if not CLEARVOICE_AVAILABLE:
-            self.log_status("ClearVoice library not available. Cannot load SE model.", is_error=True)
+            log_callback("ClearVoice library not available. Cannot load SE model.", True)
             progress_callback(100, "ClearVoice Load Failed (Not Available).")
             return False
 
         progress_callback(10, f"Loading ClearVoice SE model: {self.clearvoice_se_model_name}...")
         try:
-            # Device selection for ClearVoice can be handled internally by the library
-            # or you might need to pass a device string if its API supports it.
-            # For now, assume it handles it or defaults to CUDA if available.
             cv_instance = ClearVoice(task='speech_enhancement', model_names=[self.clearvoice_se_model_name])
             CLEARVOICE_MODEL_CACHE = {'model': cv_instance, 'model_name': self.clearvoice_se_model_name}
             progress_callback(100, "ClearVoice SE model loaded successfully.")
-            self.log_status(f"ClearVoice SE model '{self.clearvoice_se_model_name}' loaded.")
+            log_callback(f"ClearVoice SE model '{self.clearvoice_se_model_name}' loaded.")
             return True
         except Exception as e:
             import traceback
-            self.log_status(f"Error loading ClearVoice SE model: {e}\n{traceback.format_exc()}", is_error=True)
+            log_callback(f"Error loading ClearVoice SE model: {e}\n{traceback.format_exc()}", True)
             CLEARVOICE_MODEL_CACHE = None
             progress_callback(100, "ClearVoice SE Load Error.")
             return False
@@ -2301,156 +2268,132 @@ class MainWindow(QMainWindow):
         global CLEARVOICE_MODEL_CACHE
         if CLEARVOICE_MODEL_CACHE is not None:
             self.log_status(f"Unloading ClearVoice SE model '{CLEARVOICE_MODEL_CACHE.get('model_name', '')}' from memory...")
-            # ClearVoice model instances might not have a .to('cpu') method or explicit GPU management
-            # Their cleanup is usually by deleting the instance and relying on Python's GC.
             try:
-                del CLEARVOICE_MODEL_CACHE['model'] # Delete the model instance
+                del CLEARVOICE_MODEL_CACHE['model'] 
             except KeyError:
-                pass # Should not happen if cache was not None
+                pass 
             except Exception as e:
                 self.log_status(f"Error during ClearVoice model deletion: {e}", is_error=True)
 
             CLEARVOICE_MODEL_CACHE.clear()
             CLEARVOICE_MODEL_CACHE = None
-            # ClearVoice might use CUDA if available, so a cache clear can be beneficial
             self.clear_cuda_cache_and_gc()
             self.log_status("ClearVoice SE model unloaded.")
         else:
             self.log_status("ClearVoice SE model already unloaded or not loaded.", is_error=False)
 
     def _perform_voice_swap_task(self, 
-                                 source_audio_full_path_str, # Path to the complete original extracted audio
+                                 source_audio_full_path_str, 
                                  source_audio_sr,
                                  target_voice_path_str, vc_params,
-                                 source_time_segments_for_vc, progress_callback):
+                                 source_time_segments_for_vc, progress_callback, log_callback):
         global VOICE_MODELS_CACHE
         global CLEARVOICE_MODEL_CACHE
         
-        # For Whisper features of target (S_ori)
-        # temp_target_for_whisper_tensor = torch.tensor(target_ref_audio_orig).unsqueeze(0).float() # Device later
-        # For mel spectrogram of target (mel2)
-        # temp_target_for_mel_tensor = torch.tensor(target_ref_audio_orig).unsqueeze(0).float() # Device later
-    
         progress_callback(0, "Initializing voice swap (model loading if needed)...")
         f0_selected = vc_params['f0_condition']
         
-        # Load models if not cached or if f0_condition changed
         if VOICE_MODELS_CACHE is None or VOICE_MODELS_CACHE.get('f0_condition_state') != f0_selected:
             if VOICE_MODELS_CACHE is not None:
-                self.log_status("F0 condition changed, unloading previous VC models...")
-                self.unload_vc_models()
-            self.log_status("Loading new VC models...")
-            # Scale model loading progress to be 0-10% of this task
+                log_callback("F0 condition changed, unloading previous VC models...")
+                # Call unload directly as it uses self.log_status which is GUI thread safe
+                QMetaObject.invokeMethod(self, "unload_vc_models", Qt.QueuedConnection)
+
+
+            log_callback("Loading new VC models...")
             VOICE_MODELS_CACHE = setup_models_vp2(f0_selected, 
                                                   progress_callback=lambda v, d: progress_callback(int(v * 0.10), f"Model Load: {d}"))
         else:
-            progress_callback(10, "VC Models already loaded.") # Skip model loading progress if cached
+            progress_callback(10, "VC Models already loaded.") 
 
-        if torch.cuda.is_available(): # Add cache clearing after model load
-            torch.cuda.empty_cache()
+        if torch.cuda.is_available(): torch.cuda.empty_cache()
         gc.collect()
 
-        # Target audio processing is handled inside voice_conversion_vp2
-        sr_vc_models = VOICE_MODELS_CACHE['sr'] # Still need this for silent segment creation
+        sr_vc_models = VOICE_MODELS_CACHE['sr'] 
 
-        # Load ClearVoice model if echo reduction is enabled
-        reduce_echo_enabled = self.reduce_source_echo_checkbox.isChecked()
+        reduce_echo_enabled = self.reduce_source_echo_checkbox.isChecked() # Access GUI element here (MainThread)
+        rt60_threshold_text = self.source_echo_rt60_threshold_edit.text() # Access GUI element here (MainThread)
         rt60_threshold_for_se = 0.0
+
         if reduce_echo_enabled:
             try:
-                rt60_threshold_for_se = float(self.source_echo_rt60_threshold_edit.text())
-                if not self.load_clearvoice_model(lambda v, d: progress_callback(12 + int(v * 0.03), f"SE Model Load: {d}")) : # 12-15% for SE model load
-                    self.log_status("Failed to load ClearVoice SE model. Echo reduction will be skipped.", is_error=True)
-                    reduce_echo_enabled = False # Disable if model load fails
+                rt60_threshold_for_se = float(rt60_threshold_text)
+                # Pass log_callback to load_clearvoice_model
+                if not self.load_clearvoice_model(lambda v, d: progress_callback(12 + int(v * 0.03), f"SE Model Load: {d}"), log_callback) : 
+                    log_callback("Failed to load ClearVoice SE model. Echo reduction will be skipped.", True)
+                    reduce_echo_enabled = False 
             except ValueError:
-                self.log_status(f"Invalid RT60 threshold: {self.source_echo_rt60_threshold_edit.text()}. Echo reduction skipped.", is_error=True)
+                log_callback(f"Invalid RT60 threshold: {rt60_threshold_text}. Echo reduction skipped.", True)
                 reduce_echo_enabled = False
 
         current_sr_vc = VOICE_MODELS_CACHE['sr']
         total_user_segments = len(source_time_segments_for_vc)
         processed_vc_segment_audio_paths = []
         
-        # Overall progress: Model loading (0-10%) done above.
-        # Optional SE model loading (another 5% if enabled, so up to 15%)
-        # Processing per segment: remaining span up to 85%
-        # Final merging: 85% - 100% (15% span)
         progress_after_model_loads = 10
-        if reduce_echo_enabled and CLEARVOICE_MODEL_CACHE is not None: # Check if SE model actually loaded
+        if reduce_echo_enabled and CLEARVOICE_MODEL_CACHE is not None: 
             progress_after_model_loads = 15
 
         segment_processing_total_span_pc = 85.0 - progress_after_model_loads
 
         for i, (user_segment_start_s, user_segment_end_s, _) in enumerate(source_time_segments_for_vc):
-            # --- Calculate true duration of this user segment and samples for final length matching ---
             true_user_segment_duration_s = user_segment_end_s - user_segment_start_s
-            if true_user_segment_duration_s <= 0.01: # Effectively empty user segment
+            if true_user_segment_duration_s <= 0.01: 
                 processed_vc_segment_audio_paths.append(None)
-                # Ensure progress moves for this empty segment
                 base_progress_empty_seg = progress_after_model_loads + (i / total_user_segments) * segment_processing_total_span_pc
                 span_empty_seg = (1.0 / total_user_segments) * segment_processing_total_span_pc
                 progress_callback(int(base_progress_empty_seg + span_empty_seg), f"User Segment {i+1}: Was empty or too short.")
                 continue
             original_total_user_segment_duration_samples_at_vc_sr = int(true_user_segment_duration_s * sr_vc_models)
 
-            # --- Sub-chunking for this user segment ---
-            max_sub_chunk_len_ms = 25000  # 25 seconds
+            max_sub_chunk_len_ms = 25000  
             num_sub_chunks = int(np.ceil(true_user_segment_duration_s * 1000 / max_sub_chunk_len_ms))
             if num_sub_chunks == 0 and true_user_segment_duration_s > 0.01: num_sub_chunks = 1
 
             processed_sub_chunks_data_for_this_user_segment = []
             
-            # Base progress for this user segment's overall processing (SE + VC for all its sub-chunks)
             base_progress_for_this_user_segment_group = progress_after_model_loads + (i / total_user_segments) * segment_processing_total_span_pc
-            # Total span allocated for this user segment (all its sub-chunks' SE and VC)
             total_span_for_this_user_segment_group = (1.0 / total_user_segments) * segment_processing_total_span_pc
 
             progress_callback(int(base_progress_for_this_user_segment_group),
                               f"User Segment {i+1}/{total_user_segments} ({user_segment_start_s:.2f}s - {user_segment_end_s:.2f}s): Preparing...")
 
             for k in range(num_sub_chunks):
-                # Calculate offset and duration for this sub-chunk relative to the *original full source audio*
                 current_sub_chunk_original_start_s_in_source = user_segment_start_s + k * (max_sub_chunk_len_ms / 1000.0)
                 current_sub_chunk_duration_s = min(max_sub_chunk_len_ms / 1000.0, 
                                                    (user_segment_start_s + true_user_segment_duration_s) - current_sub_chunk_original_start_s_in_source)
 
                 if current_sub_chunk_duration_s <= 0.01: continue
 
-                # --- Progress calculation for this sub-chunk ---
-                # Base progress for this sub-chunk within the user segment's group span
                 base_progress_for_sub_chunk_processing = base_progress_for_this_user_segment_group + \
                                                          (k / num_sub_chunks) * total_span_for_this_user_segment_group
-                # Total span allocated for this sub-chunk (SE + VC)
                 total_span_for_this_sub_chunk = (1.0 / num_sub_chunks) * total_span_for_this_user_segment_group
 
-                # Define sub-spans for SE and VC within this sub-chunk's total span
-                span_for_sub_chunk_se_rt60 = total_span_for_this_sub_chunk * 0.05 # 5% for RT60 of sub-chunk
-                span_for_sub_chunk_se_proc = total_span_for_this_sub_chunk * 0.15 # 15% for SE of sub-chunk
-                span_for_sub_chunk_vc_op = total_span_for_this_sub_chunk * 0.80   # 80% for VC of sub-chunk
+                span_for_sub_chunk_se_rt60 = total_span_for_this_sub_chunk * 0.05 
+                span_for_sub_chunk_se_proc = total_span_for_this_sub_chunk * 0.15 
+                span_for_sub_chunk_vc_op = total_span_for_this_sub_chunk * 0.80   
                 
                 current_progress_within_sub_chunk = base_progress_for_sub_chunk_processing
 
-                # 1. Extract this specific sub-chunk from the *original full source audio file*
                 temp_sub_chunk_raw_path = TMP_DIR / f"user_segment_{i}_subchunk_{k}_raw_extract.wav"
                 try:
                     y_sub_chunk_raw, sr_sub_chunk_raw = librosa.load(
                         source_audio_full_path_str, 
-                        sr=None, # Load at its original SR
+                        sr=None, 
                         offset=current_sub_chunk_original_start_s_in_source, 
                         duration=current_sub_chunk_duration_s
                     )
                     sf.write(str(temp_sub_chunk_raw_path), y_sub_chunk_raw, sr_sub_chunk_raw)
                 except Exception as e_extract_sub:
-                    self.log_status(f"Error extracting sub-chunk {k+1} for user segment {i+1}: {e_extract_sub}", is_error=True)
-                    # Create a silent sub-chunk of the correct duration at VC SR
+                    log_callback(f"Error extracting sub-chunk {k+1} for user segment {i+1}: {e_extract_sub}", True)
                     silent_sub_data = np.zeros(int(current_sub_chunk_duration_s * sr_vc_models), dtype=np.float32)
                     processed_sub_chunks_data_for_this_user_segment.append(silent_sub_data)
                     progress_callback(int(current_progress_within_sub_chunk + total_span_for_this_sub_chunk), f"SubChunk {k+1} Error, using silence.")
                     if temp_sub_chunk_raw_path.exists(): temp_sub_chunk_raw_path.unlink(missing_ok=True)
-                    continue # Move to next sub-chunk
+                    continue 
                 
                 path_for_next_step = temp_sub_chunk_raw_path
 
-                # 2. Optional Speech Enhancement on this sub-chunk
                 if reduce_echo_enabled and CLEARVOICE_MODEL_CACHE is not None:
                     try:
                         rt60_est_progress_val_sub = 0
@@ -2460,27 +2403,28 @@ class MainWindow(QMainWindow):
                             actual_gui_progress = int(current_progress_within_sub_chunk + (val/100.0) * span_for_sub_chunk_se_rt60)
                             progress_callback(actual_gui_progress, f"UserSeg {i+1} Sub {k+1} RT60Est: {desc}")
                         
-                        estimated_sub_chunk_rt60 = self._perform_rt60_estimation_task(str(path_for_next_step), progress_callback=rt60_sub_progress_adapter)
+                        # Pass log_callback to _perform_rt60_estimation_task
+                        estimated_sub_chunk_rt60 = self._perform_rt60_estimation_task(str(path_for_next_step), progress_callback=rt60_sub_progress_adapter, log_callback=log_callback)
                         current_progress_within_sub_chunk += span_for_sub_chunk_se_rt60
 
                         if estimated_sub_chunk_rt60 > rt60_threshold_for_se:
-                            self.log_status(f"Sub-chunk {k+1} (Seg {i+1}) RT60 ({estimated_sub_chunk_rt60:.2f}s) > threshold. Applying SE.")
+                            log_callback(f"Sub-chunk {k+1} (Seg {i+1}) RT60 ({estimated_sub_chunk_rt60:.2f}s) > threshold. Applying SE.")
                             cleaned_sub_chunk_path_temp = TMP_DIR / f"user_segment_{i}_subchunk_{k}_cleaned.wav"
                             
                             def se_sub_progress_adapter(val, desc):
                                 actual_gui_progress = int(current_progress_within_sub_chunk + (val/100.0) * span_for_sub_chunk_se_proc)
                                 progress_callback(actual_gui_progress, f"UserSeg {i+1} Sub {k+1} SE: {desc}")
 
-                            self._apply_speech_enhancement_to_segment(str(path_for_next_step), str(cleaned_sub_chunk_path_temp), progress_callback=se_sub_progress_adapter)
-                            if path_for_next_step.exists() and path_for_next_step != cleaned_sub_chunk_path_temp : path_for_next_step.unlink(missing_ok=True) # Clean raw if SE created new
+                            # Pass log_callback to _apply_speech_enhancement_to_segment
+                            self._apply_speech_enhancement_to_segment(str(path_for_next_step), str(cleaned_sub_chunk_path_temp), progress_callback=se_sub_progress_adapter, log_callback=log_callback)
+                            if path_for_next_step.exists() and path_for_next_step != cleaned_sub_chunk_path_temp : path_for_next_step.unlink(missing_ok=True) 
                             path_for_next_step = cleaned_sub_chunk_path_temp
                         current_progress_within_sub_chunk += span_for_sub_chunk_se_proc
                     except Exception as e_se_sub:
-                        self.log_status(f"Error during SE for sub-chunk {k+1} (Seg {i+1}): {e_se_sub}", is_error=True)
+                        log_callback(f"Error during SE for sub-chunk {k+1} (Seg {i+1}): {e_se_sub}", True)
                         current_progress_within_sub_chunk += span_for_sub_chunk_se_rt60 * (rt60_est_progress_val_sub < 100)
-                        current_progress_within_sub_chunk += span_for_sub_chunk_se_proc # Add SE span as it was skipped/failed
+                        current_progress_within_sub_chunk += span_for_sub_chunk_se_proc 
                     
-                # 3. Voice Conversion on the (potentially cleaned) sub-chunk
                 def sub_chunk_vc_progress_adapter(sub_val_vc, sub_desc_vc):
                     actual_progress_for_gui = int(current_progress_within_sub_chunk + (sub_val_vc / 100.0) * span_for_sub_chunk_vc_op)
                     progress_callback(actual_progress_for_gui, f"UserSeg {i+1}, SubChunk {k+1}/{num_sub_chunks} - {sub_desc_vc}")
@@ -2488,14 +2432,13 @@ class MainWindow(QMainWindow):
                 try:
                     vc_sr_output, vc_audio_data_for_sub_chunk = voice_conversion_vp2(
                         source_path=str(path_for_next_step), 
-                        target_path=target_voice_path_str, # Pass the target voice path
+                        target_path=target_voice_path_str, 
                         models=VOICE_MODELS_CACHE,
                         progress_callback=sub_chunk_vc_progress_adapter,
                         **vc_params
                     )
                 except Exception as e_vc_sub:
-                    self.log_status(f"Error during VC for sub-chunk {k+1} (Seg {i+1}): {e_vc_sub}", is_error=True)
-                    # Fallback: load the (possibly SE'd) sub-chunk and resample to VC SR
+                    log_callback(f"Error during VC for sub-chunk {k+1} (Seg {i+1}): {e_vc_sub}", True)
                     y_fallback, sr_fallback = librosa.load(str(path_for_next_step), sr=None)
                     if sr_fallback != sr_vc_models: y_fallback = librosa.resample(y_fallback, orig_sr=sr_fallback, target_sr=sr_vc_models)
                     vc_audio_data_for_sub_chunk = y_fallback
@@ -2503,20 +2446,16 @@ class MainWindow(QMainWindow):
                 
                 processed_sub_chunks_data_for_this_user_segment.append(vc_audio_data_for_sub_chunk)
                 
-                # Cleanup the file that was input to VC
                 if path_for_next_step.exists(): path_for_next_step.unlink(missing_ok=True)
-                # Ensure raw extract is cleaned if it wasn't the direct input to VC (i.e., if SE happened)
                 if temp_sub_chunk_raw_path.exists() and temp_sub_chunk_raw_path != path_for_next_step:
                      temp_sub_chunk_raw_path.unlink(missing_ok=True)
 
-            # Concatenate processed sub-chunks for this user segment
             if processed_sub_chunks_data_for_this_user_segment:
                 full_processed_user_segment_data_np = np.concatenate(processed_sub_chunks_data_for_this_user_segment)
             else: 
-                self.log_status(f"Warning: No sub-chunks processed for User Segment {i+1}. Using silence.", is_error=True)
+                log_callback(f"Warning: No sub-chunks processed for User Segment {i+1}. Using silence.", True)
                 full_processed_user_segment_data_np = np.zeros(original_total_user_segment_duration_samples_at_vc_sr, dtype=np.float32)
 
-            # Length match the *entire* processed user segment to its original duration (at VC SR)
             current_len_samples = len(full_processed_user_segment_data_np)
             if current_len_samples < original_total_user_segment_duration_samples_at_vc_sr:
                 padding = np.zeros(original_total_user_segment_duration_samples_at_vc_sr - current_len_samples, dtype=full_processed_user_segment_data_np.dtype)
@@ -2531,83 +2470,70 @@ class MainWindow(QMainWindow):
             progress_callback(int(base_progress_for_this_user_segment_group + total_span_for_this_user_segment_group),
                             f"User Segment {i+1} voice conversion complete.")
 
-        # --- Merging processed segments back into the full audio timeline ---
-        # This part uses pydub for stitching, which might load segments into memory.
         progress_callback(85, "All segments voice-converted. Merging into full swapped audio track...")
     
         output_segments_pydub = []
         last_original_audio_end_time_ms = 0
     
-        for i, (start_s, end_s, _) in enumerate(source_time_segments_for_vc): # Iterate using original segment markers
+        for i, (start_s, end_s, _) in enumerate(source_time_segments_for_vc): 
             start_ms = int(start_s * 1000)
             end_ms = int(end_s * 1000)
    
-            # Add original audio part if there's a gap before this processed segment
             if start_ms > last_original_audio_end_time_ms:
-                # Extract interlude directly from full source file
                 y_interlude, sr_interlude = librosa.load(source_audio_full_path_str, sr=source_audio_sr, offset=last_original_audio_end_time_ms/1000.0, duration=(start_ms - last_original_audio_end_time_ms)/1000.0)
                 interlude_path_temp = TMP_DIR / f"interlude_before_seg_{i}.wav"; sf.write(str(interlude_path_temp), y_interlude, sr_interlude)
                 original_interlude_pydub = AudioSegment.from_wav(interlude_path_temp); interlude_path_temp.unlink(missing_ok=True)
                 output_segments_pydub.append(original_interlude_pydub)
     
-            # Add the processed (voice-swapped) segment
             processed_segment_path_for_merge = processed_vc_segment_audio_paths[i]
             if processed_segment_path_for_merge is not None and Path(processed_segment_path_for_merge).exists():
                 try:
                     swapped_segment_pydub = AudioSegment.from_wav(processed_segment_path_for_merge)
                     output_segments_pydub.append(swapped_segment_pydub)
                 except Exception as e_load_swap:
-                    self.log_status(f"Error loading processed segment {processed_segment_path_for_merge} for merge: {e_load_swap}. Skipping.", is_error=True)
-            elif processed_segment_path_for_merge is None: # Was an empty segment from start
-                pass # Do nothing, effectively an empty segment was processed as empty
-            else: # Path was string but file didn't exist (e.g., error during its VC)
-                 self.log_status(f"Warning: Processed segment path {processed_segment_path_for_merge} for user segment {i+1} not found or invalid. Skipping in merge.", is_error=True)
+                    log_callback(f"Error loading processed segment {processed_segment_path_for_merge} for merge: {e_load_swap}. Skipping.", True)
+            elif processed_segment_path_for_merge is None: 
+                pass 
+            else: 
+                 log_callback(f"Warning: Processed segment path {processed_segment_path_for_merge} for user segment {i+1} not found or invalid. Skipping in merge.", True)
 
             last_original_audio_end_time_ms = end_ms
 
         source_full_duration_ms = int(librosa.get_duration(path=source_audio_full_path_str) * 1000)        
-        # Add any remaining original audio from the end of the last processed segment to the end of the full audio
         if last_original_audio_end_time_ms < source_full_duration_ms:
             y_tail, sr_tail = librosa.load(source_audio_full_path_str, sr=source_audio_sr, offset=last_original_audio_end_time_ms/1000.0)
             tail_path_temp = TMP_DIR / "final_tail.wav"; sf.write(str(tail_path_temp), y_tail, sr_tail)
             remaining_original_tail_pydub = AudioSegment.from_wav(tail_path_temp); tail_path_temp.unlink(missing_ok=True)
             output_segments_pydub.append(remaining_original_tail_pydub)
     
-        if output_segments_pydub:
-            # Use AudioSegment.empty() as the initial value for sum if the list might be empty
-            final_swapped_audio_pydub = sum(output_segments_pydub, AudioSegment.empty()) 
-        else: 
-            # Fallback to using the original full source audio if no valid segments were processed or source_time_segments_for_vc was empty
-            self.log_status("Warning: No voice-swapped segments were produced or no segments marked. Resulting audio is the original source audio.", is_error=True)
-            shutil.copy(source_audio_full_path_str, TMP_DIR / f"{Path(source_audio_full_path_str).stem}_swapped.wav")
-            final_swapped_audio_file_path = TMP_DIR / f"{Path(source_audio_full_path_str).stem}_swapped.wav"
+        final_swapped_audio_file_path = TMP_DIR / f"{Path(source_audio_full_path_str).stem}_swapped.wav"
+        if not output_segments_pydub:
+            log_callback("Warning: No voice-swapped segments were produced or no segments marked. Resulting audio is the original source audio.", True)
+            shutil.copy(source_audio_full_path_str, final_swapped_audio_file_path)
             progress_callback(100, "Voice swap resulted in original audio (no segments processed).")
+            # Unload ClearVoice model if it was loaded
+            if reduce_echo_enabled: QMetaObject.invokeMethod(self, "unload_clearvoice_model", Qt.QueuedConnection)
             return str(final_swapped_audio_file_path)
     
-        final_swapped_audio_file_path = TMP_DIR / f"{Path(source_audio_full_path_str).stem}_swapped.wav"
-        self.log_status("Warning: No valid voice-swapped segments were produced. Resulting audio is the original source audio.", is_error=True)
-
-    
+        final_swapped_audio_pydub = sum(output_segments_pydub, AudioSegment.empty()) 
         final_swapped_audio_pydub = final_swapped_audio_pydub.set_frame_rate(source_audio_sr) 
         final_swapped_audio_pydub.export(str(final_swapped_audio_file_path), format="wav")
         
         progress_callback(100, "Voice swap merging complete.")
+        
+        if reduce_echo_enabled: QMetaObject.invokeMethod(self, "unload_clearvoice_model", Qt.QueuedConnection)
         return str(final_swapped_audio_file_path)
-        # Unload ClearVoice model if it was loaded
-        if reduce_echo_enabled: # Check original intent, not just if cache is not None
-            self.unload_clearvoice_model()
+
 
     def _perform_final_mixdown_task(self, original_mp4_path_str, swapped_audio_path_str,
                                     output_directory_path_obj, rir_markers,
-                                    use_s2r_mode, s2r_wet_mix_percentage, progress_callback):
-
+                                    use_s2r_mode, s2r_wet_mix_percentage, progress_callback, log_callback):
         original_mp4_path = Path(original_mp4_path_str)
         swapped_audio_path = Path(swapped_audio_path_str) 
 
         progress_callback(0, "Initializing final mixdown...")
         final_audio_for_video_path = None
 
-        # Get SR and duration of the full swapped audio without loading it all with pydub
         try:
             swapped_audio_info = sf.info(str(swapped_audio_path))
             swapped_audio_sr = swapped_audio_info.samplerate
@@ -2615,28 +2541,27 @@ class MainWindow(QMainWindow):
         except Exception as e:
             raise Exception(f"Failed to get info for swapped audio {swapped_audio_path}: {e}")
 
-        estimated_s2r_rir_waveform_data = None # Initialize
-        estimated_s2r_rir_sr = None # Initialize
+        estimated_s2r_rir_waveform_data = None 
+        estimated_s2r_rir_sr = None 
 
         if use_s2r_mode:
             if self.estimated_rir_path and self.estimated_rir_path.exists():
                 estimated_s2r_rir_waveform_data, estimated_s2r_rir_sr = librosa.load(str(self.estimated_rir_path), sr=None, mono=True)
-                self.log_status(f"Loaded estimated RIR for application. SR: {estimated_s2r_rir_sr}")
+                log_callback(f"Loaded estimated RIR for application. SR: {estimated_s2r_rir_sr}")
                 if estimated_s2r_rir_sr != swapped_audio_sr:
-                    self.log_status(f"Warning: Estimated RIR SR ({estimated_s2r_rir_sr}) differs from swapped audio SR ({swapped_audio_sr}). Pedalboard will resample RIR.")
+                    log_callback(f"Warning: Estimated RIR SR ({estimated_s2r_rir_sr}) differs from swapped audio SR ({swapped_audio_sr}). Pedalboard will resample RIR.")
             else: 
                 error_msg = "Speech2RIR mode selected, but no estimated RIR found. Please ensure RIR estimation was run and successful."
-                self.log_status(error_msg, is_error=True)
+                log_callback(error_msg, True)
                 progress_callback(100, "RIR processing failed.")
                 raise Exception(error_msg)
         
         if use_s2r_mode and estimated_s2r_rir_waveform_data is not None:
             progress_callback(10, "Applying global Speech2RIR estimated RIR...")
-            temp_swapped_for_s2r_path = TMP_DIR / "temp_swapped_for_s2r_rir.wav"
             reverbed_audio_path_s2r = TMP_DIR / "final_audio_with_s2r_rir.wav"
             final_audio_for_video_path = TMP_DIR / "final_audio_mixed_s2r.wav" 
-            self.apply_reverb_with_rir_waveform_and_mix(
-                str(swapped_audio_path), str(reverbed_audio_path_s2r), # Pass swapped_audio_path directly
+            self.apply_reverb_with_rir_waveform_and_mix( # This method uses self.log_status, should be fine as it's called by worker.
+                str(swapped_audio_path), str(reverbed_audio_path_s2r), 
                 str(final_audio_for_video_path), 
                 target_sr=swapped_audio_sr,
                 rir_waveform=estimated_s2r_rir_waveform_data, rir_sr=estimated_s2r_rir_sr,
@@ -2647,7 +2572,6 @@ class MainWindow(QMainWindow):
 
         elif rir_markers: 
             progress_callback(10, "Applying RIRs based on markers...")
-            # Stitch using numpy arrays for better memory efficiency than pydub sum
             final_output_samples_list = []
             last_rir_processed_end_time_ms = 0
             total_rir_segments = len(rir_markers)
@@ -2657,13 +2581,11 @@ class MainWindow(QMainWindow):
                 progress_callback(segment_progress_base, f"Applying RIR to segment {i+1}/{total_rir_segments}")
                 start_ms = int(start_s * 1000); end_ms = int(end_s * 1000)
                 if start_ms > last_rir_processed_end_time_ms:
-                    # Extract interlude directly from swapped_audio_path
                     y_interlude, _ = librosa.load(str(swapped_audio_path), sr=swapped_audio_sr, 
                                                   offset=last_rir_processed_end_time_ms/1000.0, 
                                                   duration=(start_ms - last_rir_processed_end_time_ms)/1000.0)
                     final_output_samples_list.append(y_interlude)
 
-                # Extract segment to reverb directly from swapped_audio_path
                 segment_to_reverb_path = TMP_DIR / f"marker_segment_{i}_input.wav"
                 y_segment_to_reverb, _ = librosa.load(str(swapped_audio_path), sr=swapped_audio_sr, offset=start_s, duration=(end_s-start_s))
                 sf.write(str(segment_to_reverb_path), y_segment_to_reverb, swapped_audio_sr)
@@ -2672,12 +2594,13 @@ class MainWindow(QMainWindow):
                     specific_rir_path = Path(rir_params['rir_path'])
                     if specific_rir_path.exists():
                         rir_waveform_data, rir_sr_data = librosa.load(str(specific_rir_path), sr=None, mono=True)
+                        # This method uses self.log_status
                         self.apply_specific_rir_to_segment(
                             str(segment_to_reverb_path), str(reverbed_segment_output_path),
                             target_sr=swapped_audio_sr, rir_waveform=rir_waveform_data, rir_sr=rir_sr_data,
                             progress_callback=lambda v,d: progress_callback(int(segment_progress_base + (v/100.0 * segment_progress_percentage * 0.9)),d))
                     else:
-                        self.log_status(f"Warning: RIR file {specific_rir_path} not found for marker {i+1}. Using original segment.", is_error=True)
+                        log_callback(f"Warning: RIR file {specific_rir_path} not found for marker {i+1}. Using original segment.", True)
                         shutil.copy(str(segment_to_reverb_path), str(reverbed_segment_output_path))
                 elif 'rt60' in rir_params and 'room_dim' in rir_params: 
                     apply_reverb_to_audio_segment( 
@@ -2686,7 +2609,7 @@ class MainWindow(QMainWindow):
                         rt60_target=rir_params.get('rt60'),
                         progress_callback=lambda v,d: progress_callback(int(segment_progress_base + (v/100.0 * segment_progress_percentage * 0.9)),d))
                 else: 
-                    self.log_status(f"Warning: Unknown RIR params for marker {i+1}. Using original segment.", is_error=True)
+                    log_callback(f"Warning: Unknown RIR params for marker {i+1}. Using original segment.", True)
                     shutil.copy(str(segment_to_reverb_path), str(reverbed_segment_output_path))
                 y_reverbed_segment, _ = librosa.load(str(reverbed_segment_output_path), sr=swapped_audio_sr)
                 final_output_samples_list.append(y_reverbed_segment)
@@ -2696,7 +2619,6 @@ class MainWindow(QMainWindow):
                 final_output_samples_list.append(y_tail)
             
             if not final_output_samples_list:
-                # Fallback if no segments processed (e.g., rir_markers was empty or all failed)
                 shutil.copy(str(swapped_audio_path), str(TMP_DIR / "final_audio_with_sim_rir.wav"))
             else:
                 final_audio_stitched_np = np.concatenate(final_output_samples_list)
@@ -2723,15 +2645,14 @@ class MainWindow(QMainWindow):
             return str(final_video_path)
         except ffmpeg.Error as e:
             error_message = f"ffmpeg error during video creation: {e.stderr.decode('utf8')}"
-            print(error_message); progress_callback(100, "ffmpeg processing failed.") 
+            log_callback(error_message, True); progress_callback(100, "ffmpeg processing failed.") 
             raise Exception(error_message)
         except Exception as e_gen:
             error_message_gen = f"General error during video creation: {str(e_gen)}"
-            print(error_message_gen); progress_callback(100, "Video creation failed.")
+            log_callback(error_message_gen, True); progress_callback(100, "Video creation failed.")
             raise Exception(error_message_gen)
 
     def set_ui_enabled_for_processing(self, enabled: bool):
-
         self.mp4_button.setEnabled(enabled)
         self.wav_button.setEnabled(enabled)
         self.output_dir_button.setEnabled(enabled)
@@ -2741,20 +2662,28 @@ class MainWindow(QMainWindow):
         self.clean_target_voice_button.setEnabled(enabled and CLEARVOICE_AVAILABLE and self.target_voice_path is not None)
         self.swap_voice_button.setEnabled(enabled)
         self.final_process_button.setEnabled(enabled)
-        self.use_speech2rir_checkbox.setEnabled(enabled and S2R_Generator is not None)
         
         is_outside = self.environment_combo.currentText() == "Outside"
-        s2r_globally_available = S2R_Generator is not None and not is_outside
-        self.use_speech2rir_checkbox.setEnabled(enabled and s2r_globally_available)
-        manual_mode_active = enabled and not self.use_speech2rir_checkbox.isChecked()
-        self.manual_rir_group.setEnabled(manual_mode_active)
-        self.use_scene_cuts_for_auto_rir_checkbox.setEnabled(manual_mode_active and len(self.scene_cuts_sec) > 0)
+        s2r_globally_available_and_not_outside = S2R_Generator is not None and not is_outside
+        
+        self.use_speech2rir_checkbox.setEnabled(enabled and s2r_globally_available_and_not_outside)
+        
+        manual_mode_active_and_possible = enabled and not self.use_speech2rir_checkbox.isChecked() and not is_outside
+        self.manual_rir_group.setEnabled(manual_mode_active_and_possible)
+        
+        self.use_scene_cuts_for_auto_rir_checkbox.setEnabled(
+            manual_mode_active_and_possible and S2R_Generator is not None and len(self.scene_cuts_sec) > 0
+        )
         self.generate_auto_rir_markers_button.setEnabled(
-            manual_mode_active and S2R_Generator is not None and self.swapped_audio_full_path is not None and not is_outside)
-        self.s2r_mix_slider.setEnabled(enabled and self.use_speech2rir_checkbox.isChecked())
+            manual_mode_active_and_possible and S2R_Generator is not None and self.swapped_audio_full_path is not None
+        )
+        
+        s2r_mix_slider_active = enabled and self.use_speech2rir_checkbox.isChecked() and s2r_globally_available_and_not_outside
+        self.s2r_mix_label.setEnabled(s2r_mix_slider_active)
+        self.s2r_mix_slider.setEnabled(s2r_mix_slider_active)
+        self.s2r_mix_value_label.setEnabled(s2r_mix_slider_active)
 
     def run_target_voice_cleaning_thread(self):
-
         if not CLEARVOICE_AVAILABLE:
             QMessageBox.critical(self, "ClearVoice Unavailable", "ClearVoice library is not loaded. Cannot clean target voice.")
             return
@@ -2771,10 +2700,10 @@ class MainWindow(QMainWindow):
                                            str(self.target_voice_path), 'MossFormer2_SE_48K', 48000)
         self.current_worker.progress.connect(self.handle_gui_progress_update)
         self.current_worker.finished.connect(self._on_target_voice_cleaning_finished)
+        self.current_worker.log_message.connect(self._handle_worker_log_message)
         self.current_worker.start()
 
-    def _perform_target_voice_cleaning_task(self, original_target_wav_path_str, model_name_se, target_se_sr, progress_callback):
-
+    def _perform_target_voice_cleaning_task(self, original_target_wav_path_str, model_name_se, target_se_sr, progress_callback, log_callback):
         progress_callback(0, "Initializing Speech Enhancement for target voice...")
         try:
             progress_callback(10, f"Loading SE model: {model_name_se}...")
@@ -2795,12 +2724,11 @@ class MainWindow(QMainWindow):
             return str(cleaned_target_voice_path)
         except Exception as e:
             import traceback
-            self.log_status(f"Error during target voice cleaning: {e}\n{traceback.format_exc()}", is_error=True)
+            log_callback(f"Error during target voice cleaning: {e}\n{traceback.format_exc()}", True)
             progress_callback(100, "Target voice cleaning failed.")
             raise e 
 
     def _on_target_voice_cleaning_finished(self, cleaned_path_str, message):
-
         self.set_ui_enabled_for_processing(True)
         if cleaned_path_str:
             self.target_voice_path = Path(cleaned_path_str)
@@ -2812,13 +2740,11 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Cleaning Error", f"Could not clean target voice: {message}")
         self.current_worker = None
 
-    def _apply_speech_enhancement_to_segment(self, input_segment_path_str, output_segment_path_str, progress_callback):
-        """Applies ClearVoice Speech Enhancement to a given audio segment."""
+    def _apply_speech_enhancement_to_segment(self, input_segment_path_str, output_segment_path_str, progress_callback, log_callback):
         if CLEARVOICE_MODEL_CACHE is None or CLEARVOICE_MODEL_CACHE.get('model_name') != self.clearvoice_se_model_name:
-            self.log_status(f"SE model {self.clearvoice_se_model_name} not loaded or different. Loading for segment processing.")
-            if not self.load_clearvoice_model(lambda v,d: progress_callback(int(v*0.2), f"SE Model Load: {d}")): # 0-20% of this step for load
-                self.log_status("Failed to load ClearVoice SE model for segment. Skipping SE.", is_error=True)
-                # Copy original to output if SE fails to load
+            log_callback(f"SE model {self.clearvoice_se_model_name} not loaded or different. Loading for segment processing.")
+            if not self.load_clearvoice_model(lambda v,d: progress_callback(int(v*0.2), f"SE Model Load: {d}"), log_callback):
+                log_callback("Failed to load ClearVoice SE model for segment. Skipping SE.", True)
                 shutil.copy(input_segment_path_str, output_segment_path_str)
                 progress_callback(100, "SE skipped (model load fail).")
                 return
@@ -2826,10 +2752,6 @@ class MainWindow(QMainWindow):
         cv_instance = CLEARVOICE_MODEL_CACHE['model']
         progress_callback(20, "Applying SE to segment...")
         try:
-            # ClearVoice processes and returns data, then we save it.
-            # Target SR for SE model (e.g., MossFormer2_SE_48K expects 48kHz)
-            # The ClearVoice library itself should handle resampling if its internal model needs a specific SR.
-            # We pass the input path directly.
             output_data_se = cv_instance(input_path=input_segment_path_str, online_write=False)
             progress_callback(80, "SE processing complete by model.")
 
@@ -2838,15 +2760,14 @@ class MainWindow(QMainWindow):
             else: cleaned_wav_data = output_data_se
             if cleaned_wav_data.ndim > 1: cleaned_wav_data = cleaned_wav_data[0, :] 
             
-            sf.write(output_segment_path_str, cleaned_wav_data, CLEARVOICE_MODEL_CACHE.get('model_sr', 48000)) # Use model's SR
+            sf.write(output_segment_path_str, cleaned_wav_data, CLEARVOICE_MODEL_CACHE.get('model_sr', 48000)) 
             progress_callback(100, "Cleaned segment saved.")
         except Exception as e:
-            self.log_status(f"Error applying SE to segment {input_segment_path_str}: {e}", is_error=True)
-            shutil.copy(input_segment_path_str, output_segment_path_str) # Fallback: copy original
+            log_callback(f"Error applying SE to segment {input_segment_path_str}: {e}", True)
+            shutil.copy(input_segment_path_str, output_segment_path_str) 
             progress_callback(100, "SE failed, used original.")
 
     def unload_s2r_model(self):
-
         global S2R_MODEL_CACHE
         if S2R_MODEL_CACHE is not None:
             self.log_status("Unloading Speech2RIR model from memory...")
@@ -2935,7 +2856,7 @@ class MainWindow(QMainWindow):
         self.current_worker.finished.connect(self._on_s2r_estimation_finished)
         self.current_worker.start()
 
-    def _perform_s2r_estimation_task(self, source_audio_path_str, progress_callback, output_rir_basename=None):
+    def _perform_s2r_estimation_task(self, source_audio_path_str, progress_callback, log_callback, output_rir_basename=None):
 
         print(f"DEBUG: _perform_s2r_estimation_task started for: {source_audio_path_str}, output_basename: {output_rir_basename}")
         if not self.load_s2r_model(lambda v,d: progress_callback(int(v*0.2), f"Speech2RIR Model Load: {d}")): 
@@ -2944,7 +2865,6 @@ class MainWindow(QMainWindow):
         s2r_model = s2r_model_pack['model']; s2r_exp_config = s2r_model_pack['config']; device = s2r_model_pack['device']
         target_s2r_sr = s2r_exp_config.get('sampling_rate', 16000) 
         print(f"DEBUG: Speech2RIR Target SR: {target_s2r_sr} Hz")
-        # self.log_status(f"Speech2RIR model expects audio at {target_s2r_sr} Hz.") # Logged later if resampling happens or not
         progress_callback(25, "Speech2RIR: Loading and preprocessing source audio...")
         
         print(f"DEBUG_PRINT_S2R_PRE_LIBROSA_LOAD: Attempting librosa.load for chunk '{output_rir_basename}'. Path: {source_audio_path_str}"); sys.stdout.flush()
@@ -2965,20 +2885,19 @@ class MainWindow(QMainWindow):
             progress_callback(30, f"Speech2RIR: Input chunk for RIR estimation is long ({full_duration_sec:.1f}s), using first {MAX_INPUT_DURATION_FOR_S2R_MODEL_SEC:.1f}s.")
             num_samples_to_take = int(MAX_INPUT_DURATION_FOR_S2R_MODEL_SEC * full_sr)
             audio_segment_to_process = full_audio[:num_samples_to_take]
-            # segment_sr remains full_sr, as it's a slice of full_audio
-            self.log_status(f"Speech2RIR: Using first {len(audio_segment_to_process)/segment_sr:.1f}s of input chunk '{Path(source_audio_path_str).name}' for RIR estimation.")
+            log_callback(f"Speech2RIR: Using first {len(audio_segment_to_process)/segment_sr:.1f}s of input chunk '{Path(source_audio_path_str).name}' for RIR estimation.")
             print(f"DEBUG: Speech2RIR: Selected first {MAX_INPUT_DURATION_FOR_S2R_MODEL_SEC:.1f}s. New segment length: {len(audio_segment_to_process)/segment_sr:.1f}s")
         else:
             progress_callback(30, f"Speech2RIR: Input chunk for RIR estimation ({full_duration_sec:.1f}s) is within {MAX_INPUT_DURATION_FOR_S2R_MODEL_SEC:.1f}s limit.")
-            self.log_status(f"Speech2RIR: Using full input chunk '{Path(source_audio_path_str).name}' ({full_duration_sec:.1f}s) for RIR estimation.")
+            log_callback(f"Speech2RIR: Using full input chunk '{Path(source_audio_path_str).name}' ({full_duration_sec:.1f}s) for RIR estimation.")
             print(f"DEBUG: Speech2RIR: Using full segment. Length: {len(audio_segment_to_process)/segment_sr:.1f}s")
 
         print(f"DEBUG_PRINT_PRE_RESAMPLE_CONDITION_CHECK: For chunk '{output_rir_basename}', segment_sr={segment_sr}, target_s2r_sr={target_s2r_sr}, full_duration_sec={full_duration_sec}"); sys.stdout.flush()
         if segment_sr != target_s2r_sr: 
              print(f"DEBUG_PRINT_ENTERED_RESAMPLE_IF: Condition (segment_sr != target_s2r_sr) is TRUE for chunk '{output_rir_basename}'."); sys.stdout.flush()
              current_chunk_id = output_rir_basename if output_rir_basename else "UnknownChunk"
-             print(f"DEBUG_PRINT_A: ENTERING RESAMPLE BLOCK for chunk '{current_chunk_id}'. SR: {segment_sr}Hz -> {target_s2r_sr}Hz."); sys.stdout.flush()
-             self.log_status(f"Speech2RIR: Resampling segment from {segment_sr}Hz to {target_s2r_sr}Hz...")
+             print(f"DEBUG_PRINT_A: ENTERING RESAMPLE BLOCK for chunk '{current_chunk_id}'. SR: {segment_sr}Hz -> {target_s2r_sr}Hz."); sys.stdout.flush() # type: ignore
+             log_callback(f"Speech2RIR: Resampling segment from {segment_sr}Hz to {target_s2r_sr}Hz...")
              print(f"DEBUG_PRINT_B: AFTER self.log_status for chunk '{current_chunk_id}'."); sys.stdout.flush()
              print(f"DEBUG_PRINT_C: Before torch.from_numpy for chunk '{current_chunk_id}'. audio_segment_to_process is None: {audio_segment_to_process is None}")
              if audio_segment_to_process is not None: print(f"DEBUG_PRINT_D: audio_segment_to_process shape: {audio_segment_to_process.shape}, dtype: {audio_segment_to_process.dtype} for chunk '{current_chunk_id}'"); sys.stdout.flush()
@@ -3017,16 +2936,16 @@ class MainWindow(QMainWindow):
             rir_sr = target_s2r_sr; initial_meaningful_duration_sec = 0.08; meaningful_samples = int(initial_meaningful_duration_sec * rir_sr)
             if len(estimated_rir_waveform) > meaningful_samples:
                 decay_window = np.exp(-np.linspace(0, 25, len(estimated_rir_waveform) - meaningful_samples)) 
-                processed_rir = np.copy(estimated_rir_waveform); processed_rir[meaningful_samples:] *= decay_window
-                estimated_rir_waveform = processed_rir; self.log_status(f"Speech2RIR: Applied aggressive tail attenuation to RIR.")
+                processed_rir = np.copy(estimated_rir_waveform); processed_rir[meaningful_samples:] *= decay_window # type: ignore
+                estimated_rir_waveform = processed_rir; log_callback(f"Speech2RIR: Applied aggressive tail attenuation to RIR.")
             final_peak_val = np.max(np.abs(estimated_rir_waveform)); 
             if final_peak_val > 1e-7: estimated_rir_waveform = estimated_rir_waveform / final_peak_val            
             print(f"DEBUG: Speech2RIR: Model inference complete. Estimated RIR waveform shape: {estimated_rir_waveform.shape if isinstance(estimated_rir_waveform, np.ndarray) else 'None'}")
             del audio_tensor_for_s2r; del estimated_rir_tensor
             if device.type == 'cuda': print(f"DEBUG: Speech2RIR: Emptying CUDA cache after Speech2RIR inference (device: {device})."); torch.cuda.empty_cache()
-            print(f"DEBUG: Speech2RIR: Skipped gc.collect() post-inference for chunk '{final_rir_filename_stem}'."); sys.stdout.flush()
+            print(f"DEBUG: Speech2RIR: Skipped gc.collect() post-inference for chunk '{final_rir_filename_stem}'."); sys.stdout.flush() # type: ignore
         except Exception as e:
-            self.log_status(f"Speech2RIR: Error during model inference for '{final_rir_filename_stem}': {e}. Creating a dummy impulse.", is_error=True)
+            log_callback(f"Speech2RIR: Error during model inference for '{final_rir_filename_stem}': {e}. Creating a dummy impulse.", True)
             print(f"DEBUG: Speech2RIR: Exception during model inference: {e}. Creating dummy RIR.")
             estimated_rir_waveform = np.zeros(1, dtype=np.float32); estimated_rir_waveform[0] = 1.0
         print(f"DEBUG_PRINT_S2R_PRE_PROGRESS_CB_70: Before progress_callback(70) for chunk '{final_rir_filename_stem}'."); sys.stdout.flush()
@@ -3041,53 +2960,53 @@ class MainWindow(QMainWindow):
         elif np.any(np.isinf(estimated_rir_waveform)): print(f"DEBUG_PRINT_S2R_NAN_CHECK_FAIL_INF: Inf found for chunk '{final_rir_filename_stem}'."); is_invalid_rir = True
         if is_invalid_rir:
             print(f"DEBUG: Speech2RIR: RIR is invalid (NaN/Inf/empty/wrong type). Original shape: {estimated_rir_waveform.shape if isinstance(estimated_rir_waveform, np.ndarray) else 'None'}. Creating dummy for chunk '{final_rir_filename_stem}'.")
-            self.log_status(f"Speech2RIR: Estimated RIR for '{final_rir_filename_stem}' is invalid (NaN/Inf/empty). Creating a dummy impulse.", is_error=True)
+            log_callback(f"Speech2RIR: Estimated RIR for '{final_rir_filename_stem}' is invalid (NaN/Inf/empty). Creating a dummy impulse.", True)
             estimated_rir_waveform = np.zeros(1, dtype=np.float32); estimated_rir_waveform[0] = 1.0 
         print(f"DEBUG_PRINT_S2R_POST_NAN_CHECK: After NaN/Inf check block for chunk '{final_rir_filename_stem}'."); sys.stdout.flush()
         print(f"DEBUG: Speech2RIR: After NaN/Inf check, RIR waveform shape: {estimated_rir_waveform.shape if isinstance(estimated_rir_waveform, np.ndarray) and estimated_rir_waveform is not None else 'N/A'}, max_abs: {np.max(np.abs(estimated_rir_waveform)) if isinstance(estimated_rir_waveform, np.ndarray) and estimated_rir_waveform is not None and estimated_rir_waveform.size > 0 else 'N/A'}"); sys.stdout.flush()
         if not (len(estimated_rir_waveform) > 0 and np.max(np.abs(estimated_rir_waveform)) > 1e-7):
             if not (len(estimated_rir_waveform) == 1 and estimated_rir_waveform[0] == 1.0): 
-                self.log_status(f"Speech2RIR: Estimated RIR for '{final_rir_filename_stem}' is silent or too short. Creating a dummy impulse.", is_error=True)
+                log_callback(f"Speech2RIR: Estimated RIR for '{final_rir_filename_stem}' is silent or too short. Creating a dummy impulse.", True)
                 print(f"DEBUG: Speech2RIR: RIR is silent or too short (and not already the dummy). Creating dummy.")
                 estimated_rir_waveform = np.zeros(1, dtype=np.float32); estimated_rir_waveform[0] = 1.0
             output_rir_path = TMP_DIR / f"{final_rir_filename_stem}_dummy.wav"
             print(f"DEBUG: Speech2RIR: Saving dummy RIR to {output_rir_path}")
-            sf.write(str(output_rir_path), estimated_rir_waveform, target_s2r_sr)
+            sf.write(str(output_rir_path), estimated_rir_waveform, target_s2r_sr) # type: ignore
             progress_callback(100, f"Speech2RIR: Dummy RIR created as {output_rir_path.name}.")
             print(f"DEBUG: _perform_s2r_estimation_task returning dummy RIR path: {output_rir_path}")
             return str(output_rir_path)
         print("DEBUG: Speech2RIR: RIR seems valid for post-processing.")
         peak_val = np.max(np.abs(estimated_rir_waveform))
         if peak_val > 1e-7:
-            estimated_rir_waveform = estimated_rir_waveform / peak_val
-            self.log_status(f"Speech2RIR: RIR for '{final_rir_filename_stem}' initially peak-normalized."); print(f"DEBUG: Speech2RIR: Initial peak normalization done. Peak was {peak_val}.")
+            estimated_rir_waveform = estimated_rir_waveform / peak_val # type: ignore
+            log_callback(f"Speech2RIR: RIR for '{final_rir_filename_stem}' initially peak-normalized."); print(f"DEBUG: Speech2RIR: Initial peak normalization done. Peak was {peak_val}.")
         else:
             print(f"DEBUG: Speech2RIR: RIR is effectively silent before normalization (peak_val <= 1e-7). This should have been caught earlier.")
-            self.log_status(f"Speech2RIR: RIR for '{final_rir_filename_stem}' is effectively silent before normalization. Using as is (might be problematic).", is_error=True)
+            log_callback(f"Speech2RIR: RIR for '{final_rir_filename_stem}' is effectively silent before normalization. Using as is (might be problematic).", True)
         peak_index = np.argmax(np.abs(estimated_rir_waveform))
         allow_leading_ms = 0; allowed_leading_samples = int(allow_leading_ms / 1000.0 * target_s2r_sr); start_index = max(0, peak_index - allowed_leading_samples)
         if start_index > 0:
             estimated_rir_waveform = estimated_rir_waveform[start_index:]
             print(f"DEBUG: Speech2RIR: Trimmed {start_index} leading samples. New length: {len(estimated_rir_waveform)}")
-            self.log_status(f"Speech2RIR: Aligned RIR for '{final_rir_filename_stem}' by trimming {start_index} leading samples.")
+            log_callback(f"Speech2RIR: Aligned RIR for '{final_rir_filename_stem}' by trimming {start_index} leading samples.")
         else:
-            self.log_status(f"Speech2RIR: RIR peak for '{final_rir_filename_stem}' is already near the beginning. No leading trim applied."); print("DEBUG: Speech2RIR: No leading trim applied.")
+            log_callback(f"Speech2RIR: RIR peak for '{final_rir_filename_stem}' is already near the beginning. No leading trim applied."); print("DEBUG: Speech2RIR: No leading trim applied.")
         max_rir_len_sec_config = 1.5 ; max_rir_samples_config = int(max_rir_len_sec_config * target_s2r_sr)
         if len(estimated_rir_waveform) > max_rir_samples_config:
-            self.log_status(f"Speech2RIR: Trimming RIR tail for '{final_rir_filename_stem}' from {len(estimated_rir_waveform)/target_s2r_sr:.2f}s to {max_rir_len_sec_config:.2f}s.")
+            log_callback(f"Speech2RIR: Trimming RIR tail for '{final_rir_filename_stem}' from {len(estimated_rir_waveform)/target_s2r_sr:.2f}s to {max_rir_len_sec_config:.2f}s.")
             print(f"DEBUG: Speech2RIR: Trimming RIR tail. Original length: {len(estimated_rir_waveform)}, Max samples: {max_rir_samples_config}")
             estimated_rir_waveform = estimated_rir_waveform[:max_rir_samples_config]; print(f"DEBUG: Speech2RIR: Tail trimmed. New length: {len(estimated_rir_waveform)}")
         if len(estimated_rir_waveform) > 0: 
             print("DEBUG: Speech2RIR: RIR not empty after trimming. Proceeding with final normalization.")
             final_peak_val = np.max(np.abs(estimated_rir_waveform))
             if final_peak_val > 1e-7:
-                estimated_rir_waveform = estimated_rir_waveform / final_peak_val
-                self.log_status(f"Speech2RIR: RIR for '{final_rir_filename_stem}' re-normalized after alignment/trimming."); print(f"DEBUG: Speech2RIR: Final peak normalization done. Peak was {final_peak_val}.")
+                estimated_rir_waveform = estimated_rir_waveform / final_peak_val # type: ignore
+                log_callback(f"Speech2RIR: RIR for '{final_rir_filename_stem}' re-normalized after alignment/trimming."); print(f"DEBUG: Speech2RIR: Final peak normalization done. Peak was {final_peak_val}.")
             else:
-                self.log_status(f"Speech2RIR: RIR for '{final_rir_filename_stem}' became silent after trimming. Creating dummy.", is_error=True)
+                log_callback(f"Speech2RIR: RIR for '{final_rir_filename_stem}' became silent after trimming. Creating dummy.", True)
                 print("DEBUG: Speech2RIR: RIR became silent after trimming. Creating dummy."); estimated_rir_waveform = np.zeros(1, dtype=np.float32); estimated_rir_waveform[0] = 1.0
         else: 
-             self.log_status(f"Speech2RIR: RIR for '{final_rir_filename_stem}' became empty after processing. Creating dummy impulse.", is_error=True)
+             log_callback(f"Speech2RIR: RIR for '{final_rir_filename_stem}' became empty after processing. Creating dummy impulse.", True)
              print("DEBUG: Speech2RIR: RIR became empty after trimming. Creating dummy."); estimated_rir_waveform = np.zeros(1, dtype=np.float32); estimated_rir_waveform[0] = 1.0
         output_rir_path = TMP_DIR / f"{final_rir_filename_stem}.wav"
         print(f"DEBUG: Speech2RIR: Saving final RIR to {output_rir_path}")
@@ -3122,6 +3041,7 @@ class MainWindow(QMainWindow):
         self.current_worker = WorkerThread(self._perform_scene_cut_detection_task, str(self.input_mp4_path))
         self.current_worker.finished.connect(self._on_scene_cut_detection_finished)
         self.current_worker.start()
+        # The lines above this were from an older version of the code in the prompt, the actual code is below
         self.log_status("Starting scene cut detection...")
         self.set_ui_enabled_for_processing(False)
         self.progress_bar.setRange(0, 0)
@@ -3162,10 +3082,11 @@ class MainWindow(QMainWindow):
             frame_skip=frame_skip_value
         )
         self.current_worker.finished.connect(self._on_scene_cut_detection_finished)
+        self.current_worker.log_message.connect(self._handle_worker_log_message) # Connect log message
         self.current_worker.start()
 
     def _perform_scene_cut_detection_task(self, video_path_str, progress_callback, 
-                                          detector_name="ContentDetector",
+                                          log_callback, detector_name="ContentDetector", # Added log_callback
                                           content_detector_threshold=27.0,
                                           # Add other detector params here, e.g., hash_detector_threshold=0.25
                                           use_auto_downscale=True,
@@ -3178,41 +3099,40 @@ class MainWindow(QMainWindow):
         # --- Apply Speedup Strategies ---
         if use_auto_downscale:
             scene_manager.auto_downscale = True
-            self.log_status("Scene Detection: Auto downscaling enabled.")
+            log_callback("Scene Detection: Auto downscaling enabled.")
         elif manual_downscale_factor > 1:
             scene_manager.auto_downscale = False
             scene_manager.downscale = manual_downscale_factor
-            self.log_status(f"Scene Detection: Manual downscale factor set to {manual_downscale_factor}.")
+            log_callback(f"Scene Detection: Manual downscale factor set to {manual_downscale_factor}.")
         else:
             scene_manager.auto_downscale = False # Explicitly disable if factor is 1
             scene_manager.downscale = 1 
-            self.log_status("Scene Detection: No downscaling applied (factor 1 or auto disabled).")
+            log_callback("Scene Detection: No downscaling applied (factor 1 or auto disabled).")
 
         if frame_skip > 0:
-            self.log_status(f"Scene Detection: Frame skip set to {frame_skip} (processing 1 in every {frame_skip+1} frames).")
+            log_callback(f"Scene Detection: Frame skip set to {frame_skip} (processing 1 in every {frame_skip+1} frames).")
         
         # --- Detector Selection ---
         detector = None
         if detector_name == "ContentDetector":
             detector = ContentDetector(threshold=content_detector_threshold)
-            self.log_status(f"Using ContentDetector with threshold: {content_detector_threshold}")
+            log_callback(f"Using ContentDetector with threshold: {content_detector_threshold}")
         elif detector_name == "HashDetector":
             # You might want to expose HashDetector's parameters (threshold, size, lowpass)
             # to the UI as well. Using defaults for now.
             detector = HashDetector(threshold=0.25) # Example threshold, PySceneDetect CLI default is 0.395
-            self.log_status("Using HashDetector (Faster).")
+            log_callback("Using HashDetector (Faster).")
         elif detector_name == "AdaptiveDetector":
             detector = AdaptiveDetector() # Uses ContentDetector logic internally, threshold is adaptive
-            self.log_status("Using AdaptiveDetector.")
+            log_callback("Using AdaptiveDetector.")
         elif detector_name == "HistogramDetector":
             detector = HistogramDetector() # Example threshold
-            self.log_status("Using HistogramDetector (Faster).")
+            log_callback("Using HistogramDetector (Faster).")
         else: # Fallback
-            self.log_status(f"Unknown detector '{detector_name}', defaulting to ContentDetector.", is_error=True)
+            log_callback(f"Unknown detector '{detector_name}', defaulting to ContentDetector.", True)
             detector = ContentDetector(threshold=content_detector_threshold)
         
         scene_manager.add_detector(detector)
-        
         progress_callback(20, "Detecting scenes...")
         # Pass frame_skip to detect_scenes
         scene_manager.detect_scenes(video=video, show_progress=False, frame_skip=frame_skip)
@@ -3258,7 +3178,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "No Swapped Audio", "Please perform 'Swap Voice' first to generate swapped audio."); return
         if self.current_worker and self.current_worker.isRunning(): QMessageBox.warning(self, "Busy", "A process is already running."); return
         if self.use_speech2rir_checkbox.isChecked():
-            self.use_speech2rir_checkbox.setChecked(False); self.log_status("Disabled global Speech2RIR mode to generate per-segment RIRs.")
+            self.use_speech2rir_checkbox.setChecked(False); # log_status will be called by _on_speech2rir_toggled
         if self.swapped_audio_markers:
             reply = QMessageBox.question(self, "Clear Existing Markers?", "Auto Generating RIR markers will clear all current RIR markers. Continue?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if reply == QMessageBox.No: return
@@ -3270,25 +3190,29 @@ class MainWindow(QMainWindow):
         self.current_worker.finished.connect(self._on_auto_rir_marking_finished)
         self.current_worker.start()
 
-    def _perform_auto_rir_marking_task(self, swapped_audio_path_str, segment_duration_sec, progress_callback):
+    def _perform_auto_rir_marking_task(self, swapped_audio_path_str, segment_duration_sec, progress_callback, log_callback):
 
         print(f"DEBUG: _perform_auto_rir_marking_task started for: {swapped_audio_path_str}, segment_duration: {segment_duration_sec}s")
         print("DEBUG: AutoRIR: Loading Speech2RIR model...")
         if not self.load_s2r_model(lambda v, d: progress_callback(int(v * 0.1), f"Speech2RIR Model Load: {d}")) :
             print("DEBUG: AutoRIR: Failed to load Speech2RIR model."); raise Exception("Failed to load Speech2RIR model for auto RIR marking.")
+        
         print("DEBUG: AutoRIR: Speech2RIR model loaded (or was already loaded).")
         print(f"DEBUG: AutoRIR: Loading swapped audio from {swapped_audio_path_str}")
+        
         if not self.source_audio_full_path or not self.source_audio_full_path.exists():
-            self.log_status("Original source audio not available for auto RIR marking.", is_error=True)
+            log_callback("Original source audio not available for auto RIR marking.", True)
             raise Exception("Original source audio not available for auto RIR marking.")
-        original_source_audio_segmenter = AudioSegment.from_wav(str(self.source_audio_full_path)) 
-        duration_ms = len(original_source_audio_segmenter)
+
+        source_info = sf.info(str(self.source_audio_full_path)) # Get info without loading full audio
+        duration_ms = int(source_info.duration * 1000)
+        # self.source_audio_sr is used for loading segments
         segment_duration_ms = int(segment_duration_sec * 1000)
         print(f"DEBUG: AutoRIR: Original source audio loaded. Duration: {duration_ms}ms. Configured segment duration: {segment_duration_ms}ms")
         segment_definitions = [] 
         use_scene_cuts = self.use_scene_cuts_for_auto_rir_checkbox.isChecked() and self.scene_cuts_sec
         if use_scene_cuts:
-            self.log_status("Using detected scene cuts for RIR segmentation.")
+            log_callback("Using detected scene cuts for RIR segmentation.")
             current_start_ms = 0
             for scene_cut_time_sec in self.scene_cuts_sec:
                 scene_cut_ms = int(scene_cut_time_sec * 1000)
@@ -3296,15 +3220,15 @@ class MainWindow(QMainWindow):
                     segment_definitions.append((current_start_ms, scene_cut_ms)); current_start_ms = scene_cut_ms
             if current_start_ms < duration_ms: segment_definitions.append((current_start_ms, duration_ms))
         else:
-            self.log_status(f"Using fixed duration ({segment_duration_sec}s) for RIR segmentation.")
+            log_callback(f"Using fixed duration ({segment_duration_sec}s) for RIR segmentation.")
             num_fixed_segments = (duration_ms + segment_duration_ms - 1) // segment_duration_ms
             for i in range(num_fixed_segments):
                 start_ms_fixed = i * segment_duration_ms; end_ms_fixed = min((i + 1) * segment_duration_ms, duration_ms)
                 if end_ms_fixed > start_ms_fixed: segment_definitions.append((start_ms_fixed, end_ms_fixed))
         if not segment_definitions:
-            self.log_status("No segments defined for RIR marking (video might be too short or no scene cuts found/used).", is_error=True)
+            log_callback("No segments defined for RIR marking (video might be too short or no scene cuts found/used).", True)
             progress_callback(100, "Auto RIR: No segments."); return []
-        num_segments_to_process = len(segment_definitions)
+        num_segments_to_process = len(segment_definitions) # type: ignore
         print(f"DEBUG: AutoRIR: Number of segments to process: {num_segments_to_process}")
         generated_markers = [] # Initialize generated_markers
 
@@ -3313,36 +3237,48 @@ class MainWindow(QMainWindow):
             if end_ms <= start_ms: continue 
             segment_progress_base = 10 + int(85 * (i / num_segments_to_process))
             progress_callback(segment_progress_base, f"AutoRIR: Processing segment {i+1}/{num_segments_to_process} ({start_ms/1000:.2f}s - {end_ms/1000:.2f}s)")
-            audio_chunk = original_source_audio_segmenter[start_ms:end_ms] 
+            
             chunk_filename = f"auto_s2r_chunk_{i}.wav" 
             chunk_path = TMP_DIR / chunk_filename
-            print(f"DEBUG: AutoRIR: Exporting chunk {i+1} (from original source) to {chunk_path}")
-            audio_chunk.export(str(chunk_path), format="wav")
+            
+            log_callback(f"AutoRIR: Extracting segment {start_ms/1000.0:.2f}s - {end_ms/1000.0:.2f}s from source for RIR estimation.")
+            audio_chunk_data, sr_chunk = librosa.load(
+                str(self.source_audio_full_path),
+                sr=self.source_audio_sr, # Load at the source audio's sample rate
+                offset=start_ms / 1000.0,
+                duration=(end_ms - start_ms) / 1000.0,
+                mono=True # Speech2RIR generally expects mono
+            )
+            sf.write(str(chunk_path), audio_chunk_data, sr_chunk)
+            print(f"DEBUG: AutoRIR: Extracted and saved chunk {i+1} (from original source) to {chunk_path}")
+
             try:
                 def sub_progress_adapter(val, desc):
                     current_segment_progress_span = (85 / num_segments_to_process) * 0.9 
                     actual_progress = int(segment_progress_base + (val / 100.0 * current_segment_progress_span))
                     progress_callback(actual_progress, f"AutoRIR Seg {i+1}: {desc}")
                 print(f"DEBUG: AutoRIR: Calling _perform_s2r_estimation_task for chunk {chunk_path}")
-                estimated_chunk_rir_path = self._perform_s2r_estimation_task(
+                estimated_chunk_rir_path = self._perform_s2r_estimation_task( # type: ignore
                     source_audio_path_str=str(chunk_path), progress_callback=sub_progress_adapter,
+                    log_callback=log_callback, # Pass log_callback here
                     output_rir_basename=f"auto_s2r_rir_segment_{i}")
                 print(f"DEBUG: AutoRIR: _perform_s2r_estimation_task returned RIR path: {estimated_chunk_rir_path} for chunk {i+1}")
                 #generated_markers.append((start_ms / 1000.0, end_ms / 1000.0, {'rir_path': estimated_chunk_rir_path}))
                 # Estimate RT60 from the generated RIR
                 rt60_of_rir = None
                 try:
-                    # Directly call the core RT60 estimation logic.
-                    # Pass None for progress_callback to avoid nested complex progress reporting here.
-                    rt60_of_rir = self._perform_rt60_estimation_task(
-                        str(estimated_chunk_rir_path), progress_callback=None 
+                    # Pass log_callback to _perform_rt60_estimation_task
+                    rt60_of_rir = self._perform_rt60_estimation_task( # type: ignore
+                        str(estimated_chunk_rir_path), 
+                        progress_callback=None, # No separate progress for this sub-step in GUI
+                        log_callback=log_callback # Pass down the main log_callback
                     )
                 except Exception as e_rt60:
-                    self.log_status(f"Could not estimate RT60 for RIR {Path(estimated_chunk_rir_path).name}: {e_rt60}", is_error=True)
+                    log_callback(f"Could not estimate RT60 for RIR {Path(estimated_chunk_rir_path).name}: {e_rt60}", True)
                 generated_markers.append((start_ms / 1000.0, end_ms / 1000.0, {'rir_path': estimated_chunk_rir_path, 'estimated_rt60': rt60_of_rir}))
                 print(f"DEBUG: AutoRIR: Added marker for chunk {i+1}")
             except Exception as e:
-                self.log_status(f"Error estimating RIR for segment {i+1} ({chunk_path.name}): {e}", is_error=True)
+                log_callback(f"Error estimating RIR for segment {i+1} ({chunk_path.name}): {e}", True)
                 print(f"DEBUG: AutoRIR: Exception estimating RIR for chunk {i+1}: {e}")
             print(f"DEBUG: AutoRIR: Chunk {i+1} (file: {chunk_path.name}) processing attempt finished. Cleaning up chunk file.")
             try:
@@ -3350,7 +3286,7 @@ class MainWindow(QMainWindow):
             except Exception as e_del: print(f"DEBUG: AutoRIR: Error deleting chunk file {chunk_path}: {e_del}")
             if (i + 1) % 1 == 0: print(f"DEBUG: AutoRIR: Chunk {i+1} processing finished. Continuing loop."); sys.stdout.flush()
         print("DEBUG: AutoRIR: Finished processing all segments. Unloading Speech2RIR model...")
-        self.unload_s2r_model()
+        QMetaObject.invokeMethod(self, "unload_s2r_model", Qt.QueuedConnection) # Ensure it runs on main thread if it touches GUI
         print("DEBUG: AutoRIR: Speech2RIR model unloaded.")
         progress_callback(100, "Auto RIR marker generation complete.")
         print(f"DEBUG: _perform_auto_rir_marking_task returning {len(generated_markers)} markers.")
@@ -3448,7 +3384,7 @@ class MainWindow(QMainWindow):
         convolution = Convolution(rir_waveform_pb, sample_rate=rir_sr)
         board = Pedalboard([convolution])
         output_audio_convolved = board(segment_audio_pb, sample_rate=target_sr)
-        sf.write(output_audio_path_str, output_audio_convolved, target_sr)
+        sf.write(output_audio_path_str, output_audio_convolved, target_sr) # type: ignore
         if progress_callback: 
             progress_callback(100, "Specific RIR application complete.")
         self.log_status(f"Segment processed with specific RIR: {output_audio_path_str}")
