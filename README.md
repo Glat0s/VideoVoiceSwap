@@ -29,6 +29,7 @@ Swaps voices in source mp4 videos with a voice in a target audio file.
 *   **Manual RIR Simulation:** Define custom room dimensions and target RT60 values to simulate and apply reverberation.
 *   **Parameter Control:** Fine-tune voice conversion parameters (e.g., diffusion steps, pitch shift) and RIR settings.
 *   **Video Merging:** Combine the finally processed audio with the original video frames.
+*   **Mix with original background:** Mix final audio with original background. Thx to Asmirald for the code !
 
 ## Installation
 

@@ -15,6 +15,11 @@ from tqdm import tqdm # For console progress during dev, GUI will use progress b
 import ffmpeg 
 from huggingface_hub import hf_hub_download
 import gc #For garbage collection
+import subprocess # For direct ffmpeg calls if needed, though moviepy/ffmpeg-python is preferred
+
+from demucs.pretrained import get_model as get_demucs_model
+from demucs.apply import apply_model as apply_demucs_model
+from demucs.audio import AudioFile as DemucsAudioFile
 
 # --- Gdown Import for Google Drive downloads ---
 try:
@@ -127,6 +132,64 @@ def load_custom_model_from_hf(repo_id, model_filename="pytorch_model.bin", confi
         return model_path
     config_path = hf_hub_download(repo_id=repo_id, filename=config_filename, cache_dir="./checkpoints")
     return model_path, config_path
+
+# --- Demucs & Mixing Helper Functions ---
+def _save_demucs_audio_file(tensor: torch.Tensor, path: str, sample_rate: int, log_callback):
+    """Save audio file from a tensor, typically Demucs output."""
+    try:
+        audio_numpy = tensor.cpu().numpy()
+        # Demucs output can be [channels, samples] or [batch, channels, samples]
+        if audio_numpy.ndim == 3: # [batch, channels, samples]
+            audio_numpy = audio_numpy.squeeze(0) # Remove batch dim
+        
+        # Soundfile expects [frames, channels] or [frames,] for mono
+        # If [channels, samples], transpose it.
+        if audio_numpy.ndim == 2 and audio_numpy.shape[0] < audio_numpy.shape[1]: # Likely [channels, samples]
+            audio_numpy = audio_numpy.T # Transpose to [frames, channels]
+        elif audio_numpy.ndim == 1: # Mono [frames,]
+            pass # Already in correct shape for soundfile
+        else: # Should be [frames, channels]
+            pass
+
+        sf.write(path, audio_numpy, sample_rate)
+        log_callback(f"Saved Demucs component to {path}")
+        return path
+    except Exception as e:
+        log_callback(f"Error saving Demucs audio file {path}: {e}", is_error=True)
+        raise
+
+def _mix_audio_torchaudio(audio1_path: str, audio2_path: str, output_path: str, volume_ratio_audio1: float, log_callback):
+    """Mix two audio files using torchaudio."""
+    try:
+        log_callback(f"Mixing {Path(audio1_path).name} ({(volume_ratio_audio1*100):.1f}%) and {Path(audio2_path).name} ({((1.0-volume_ratio_audio1)*100):.1f}%)")
+        audio1, sr1 = torchaudio.load(audio1_path)
+        audio2, sr2 = torchaudio.load(audio2_path)
+
+        if sr1 != sr2:
+            log_callback(f"Sample rates differ. Resampling {Path(audio2_path).name} from {sr2}Hz to {sr1}Hz.")
+            resampler = torchaudio.transforms.Resample(sr2, sr1)
+            audio2 = resampler(audio2)
+
+        if audio1.shape[0] == 1 and audio2.shape[0] == 2: # audio1 is mono, audio2 is stereo
+            audio1 = audio1.repeat(2, 1)
+        elif audio2.shape[0] == 1 and audio1.shape[0] == 2: # audio2 is mono, audio1 is stereo
+            audio2 = audio2.repeat(2, 1)
+
+        min_len = min(audio1.shape[1], audio2.shape[1])
+        if audio1.shape[1] != audio2.shape[1]:
+            log_callback(f"Audio lengths differ. Trimming to {min_len} samples.")
+        audio1 = audio1[:, :min_len]
+        audio2 = audio2[:, :min_len]
+
+        mixed_audio = (audio1 * volume_ratio_audio1) + (audio2 * (1.0 - volume_ratio_audio1))
+        max_val = torch.max(torch.abs(mixed_audio))
+        if max_val > 1.0: mixed_audio = mixed_audio / max_val # Normalize
+        torchaudio.save(output_path, mixed_audio, sr1)
+        log_callback(f"Mixed audio saved to {output_path}")
+        return output_path
+    except Exception as e:
+        log_callback(f"Error during torchaudio mixing: {e}", is_error=True)
+        raise
 
 # --- Robust Whisper Feature Extractor (Standalone Function) ---
 def _process_whisper_features_robust(audio_16k_tensor, whisper_model, whisper_feature_extractor, device):
@@ -1446,10 +1509,31 @@ class MainWindow(QMainWindow):
         self.apply_segment_effects_button = QPushButton("Apply & Preview Segment Effects")
         final_mix_controls_layout.addWidget(self.apply_segment_effects_button, 3, 0, 1, 2) # Adjusted row
 
+        # --- Demucs Background Mixing Controls ---
+        self.demucs_mix_group = QGroupBox("Mix with Original Background") # Assign to self
+        self.demucs_mix_group.setCheckable(True) # Allow enabling/disabling the whole group
+        self.demucs_mix_group.setChecked(False) # Start disabled
+        demucs_mix_layout = QGridLayout(self.demucs_mix_group)
+
+        self.enable_demucs_mix_checkbox = QCheckBox("Enable Demucs Background Mix")
+        self.enable_demucs_mix_checkbox.setToolTip("If checked, separates audio from original video, extracts background,\nand mixes it with the swapped voice before final video creation.")
+        demucs_mix_layout.addWidget(self.enable_demucs_mix_checkbox, 0, 0, 1, 3) # Span 3 columns
+
+        demucs_mix_layout.addWidget(QLabel("Original Background Volume Ratio:"), 1, 0)
+        self.demucs_bg_mix_slider = QSlider(Qt.Horizontal)
+        self.demucs_bg_mix_slider.setRange(0, 100); self.demucs_bg_mix_slider.setValue(60) # Default 60%
+        demucs_mix_layout.addWidget(self.demucs_bg_mix_slider, 1, 1)
+        self.demucs_bg_mix_label = QLabel("0.60")
+        demucs_mix_layout.addWidget(self.demucs_bg_mix_label, 1, 2)
+        final_mix_controls_layout.addWidget(self.demucs_mix_group, 4, 0, 1, 2) # Add Demucs group
+
+        # --- Final Process Button ---
         self.final_process_button = QPushButton("Final Process") # Create button instance here
         self.final_process_button.setToolTip("Apply RIR & Create Final Video using adjustments from this section.")
         self.final_process_button.setStyleSheet("QPushButton { background-color: #4CAF50; color: white; padding: 5px; border-radius: 4px; font-weight: bold; }")
-        final_mix_controls_layout.addWidget(self.final_process_button, 5, 0, 1, 2)
+
+        final_mix_controls_layout.addWidget(self.final_process_button, 6, 0, 1, 2) 
+        
         final_mix_controls_layout.setRowStretch(1, 1) # Segment list stretches
         row3_layout.addWidget(final_mix_controls_group, 1)
         self.step_tab_widget.addTab(row3_widget, "3. Final Mix and Preview")
@@ -1555,6 +1639,10 @@ class MainWindow(QMainWindow):
         # Connect signals for Gain effect example
         self.final_fx_gain_enable_checkbox.toggled.connect(self._update_current_segment_effects_params)
         self.final_fx_gain_slider.valueChanged.connect(lambda v: [self.final_fx_gain_label.setText(f"{v} dB"), self._update_current_segment_effects_params()])
+
+        # Connect Demucs UI
+        self.enable_demucs_mix_checkbox.toggled.connect(lambda checked: self.demucs_bg_mix_slider.setEnabled(checked)) # Enable slider only if checkbox is checked
+        self.demucs_bg_mix_slider.valueChanged.connect(lambda v: self.demucs_bg_mix_label.setText(f"{v/100.0:.2f}"))
         
         self.environment_combo.currentTextChanged.connect(self._on_environment_changed)
 
@@ -2465,6 +2553,10 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(0)
         self.set_ui_enabled_for_processing(False)
         self.output_video_label.setText("Finalizing video...")
+
+        enable_demucs = self.enable_demucs_mix_checkbox.isChecked() and self.demucs_mix_group.isChecked()
+        demucs_ratio = self.demucs_bg_mix_slider.value() / 100.0
+
         self.current_worker = WorkerThread(self._perform_final_mixdown_task, 
                                            str(self.input_mp4_path), 
                                            str(self.swapped_audio_full_path), 
@@ -2472,8 +2564,10 @@ class MainWindow(QMainWindow):
                                            final_rir_config_to_use, # This is now a list of dicts
                                            use_s2r_mode=use_s2r_mode, 
                                            s2r_wet_mix_percentage=s2r_wet_mix_percentage,
-                                           estimated_s2r_rir_path_global=self.estimated_rir_path # Pass global S2R RIR path
-                                          )
+                                           estimated_s2r_rir_path_global=self.estimated_rir_path,
+                                           enable_demucs_mix=enable_demucs,
+                                           demucs_bg_volume_ratio=demucs_ratio
+                                           )
         self.current_worker.progress.connect(self.handle_gui_progress_update)
         self.current_worker.finished.connect(self.on_final_processing_pipeline_finished)
         self.current_worker.log_message.connect(self._handle_worker_log_message)
@@ -2817,10 +2911,14 @@ class MainWindow(QMainWindow):
 
     def _perform_final_mixdown_task(self, original_mp4_path_str, swapped_audio_path_str,
                                     output_directory_path_obj, rir_markers,
-                                    use_s2r_mode, s2r_wet_mix_percentage, 
-                                    estimated_s2r_rir_path_global, progress_callback, log_callback):
+                                    use_s2r_mode, s2r_wet_mix_percentage,
+                                    estimated_s2r_rir_path_global,
+                                    enable_demucs_mix: bool, demucs_bg_volume_ratio: float, # New params
+                                    progress_callback, log_callback):
+
         original_mp4_path = Path(original_mp4_path_str)
         swapped_audio_path = Path(swapped_audio_path_str) 
+        audio_to_mix_with_video = swapped_audio_path # Initially, this is the audio to be muxed
 
         progress_callback(0, "Initializing final mixdown...")
         final_audio_for_video_path = None
@@ -2840,7 +2938,7 @@ class MainWindow(QMainWindow):
             if estimated_s2r_rir_path_global and estimated_s2r_rir_path_global.exists():
                 estimated_s2r_rir_waveform_data, estimated_s2r_rir_sr = librosa.load(str(estimated_s2r_rir_path_global), sr=None, mono=True)
                 log_callback(f"Loaded estimated RIR for application. SR: {estimated_s2r_rir_sr}")
-                if estimated_s2r_rir_sr != swapped_audio_sr:
+                if estimated_s2r_rir_sr is not None and estimated_s2r_rir_sr != swapped_audio_sr:
                     log_callback(f"Warning: Estimated RIR SR ({estimated_s2r_rir_sr}) differs from swapped audio SR ({swapped_audio_sr}). Pedalboard will resample RIR.")
             else: 
                 error_msg = "Speech2RIR mode selected, but no estimated RIR found. Please ensure RIR estimation was run and successful."
@@ -2851,19 +2949,19 @@ class MainWindow(QMainWindow):
         if use_s2r_mode and estimated_s2r_rir_waveform_data is not None:
             progress_callback(10, "Applying global Speech2RIR estimated RIR...")
             reverbed_audio_path_s2r = TMP_DIR / "final_audio_with_s2r_rir.wav"
-            final_audio_for_video_path = TMP_DIR / "final_audio_mixed_s2r.wav" 
+            audio_to_mix_with_video = TMP_DIR / "final_audio_mixed_s2r.wav" # This will be the output of S2R + mix
             self.apply_reverb_with_rir_waveform_and_mix( # This method uses self.log_status, should be fine as it's called by worker.
-                str(swapped_audio_path), str(reverbed_audio_path_s2r), 
-                str(final_audio_for_video_path), 
+                str(swapped_audio_path), str(reverbed_audio_path_s2r),  
+                str(audio_to_mix_with_video), 
                 target_sr=swapped_audio_sr,
                 rir_waveform=estimated_s2r_rir_waveform_data, rir_sr=estimated_s2r_rir_sr,
-                wet_mix_percentage=s2r_wet_mix_percentage, 
-                progress_callback=lambda v,d: progress_callback(10 + int(v*0.7), d) 
+                wet_mix_percentage=s2r_wet_mix_percentage,  
+                progress_callback=lambda v,d: progress_callback(10 + int(v*0.3), d) # S2R RIR app is 30% of this stage
             )
             progress_callback(80, "Global Speech2RIR RIR application complete.")
 
         elif rir_markers: 
-            progress_callback(10, "Applying effects based on Row 3 settings...")
+            progress_callback(10, "Applying RIR/effects based on marker settings...")
             final_output_samples_list = []
             last_processed_end_time_ms = 0
             total_segments = len(rir_markers)
@@ -2873,8 +2971,8 @@ class MainWindow(QMainWindow):
                 end_s = segment_info['end_s']
                 segment_params = segment_info['params'] # This is the dict with all effect settings
 
-                segment_progress_percentage = (70.0 / total_segments) if total_segments > 0 else 70.0
-                segment_progress_base = 10 + int(segment_progress_percentage * i)
+                segment_progress_span_pc = (30.0 / total_segments) if total_segments > 0 else 30.0 # Marker processing is 30%
+                segment_progress_base = 10 + int(segment_progress_span_pc * i)
                 progress_callback(segment_progress_base, f"Processing segment {i+1}/{total_segments} with effects")
 
                 try:
@@ -2917,31 +3015,86 @@ class MainWindow(QMainWindow):
                 # If rir_markers was empty, it implies no effects were intended.
                 # So, copy the original swapped audio.
                 log_callback("No RIR markers or segments to process for final mix. Using original swapped audio.", True)
-                final_audio_for_video_path = swapped_audio_path
+                audio_to_mix_with_video = swapped_audio_path
             else:
                 final_audio_stitched_np = np.concatenate(final_output_samples_list)
                 final_processed_audio_path = TMP_DIR / "final_audio_with_all_effects.wav"
                 sf.write(str(final_processed_audio_path), final_audio_stitched_np, swapped_audio_sr)
-                final_audio_for_video_path = final_processed_audio_path
+                audio_to_mix_with_video = final_processed_audio_path
 
-            progress_callback(80, "Segment effect application complete.")
+            progress_callback(40, "Segment RIR/effect application complete.")
 
         else: 
-            # No S2R mode and no markers. This means we should apply effects from final_mix_rir_settings
-            # if it was populated (e.g. by loading a dry preview and then adding effects in Row 3).
-            # However, the current logic assumes rir_markers (from Row 2) dictates segmentation.
-            # If final_mix_rir_settings has a single "full audio" segment with effects, that's not handled here.
-            # For now, if no markers from Row 2, assume no effects.
-            final_audio_for_video_path = swapped_audio_path 
-            progress_callback(80, "No RIR to apply. Using swapped audio as is.")
+            # No S2R mode and no RIR markers, so audio_to_mix_with_video remains swapped_audio_path
+            progress_callback(40, "No RIR/effects to apply. Using swapped audio as is for next steps.")
 
-        progress_callback(85, "Preparing to merge audio into video (using ffmpeg)...")
+        # --- Optional Demucs Background Mixing ---
+        if enable_demucs_mix:
+            progress_callback(45, "Demucs Mix: Extracting original video audio...")
+            original_full_audio_temp_path = TMP_DIR / f"{original_mp4_path.stem}_original_full_audio.wav"
+            try:
+                # Use moviepy to extract audio, similar to _perform_audio_extraction_task
+                video_clip_orig = VideoFileClip(str(original_mp4_path))
+                video_clip_orig.audio.write_audiofile(str(original_full_audio_temp_path), logger=None)
+                video_clip_orig.close()
+                log_callback(f"Demucs Mix: Extracted original audio to {original_full_audio_temp_path}")
+                progress_callback(50, "Demucs Mix: Separating original background...")
+
+                demucs_model = get_demucs_model('htdemucs') # Using htdemucs by default
+                demucs_model.cpu() # Ensure it's on CPU if CUDA is scarce or for consistency
+                demucs_model.eval()
+
+                original_audio_demucs_in = DemucsAudioFile(original_full_audio_temp_path).read()
+                if original_audio_demucs_in.dim() == 3: original_audio_demucs_in = original_audio_demucs_in.squeeze(0)
+                if original_audio_demucs_in.dim() == 1: original_audio_demucs_in = original_audio_demucs_in.unsqueeze(0)
+                
+                ref_orig = original_audio_demucs_in.mean(1) # Mean across channels
+                original_audio_demucs_in = (original_audio_demucs_in - ref_orig.mean()) / ref_orig.std()
+
+                with torch.no_grad():
+                    sources_orig = apply_demucs_model(demucs_model, original_audio_demucs_in.unsqueeze(0), split=True)[0]
+                
+                background_tensor = torch.zeros_like(sources_orig[demucs_model.sources.index('vocals')])
+                for i_src, source_name in enumerate(demucs_model.sources):
+                    if source_name != 'vocals':
+                        background_tensor += sources_orig[i_src]
+                
+                background_tensor = background_tensor * ref_orig.std() + ref_orig.mean() # Denormalize
+                
+                original_background_temp_path = TMP_DIR / f"{original_mp4_path.stem}_original_background.wav"
+                _save_demucs_audio_file(background_tensor, str(original_background_temp_path), demucs_model.samplerate, log_callback)
+                progress_callback(70, "Demucs Mix: Original background separated.")
+
+                # Mix this background with the (RIR-processed) swapped audio
+                final_mixed_demucs_path = TMP_DIR / f"{original_mp4_path.stem}_demucs_mixed_audio.wav"
+                _mix_audio_torchaudio(str(original_background_temp_path), 
+                                      str(audio_to_mix_with_video), # This is the swapped audio + its RIR
+                                      str(final_mixed_demucs_path), 
+                                      demucs_bg_volume_ratio, log_callback)
+                audio_to_mix_with_video = final_mixed_demucs_path # Update the audio to be muxed
+                progress_callback(80, "Demucs Mix: Mixed original background with new vocals.")
+
+                # Clean up demucs model and temp files
+                del demucs_model, sources_orig, background_tensor, original_audio_demucs_in, ref_orig
+                if original_full_audio_temp_path.exists(): original_full_audio_temp_path.unlink()
+                if original_background_temp_path.exists(): original_background_temp_path.unlink()
+                if torch.cuda.is_available(): torch.cuda.empty_cache()
+                gc.collect()
+
+            except Exception as e_demucs:
+                log_callback(f"Error during Demucs background mixing: {e_demucs}. Using non-Demucs mixed audio for video.", is_error=True)
+                progress_callback(80, "Demucs Mix: Error, skipping.")
+        else:
+            progress_callback(80, "Demucs Mix: Skipped.") # Skip Demucs part, go straight to ffmpeg merge
+
+        progress_callback(85, "Preparing to merge final audio into video (using ffmpeg)...")
+
         timestamp = time.strftime("%Y%m%d-%H%M%S")
         final_video_filename = f"output_video_final_{original_mp4_path.stem}_{timestamp}.mp4"
         final_video_path = output_directory_path_obj / final_video_filename
         try:
-            input_video_stream = ffmpeg.input(str(original_mp4_path_str))
-            input_audio_stream = ffmpeg.input(str(final_audio_for_video_path)) 
+            input_video_stream = ffmpeg.input(str(original_mp4_path_str)) 
+            input_audio_stream = ffmpeg.input(str(audio_to_mix_with_video)) # Use the potentially Demucs-mixed audio
             probe = ffmpeg.probe(str(original_mp4_path_str))
             video_duration = float(probe['format']['duration'])
             (ffmpeg.output(input_video_stream['v'], input_audio_stream['a'],
@@ -3240,7 +3393,7 @@ class MainWindow(QMainWindow):
             print("DEBUG: Speech2RIR: Starting model inference (s2r_model(audio_tensor_for_s2r))..."); 
             with torch.no_grad(): estimated_rir_tensor = s2r_model(audio_tensor_for_s2r)
             estimated_rir_waveform = estimated_rir_tensor.squeeze().cpu().numpy()
-            rir_sr = target_s2r_sr; initial_meaningful_duration_sec = 0.08; meaningful_samples = int(initial_meaningful_duration_sec * rir_sr)
+            rir_sr = target_s2r_sr; initial_meaningful_duration_sec = 0.08; meaningful_samples = int(initial_meaningful_duration_sec * float(rir_sr))
             if len(estimated_rir_waveform) > meaningful_samples:
                 decay_window = np.exp(-np.linspace(0, 15, len(estimated_rir_waveform) - meaningful_samples)) # Reduced aggressiveness from 25 to 15
                 processed_rir = np.copy(estimated_rir_waveform); processed_rir[meaningful_samples:] *= decay_window # type: ignore
@@ -3290,7 +3443,9 @@ class MainWindow(QMainWindow):
         else:
             print(f"DEBUG: Speech2RIR: RIR is effectively silent before normalization (peak_val <= 1e-7). This should have been caught earlier.")
             log_callback(f"Speech2RIR: RIR for '{final_rir_filename_stem}' is effectively silent before normalization. Using as is (might be problematic).", True)
-        peak_index = np.argmax(np.abs(estimated_rir_waveform))
+
+        peak_index = np.argmax(np.abs(estimated_rir_waveform)).item() # Ensure it's a Python int
+        
         allow_leading_ms = 0; allowed_leading_samples = int(allow_leading_ms / 1000.0 * target_s2r_sr); start_index = max(0, peak_index - allowed_leading_samples)
         if start_index > 0:
             estimated_rir_waveform = estimated_rir_waveform[start_index:]
