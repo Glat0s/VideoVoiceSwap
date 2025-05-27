@@ -2116,42 +2116,61 @@ class MainWindow(QMainWindow):
         self.current_worker.log_message.connect(self._handle_worker_log_message)
         self.current_worker.start()
 
-    def _perform_rt60_estimation_task(self, audio_path_str, progress_callback, log_callback=None):
+    def _perform_rt60_estimation_task(self, audio_path_str, progress_callback, log_callback=None, is_pre_segmented=False):
             # log_callback is optional for internal calls not needing full GUI logging
             def _log(msg, is_error=False):
                 if log_callback: log_callback(msg, is_error)
                 else: print(f"RT60 Task: {'ERROR: ' if is_error else ''}{msg}")
 
+            rt60_value = None
             try:
                 if progress_callback: progress_callback(5, "RT60: Loading audio...")
                 full_audio, fs = librosa.load(audio_path_str, sr=None, mono=True)
                 duration_sec = len(full_audio) / fs
-                MAX_DURATION_FOR_RT60_SEC = 60.0 
-                TARGET_SEGMENT_DURATION_SEC = 30.0 
-                audio_to_process = full_audio
                 
-                if duration_sec > MAX_DURATION_FOR_RT60_SEC:
-                    _log(f"RT60: Audio is long ({duration_sec:.1f}s), selecting a segment...")
-                    start_sample = int((duration_sec / 2 - TARGET_SEGMENT_DURATION_SEC / 2) * fs); end_sample = int(start_sample + TARGET_SEGMENT_DURATION_SEC * fs)
-                    start_sample = max(0, start_sample)
-                    end_sample = min(len(full_audio), end_sample)
-                    if end_sample > start_sample + fs * 5 : 
-                        audio_to_process = full_audio[start_sample:end_sample]
-                        _log(f"RT60: Using a {len(audio_to_process)/fs:.1f}s segment from the middle for estimation.")
-                    else: 
-                        audio_to_process = full_audio[:int(MAX_DURATION_FOR_RT60_SEC * fs)]
-                        _log(f"RT60: Using the first {len(audio_to_process)/fs:.1f}s for estimation.")
+                MIN_DURATION_FOR_RT60_SEC = 1.0 # Minimum duration for blind_rt60 to work reasonably
+                if duration_sec < MIN_DURATION_FOR_RT60_SEC:
+                    _log(f"RT60: Audio segment is too short ({duration_sec:.2f}s, min {MIN_DURATION_FOR_RT60_SEC}s). Estimation skipped.", is_error=True)
+                    if progress_callback: progress_callback(100, "RT60: Skipped (too short).")
+                    return None # Indicate failure or unreliable
+                
+                audio_to_process = full_audio
+
+                if not is_pre_segmented: # Apply internal segmentation only if not already pre-segmented
+                    MAX_DURATION_FOR_RT60_SEC = 60.0 
+                    TARGET_SEGMENT_DURATION_SEC = 30.0 
+                    
+                    if duration_sec > MAX_DURATION_FOR_RT60_SEC:
+                        _log(f"RT60: Audio is long ({duration_sec:.1f}s), selecting a segment...")
+                        start_sample = int((duration_sec / 2 - TARGET_SEGMENT_DURATION_SEC / 2) * fs)
+                        end_sample = int(start_sample + TARGET_SEGMENT_DURATION_SEC * fs)
+                        start_sample = max(0, start_sample)
+                        end_sample = min(len(full_audio), end_sample)
+                        if end_sample > start_sample + fs * 5 : 
+                            audio_to_process = full_audio[start_sample:end_sample]
+                            _log(f"RT60: Using a {len(audio_to_process)/fs:.1f}s segment from the middle for estimation.")
+                        else: 
+                            audio_to_process = full_audio[:int(MAX_DURATION_FOR_RT60_SEC * fs)]
+                            _log(f"RT60: Using the first {len(audio_to_process)/fs:.1f}s for estimation.")
+                    else:
+                         _log(f"RT60: Processing full audio ({duration_sec:.1f}s) for estimation (not pre-segmented).")
                 else:
-                    _log(f"RT60: Processing full audio ({duration_sec:.1f}s) for estimation.")
+                     _log(f"RT60: Processing pre-segmented audio ({duration_sec:.1f}s) for estimation.")
+
 
                 if progress_callback: progress_callback(20, "RT60: Initializing estimator...")
                 estimator = BlindRT60(fs=fs) 
                 if progress_callback: progress_callback(30, "RT60: Estimating RT60 from segment...")
-                rt60_value = estimator.estimate(audio_to_process, fs) # fs is passed in constructor
+                rt60_value = estimator.estimate(audio_to_process, fs) 
+
+                if rt60_value is not None:
+                    # Sanity check the estimated RT60
+                    if rt60_value <= 0.01 or rt60_value > 10.0: # Example: RT60 > 10s or <=0.01s is likely an error
+                        _log(f"RT60: Estimated value ({rt60_value:.3f}s) is outside reasonable bounds. Treating as failed.", True)
+                        rt60_value = None
+                
             except Exception as e:
                 _log(f"RT60 estimation error: {e}", is_error=True)
-                # If the error was due to progress_callback being None, rt60_value might not be set yet.
-                # Ensure it's None if any exception occurs.
                 rt60_value = None
             
             if rt60_value is not None:
@@ -2171,7 +2190,7 @@ class MainWindow(QMainWindow):
             self.log_status(f"RT60 estimation successful: {result_rt60:.3f}s")
             QMessageBox.information(self, "RT60 Estimation Complete", f"Estimated RT60 from source audio: {result_rt60:.3f}s")
         else:
-            self.rt60_display_edit.setText("Error")
+            self.rt60_display_edit.setText("N/A") # Changed from "Error" to "N/A" for clarity
             self.log_status(f"RT60 estimation failed: {message}", is_error=True)
             QMessageBox.critical(self, "RT60 Estimation Error", f"Could not estimate RT60: {message}")
         self.current_worker = None
@@ -3223,7 +3242,7 @@ class MainWindow(QMainWindow):
             estimated_rir_waveform = estimated_rir_tensor.squeeze().cpu().numpy()
             rir_sr = target_s2r_sr; initial_meaningful_duration_sec = 0.08; meaningful_samples = int(initial_meaningful_duration_sec * rir_sr)
             if len(estimated_rir_waveform) > meaningful_samples:
-                decay_window = np.exp(-np.linspace(0, 25, len(estimated_rir_waveform) - meaningful_samples)) 
+                decay_window = np.exp(-np.linspace(0, 15, len(estimated_rir_waveform) - meaningful_samples)) # Reduced aggressiveness from 25 to 15
                 processed_rir = np.copy(estimated_rir_waveform); processed_rir[meaningful_samples:] *= decay_window # type: ignore
                 estimated_rir_waveform = processed_rir; log_callback(f"Speech2RIR: Applied aggressive tail attenuation to RIR.")
             final_peak_val = np.max(np.abs(estimated_rir_waveform)); 
@@ -3534,6 +3553,20 @@ class MainWindow(QMainWindow):
             sf.write(str(chunk_path), audio_chunk_data, sr_chunk)
             print(f"DEBUG: AutoRIR: Extracted and saved chunk {i+1} (from original source) to {chunk_path}")
 
+            # Estimate RT60 from the original source audio chunk first
+            estimated_source_rt60 = None
+            try:
+                def rt60_source_chunk_progress_adapter(val, desc):
+                    # Progress for this sub-step can be minor, or integrated into the overall segment progress
+                    # For simplicity, we might not show detailed progress for this specific RT60 estimation here
+                    pass 
+                log_callback(f"AutoRIR Seg {i+1}: Estimating RT60 from original audio chunk {chunk_path.name}...")
+                estimated_source_rt60 = self._perform_rt60_estimation_task(
+                    str(chunk_path), progress_callback=rt60_source_chunk_progress_adapter, # Can be None if no GUI update needed
+                    log_callback=log_callback, is_pre_segmented=True) # Crucial: is_pre_segmented=True
+            except Exception as e_rt60_src:
+                log_callback(f"Error estimating RT60 from source chunk {chunk_path.name}: {e_rt60_src}", True)
+
             try:
                 def sub_progress_adapter(val, desc):
                     current_segment_progress_span = (85 / num_segments_to_process) * 0.9 
@@ -3545,19 +3578,8 @@ class MainWindow(QMainWindow):
                     log_callback=log_callback, # Pass log_callback here
                     output_rir_basename=f"auto_s2r_rir_segment_{i}")
                 print(f"DEBUG: AutoRIR: _perform_s2r_estimation_task returned RIR path: {estimated_chunk_rir_path} for chunk {i+1}")
-                #generated_markers.append((start_ms / 1000.0, end_ms / 1000.0, {'rir_path': estimated_chunk_rir_path}))
-                # Estimate RT60 from the generated RIR
-                rt60_of_rir = None
-                try:
-                    # Pass log_callback to _perform_rt60_estimation_task
-                    rt60_of_rir = self._perform_rt60_estimation_task( # type: ignore
-                        str(estimated_chunk_rir_path), 
-                        progress_callback=None, # No separate progress for this sub-step in GUI
-                        log_callback=log_callback # Pass down the main log_callback
-                    )
-                except Exception as e_rt60:
-                    log_callback(f"Could not estimate RT60 for RIR {Path(estimated_chunk_rir_path).name}: {e_rt60}", True)
-                generated_markers.append((start_ms / 1000.0, end_ms / 1000.0, {'rir_path': estimated_chunk_rir_path, 'estimated_rt60': rt60_of_rir}))
+                # Store the RIR path for application, and the RT60 estimated from the *source* chunk
+                generated_markers.append((start_ms / 1000.0, end_ms / 1000.0, {'rir_path': estimated_chunk_rir_path, 'estimated_rt60': estimated_source_rt60}))
                 print(f"DEBUG: AutoRIR: Added marker for chunk {i+1}")
             except Exception as e:
                 log_callback(f"Error estimating RIR for segment {i+1} ({chunk_path.name}): {e}", True)
