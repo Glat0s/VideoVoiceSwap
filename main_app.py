@@ -3040,16 +3040,22 @@ class MainWindow(QMainWindow):
                 log_callback(f"Demucs Mix: Extracted original audio to {original_full_audio_temp_path}")
                 progress_callback(50, "Demucs Mix: Separating original background...")
 
-                demucs_model = get_demucs_model('htdemucs') # Using htdemucs by default
-                demucs_model.cpu() # Ensure it's on CPU if CUDA is scarce or for consistency
+                device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+                log_callback(f"CUDA available: {torch.cuda.is_available()}")
+                if torch.cuda.is_available():
+                    log_callback(f"Using CUDA device: {torch.cuda.get_device_name()}")
+
+                demucs_model = get_demucs_model('htdemucs')
+                demucs_model.to(device)
                 demucs_model.eval()
 
                 original_audio_demucs_in = DemucsAudioFile(original_full_audio_temp_path).read()
                 if original_audio_demucs_in.dim() == 3: original_audio_demucs_in = original_audio_demucs_in.squeeze(0)
                 if original_audio_demucs_in.dim() == 1: original_audio_demucs_in = original_audio_demucs_in.unsqueeze(0)
                 
-                ref_orig = original_audio_demucs_in.mean(1) # Mean across channels
+                ref_orig = original_audio_demucs_in.mean(1)
                 original_audio_demucs_in = (original_audio_demucs_in - ref_orig.mean()) / ref_orig.std()
+                original_audio_demucs_in = original_audio_demucs_in.to(device)
 
                 with torch.no_grad():
                     sources_orig = apply_demucs_model(demucs_model, original_audio_demucs_in.unsqueeze(0), split=True)[0]
@@ -3059,7 +3065,8 @@ class MainWindow(QMainWindow):
                     if source_name != 'vocals':
                         background_tensor += sources_orig[i_src]
                 
-                background_tensor = background_tensor * ref_orig.std() + ref_orig.mean() # Denormalize
+                background_tensor = background_tensor * ref_orig.std() + ref_orig.mean()
+                background_tensor = background_tensor.cpu()
                 
                 original_background_temp_path = TMP_DIR / f"{original_mp4_path.stem}_original_background.wav"
                 _save_demucs_audio_file(background_tensor, str(original_background_temp_path), demucs_model.samplerate, log_callback)
