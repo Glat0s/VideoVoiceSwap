@@ -32,3 +32,4 @@ torchinfo==1.8.0
 scenedetect[opencv]
 julius==0.2.7
 demucs==4.0.1
+moviepy==1.0.3
