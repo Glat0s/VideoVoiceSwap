@@ -24,26 +24,28 @@ jobs:
 
       - name: Install CPU test dependencies
         run: |
-          uv venv --python 3.12
+          uv venv --clear --python 3.12
           uv pip install \
             --index-url https://download.pytorch.org/whl/cpu \
             --extra-index-url https://pypi.org/simple \
+            --index-strategy unsafe-best-match \
             torch torchaudio
           uv pip install \
             numpy scipy soundfile PyYAML python-dotenv PySide6 \
             pyroomacoustics pedalboard blind_rt60 ffmpeg-python \
+            huggingface-hub transformers \
             pytest pytest-cov pytest-qt ruff mypy types-PyYAML
           uv pip install --no-deps -e .
 
       - name: Ruff lint & format check
         run: |
-          uv run ruff check src tests
-          uv run ruff format --check src tests
+          .venv/bin/ruff check src tests
+          .venv/bin/ruff format --check src tests
 
       - name: Mypy type check
-        run: uv run mypy src/videovoiceswap
+        run: .venv/bin/mypy src/videovoiceswap
 
       - name: Pytest unit & headless UI suite
         env:
           QT_QPA_PLATFORM: offscreen
-        run: uv run pytest -m "not gpu and not slow" --cov=videovoiceswap --cov-report=term-missing
+        run: .venv/bin/pytest -m "not gpu and not slow" --cov=videovoiceswap --cov-report=term-missing
