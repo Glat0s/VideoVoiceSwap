@@ -20,7 +20,6 @@ import subprocess
 import librosa
 from tqdm import tqdm
 import numpy as np
-from pydub import AudioSegment
 from modules.clearvoice.utils.decode import decode_one_audio
 from modules.clearvoice.dataloader.dataloader import DataReader
 
@@ -158,7 +157,7 @@ class SpeechModel:
 
     def _load_model(self, model, checkpoint_path, model_key=None):
         # Load the checkpoint file into memory (map_location ensures compatibility with different devices)
-        checkpoint = torch.load(checkpoint_path, map_location=lambda storage, loc: storage)
+        checkpoint = torch.load(checkpoint_path, map_location=lambda storage, loc: storage, weights_only=False)
         # Load the model's state dictionary (weights and biases) into the current model
         if model_key in checkpoint:
             pretrained_model = checkpoint[model_key]
@@ -354,6 +353,7 @@ class SpeechModel:
                         
         result = result * MAX_WAV_VALUE
         result = result.astype(np_type)
+        from pydub import AudioSegment
         audio_segment = AudioSegment(
             result.tobytes(),  # Raw audio data as bytes
             frame_rate=self.data['sample_rate'],  # Sample rate

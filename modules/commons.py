@@ -207,7 +207,7 @@ def load_F0_models(path):
     from .JDC.model import JDCNet
 
     F0_model = JDCNet(num_class=1, seq_len=192)
-    params = torch.load(path, map_location="cpu")["net"]
+    params = torch.load(path, map_location="cpu", weights_only=False)["net"]
     F0_model.load_state_dict(params)
     _ = F0_model.train()
 
@@ -442,7 +442,7 @@ def load_checkpoint(
     ignore_modules=[],
     is_distributed=False,
 ):
-    state = torch.load(path, map_location="cpu")
+    state = torch.load(path, map_location="cpu", weights_only=False)
     params = state["net"]
     for key in model:
         if key in params and key not in ignore_modules:

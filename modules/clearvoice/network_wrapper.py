@@ -1,5 +1,7 @@
 import argparse
 import json
+import os
+from pathlib import Path
 import yamlargparse
 import torch.nn as nn
 
@@ -26,7 +28,7 @@ class network_wrapper(nn.Module):
         Sets the configuration path and parses all the required parameters such as 
         input/output paths, model settings, and FFT parameters.
         """
-        self.config_path = 'configs\\' + 'config_' + self.model_name + '.yml'
+        self.config_path = str(Path(__file__).resolve().parents[2] / 'configs' / f'config_{self.model_name}.yml')
         parser = yamlargparse.ArgumentParser("Settings")
 
         # General model and inference settings
@@ -60,7 +62,7 @@ class network_wrapper(nn.Module):
         This method sets parameters such as input/output paths, model configurations, 
         and encoder/decoder settings for the MossFormer2-based speech separation model.
         """
-        self.config_path = 'configs\\' + 'config_' + self.model_name + '.yml'
+        self.config_path = str(Path(__file__).resolve().parents[2] / 'configs' / f'config_{self.model_name}.yml')
         parser = yamlargparse.ArgumentParser("Settings")
 
         # General model and inference settings
@@ -111,7 +113,7 @@ class network_wrapper(nn.Module):
         Sets the configuration path and parses all the required parameters such as
         input/output paths, model settings, and FFT parameters.
         """
-        self.config_path = 'configs\\' + 'config_' + self.model_name + '.yml'
+        self.config_path = str(Path(__file__).resolve().parents[2] / 'configs' / f'config_{self.model_name}.yml')
         parser = yamlargparse.ArgumentParser("Settings")
 
         # General model and inference settings

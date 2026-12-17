@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-type-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system audio/Qt libs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libsndfile1 libgl1 libegl1 libxkbcommon0 libdbus-1-3
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install CPU test dependencies
+        run: |
+          uv venv --clear --python 3.12
+          uv pip install \
+            --index-url https://download.pytorch.org/whl/cpu \
+            --extra-index-url https://pypi.org/simple \
+            --index-strategy unsafe-best-match \
+            torch torchaudio
+          uv pip install \
+            numpy scipy soundfile PyYAML python-dotenv PySide6 \
+            pyroomacoustics pedalboard blind_rt60 ffmpeg-python \
+            huggingface-hub transformers \
+            pytest pytest-cov pytest-qt ruff mypy types-PyYAML
+          uv pip install --no-deps -e .
+
+      - name: Ruff lint & format check
+        run: |
+          .venv/bin/ruff check src tests
+          .venv/bin/ruff format --check src tests
+
+      - name: Mypy type check
+        run: .venv/bin/mypy src/videovoiceswap
+
+      - name: Pytest unit & headless UI suite
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: .venv/bin/pytest -m "not gpu and not slow" --cov=videovoiceswap --cov-report=term-missing

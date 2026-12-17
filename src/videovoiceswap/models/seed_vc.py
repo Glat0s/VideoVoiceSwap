@@ -1,0 +1,547 @@
+"""Seed-VC zero-shot voice conversion runner with target-speaker feature caching."""
+
+from __future__ import annotations
+
+import logging
+import sys
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torchaudio
+import yaml
+from huggingface_hub import hf_hub_download
+from transformers import AutoFeatureExtractor, WhisperModel
+
+from videovoiceswap.audio.io import load_audio
+from videovoiceswap.audio.stitching import crossfade_arrays
+from videovoiceswap.config import AppConfig
+from videovoiceswap.domain.params import VCParams
+from videovoiceswap.models.manager import ProgressCallback, get_best_device
+
+logger = logging.getLogger(__name__)
+
+
+def _download_hf(
+    repo_id: str,
+    model_filename: str,
+    cache_dir: Path,
+    config_filename: str | None = None,
+) -> tuple[str, str | None]:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    model_path = hf_hub_download(repo_id=repo_id, filename=model_filename, cache_dir=str(cache_dir))
+    if config_filename is None:
+        return model_path, None
+    config_path = hf_hub_download(
+        repo_id=repo_id, filename=config_filename, cache_dir=str(cache_dir)
+    )
+    return model_path, config_path
+
+
+@dataclass
+class TargetSpeakerCache:
+    """Precomputed target/reference speaker features reused across all segments."""
+
+    target_path: str
+    f0_condition: bool
+    mel2: torch.Tensor
+    style2: torch.Tensor
+    prompt_condition: torch.Tensor
+    f0_ori: torch.Tensor | None
+
+
+def adjust_f0_semitones(f0_sequence: torch.Tensor, n_semitones: float) -> torch.Tensor:
+    return f0_sequence * (2.0 ** (n_semitones / 12.0))
+
+
+@torch.inference_mode()
+def extract_whisper_features(
+    audio_16k: torch.Tensor,
+    whisper_model: WhisperModel,
+    feature_extractor: Any,
+    device: torch.device,
+) -> torch.Tensor:
+    """Extract Whisper encoder hidden states with 30s chunking and 5s overlap."""
+    d_model = (
+        whisper_model.config.d_model
+        if hasattr(whisper_model, "config")
+        else whisper_model.encoder.conv1.out_channels
+    )
+    audio_16k = audio_16k.to(device)
+    total_samples = audio_16k.size(-1)
+
+    if total_samples <= 16000 * 30:
+        inputs = feature_extractor(
+            [audio_16k.squeeze(0).cpu().numpy()],
+            return_tensors="pt",
+            return_attention_mask=True,
+            sampling_rate=16000,
+        )
+        masked = whisper_model._mask_input_features(
+            inputs.input_features, attention_mask=inputs.attention_mask
+        ).to(device=device, dtype=whisper_model.encoder.dtype)
+        out = whisper_model.encoder(
+            masked,
+            head_mask=None,
+            output_attentions=False,
+            output_hidden_states=False,
+            return_dict=True,
+        )
+        return out.last_hidden_state.to(torch.float32)[:, : total_samples // 320 + 1]
+
+    chunk_samples = 16000 * 30
+    overlap_samples = 16000 * 5
+    overlap_frames = overlap_samples // 320
+    features_list: list[torch.Tensor] = []
+
+    cursor = 0
+    chunk_idx = 0
+    while cursor < total_samples:
+        chunk_idx += 1
+        end = min(cursor + chunk_samples, total_samples)
+        feed_start = max(0, cursor - (overlap_samples if chunk_idx > 1 else 0))
+        chunk = audio_16k[:, feed_start:end]
+        if chunk.size(-1) < 1600:
+            cursor = end
+            continue
+
+        inputs = feature_extractor(
+            [chunk.squeeze(0).cpu().numpy()],
+            return_tensors="pt",
+            return_attention_mask=True,
+            sampling_rate=16000,
+        )
+        masked = whisper_model._mask_input_features(
+            inputs.input_features, attention_mask=inputs.attention_mask
+        ).to(device=device, dtype=whisper_model.encoder.dtype)
+        out = whisper_model.encoder(
+            masked,
+            head_mask=None,
+            output_attentions=False,
+            output_hidden_states=False,
+            return_dict=True,
+        )
+        feats = out.last_hidden_state.to(torch.float32)[:, : chunk.size(-1) // 320 + 1]
+        if chunk_idx > 1:
+            feats = (
+                feats[:, overlap_frames:, :]
+                if feats.size(1) > overlap_frames
+                else torch.empty((1, 0, d_model), device=device, dtype=torch.float32)
+            )
+        if feats.size(1) > 0:
+            features_list.append(feats)
+        cursor = end
+
+    if not features_list:
+        return torch.empty((1, 0, d_model), device=device, dtype=torch.float32)
+    return torch.cat(features_list, dim=1)
+
+
+class SeedVCRunner:
+    """Manages Seed-VC DiT + Whisper + CAMPPlus + BigVGAN + optional RMVPE."""
+
+    def __init__(self, config: AppConfig, device: torch.device | None = None) -> None:
+        self.config = config
+        self.device = device or get_best_device()
+        self.bundle: dict[str, Any] | None = None
+        self._target_cache: TargetSpeakerCache | None = None
+
+    @property
+    def is_loaded(self) -> bool:
+        return self.bundle is not None
+
+    @property
+    def sample_rate(self) -> int:
+        if self.bundle is None:
+            return 22050
+        return int(self.bundle["sr"])
+
+    def load(
+        self,
+        f0_condition: bool,
+        progress_callback: ProgressCallback | None = None,
+    ) -> None:
+        if self.bundle is not None and self.bundle.get("f0_condition_state") == f0_condition:
+            if progress_callback:
+                progress_callback(100, "Seed-VC models already loaded.")
+            return
+
+        if self.bundle is not None:
+            self.unload()
+
+        root_str = str(self.config.app_root)
+        if root_str not in sys.path:
+            sys.path.insert(0, root_str)
+
+        from modules.audio import mel_spectrogram
+        from modules.bigvgan import bigvgan
+        from modules.campplus.DTDNN import CAMPPlus
+        from modules.commons import build_model, load_checkpoint, recursive_munch
+        from modules.rmvpe import RMVPE
+
+        cache_dir = self.config.checkpoints_dir
+        if progress_callback:
+            progress_callback(10, "Loading Seed-VC DiT model...")
+
+        dit_ckpt, dit_cfg_path = _download_hf(
+            "Plachta/Seed-VC",
+            "DiT_seed_v2_uvit_whisper_small_wavenet_bigvgan_pruned.pth",
+            cache_dir,
+            "config_dit_mel_seed_uvit_whisper_small_wavenet.yml",
+        )
+        assert dit_cfg_path is not None
+        with open(dit_cfg_path, encoding="utf-8") as fh:
+            cfg = yaml.safe_load(fh)
+        model_params = recursive_munch(cfg["model_params"])
+        model = build_model(model_params, stage="DiT")
+        hop_length = int(cfg["preprocess_params"]["spect_params"]["hop_length"])
+        sr = int(cfg["preprocess_params"]["sr"])
+        model, _, _, _ = load_checkpoint(
+            model, None, dit_ckpt, load_only_params=True, ignore_modules=[], is_distributed=False
+        )
+        for key in model:
+            model[key].eval().to(self.device)
+        model.cfm.estimator.setup_caches(max_batch_size=1, max_seq_length=8192)
+
+        if progress_callback:
+            progress_callback(30, "Loading CAMPPlus speaker encoder...")
+        camp_ckpt, _ = _download_hf("funasr/campplus", "campplus_cn_common.bin", cache_dir)
+        campplus = CAMPPlus(feat_dim=80, embedding_size=192)
+        campplus.load_state_dict(torch.load(camp_ckpt, map_location="cpu", weights_only=True))
+        campplus.eval().to(self.device)
+
+        if progress_callback:
+            progress_callback(50, "Loading BigVGAN vocoder...")
+        bigvgan_22k = bigvgan.BigVGAN.from_pretrained(
+            "nvidia/bigvgan_v2_22khz_80band_256x", use_cuda_kernel=False
+        )
+        bigvgan_22k.remove_weight_norm()
+        bigvgan_22k = bigvgan_22k.eval().to(self.device)
+
+        if progress_callback:
+            progress_callback(70, "Loading Whisper speech tokenizer...")
+        whisper_name = (
+            model_params.speech_tokenizer.whisper_name
+            if hasattr(model_params.speech_tokenizer, "whisper_name")
+            else "openai/whisper-small"
+        )
+        whisper_dtype = torch.float16 if self.device.type == "cuda" else torch.float32
+        whisper_model = WhisperModel.from_pretrained(whisper_name, torch_dtype=whisper_dtype)
+        if hasattr(whisper_model, "decoder"):
+            del whisper_model.decoder
+        whisper_model = whisper_model.eval().to(self.device)
+        whisper_fe = AutoFeatureExtractor.from_pretrained(whisper_name)
+
+        mel_args = {
+            "n_fft": cfg["preprocess_params"]["spect_params"]["n_fft"],
+            "win_size": cfg["preprocess_params"]["spect_params"]["win_length"],
+            "hop_size": hop_length,
+            "num_mels": cfg["preprocess_params"]["spect_params"]["n_mels"],
+            "sampling_rate": sr,
+            "fmin": 0,
+            "fmax": None,
+            "center": False,
+        }
+
+        def to_mel(x: torch.Tensor) -> torch.Tensor:
+            return mel_spectrogram(x, **mel_args)
+
+        model_f0 = None
+        rmvpe = None
+        to_mel_f0 = None
+        bigvgan_44k = None
+        sr_f0 = sr
+        hop_f0 = hop_length
+
+        if f0_condition:
+            if progress_callback:
+                progress_callback(82, "Loading F0-conditioned DiT + RMVPE + 44kHz BigVGAN...")
+            dit_f0_ckpt, dit_f0_cfg_path = _download_hf(
+                "Plachta/Seed-VC",
+                "DiT_seed_v2_uvit_whisper_base_f0_44k_bigvgan_pruned_ft_ema.pth",
+                cache_dir,
+                "config_dit_mel_seed_uvit_whisper_base_f0_44k.yml",
+            )
+            assert dit_f0_cfg_path is not None
+            with open(dit_f0_cfg_path, encoding="utf-8") as fh:
+                cfg_f0 = yaml.safe_load(fh)
+            params_f0 = recursive_munch(cfg_f0["model_params"])
+            model_f0 = build_model(params_f0, stage="DiT")
+            hop_f0 = int(cfg_f0["preprocess_params"]["spect_params"]["hop_length"])
+            sr_f0 = int(cfg_f0["preprocess_params"]["sr"])
+            model_f0, _, _, _ = load_checkpoint(
+                model_f0,
+                None,
+                dit_f0_ckpt,
+                load_only_params=True,
+                ignore_modules=[],
+                is_distributed=False,
+            )
+            for key in model_f0:
+                model_f0[key].eval().to(self.device)
+            model_f0.cfm.estimator.setup_caches(max_batch_size=1, max_seq_length=8192)
+
+            rmvpe_ckpt, _ = _download_hf("lj1995/VoiceConversionWebUI", "rmvpe.pt", cache_dir)
+            rmvpe = RMVPE(rmvpe_ckpt, is_half=False, device=self.device)
+
+            mel_args_f0 = {
+                "n_fft": cfg_f0["preprocess_params"]["spect_params"]["n_fft"],
+                "win_size": cfg_f0["preprocess_params"]["spect_params"]["win_length"],
+                "hop_size": hop_f0,
+                "num_mels": cfg_f0["preprocess_params"]["spect_params"]["n_mels"],
+                "sampling_rate": sr_f0,
+                "fmin": 0,
+                "fmax": None,
+                "center": False,
+            }
+
+            def to_mel_f0(x: torch.Tensor) -> torch.Tensor:
+                return mel_spectrogram(x, **mel_args_f0)
+
+            bigvgan_44k = bigvgan.BigVGAN.from_pretrained(
+                "nvidia/bigvgan_v2_44khz_128band_512x", use_cuda_kernel=False
+            )
+            bigvgan_44k.remove_weight_norm()
+            bigvgan_44k = bigvgan_44k.eval().to(self.device)
+
+        self.bundle = {
+            "device": self.device,
+            "model": model,
+            "model_f0": model_f0,
+            "campplus_model": campplus,
+            "bigvgan_model": bigvgan_22k,
+            "bigvgan_44k_model": bigvgan_44k,
+            "whisper_model": whisper_model,
+            "whisper_feature_extractor": whisper_fe,
+            "rmvpe": rmvpe,
+            "to_mel": to_mel,
+            "to_mel_f0": to_mel_f0,
+            "sr": sr_f0 if f0_condition else sr,
+            "hop_length": hop_f0 if f0_condition else hop_length,
+            "f0_condition_state": f0_condition,
+        }
+        self._target_cache = None
+        if progress_callback:
+            progress_callback(100, "Seed-VC models ready.")
+
+    def unload(self) -> None:
+        self._target_cache = None
+        if self.bundle is None:
+            return
+        for key in ("model", "model_f0"):
+            mdict = self.bundle.get(key)
+            if isinstance(mdict, dict):
+                for sub in mdict.values():
+                    if hasattr(sub, "to"):
+                        try:
+                            sub.to("cpu")
+                        except Exception:
+                            pass
+                mdict.clear()
+        for key in (
+            "campplus_model",
+            "bigvgan_model",
+            "bigvgan_44k_model",
+            "whisper_model",
+            "rmvpe",
+        ):
+            mod = self.bundle.get(key)
+            if mod is not None and hasattr(mod, "to"):
+                try:
+                    mod.to("cpu")
+                except Exception:
+                    pass
+        self.bundle.clear()
+        self.bundle = None
+
+    @torch.inference_mode()
+    def prepare_target_speaker(self, target_path: str, f0_condition: bool) -> TargetSpeakerCache:
+        """Compute and cache Whisper/Mel/CAMPPlus/RMVPE features for the target voice once."""
+        if (
+            self._target_cache is not None
+            and self._target_cache.target_path == target_path
+            and self._target_cache.f0_condition == f0_condition
+        ):
+            return self._target_cache
+
+        assert self.bundle is not None
+        sr_vc = int(self.bundle["sr"])
+        inference_module = self.bundle["model_f0"] if f0_condition else self.bundle["model"]
+        mel_fn = self.bundle["to_mel_f0"] if f0_condition else self.bundle["to_mel"]
+
+        ref_np, _ = load_audio(target_path, target_sr=sr_vc, mono=True)
+        if ref_np.shape[0] > sr_vc * 25:
+            ref_np = ref_np[: sr_vc * 25]
+
+        ref_audio = torch.from_numpy(ref_np).unsqueeze(0).float().to(self.device)
+        ori_16k = torchaudio.functional.resample(ref_audio, sr_vc, 16000)
+
+        s_ori = extract_whisper_features(
+            ori_16k,
+            self.bundle["whisper_model"],
+            self.bundle["whisper_feature_extractor"],
+            self.device,
+        )
+        mel2 = mel_fn(ref_audio.float())
+        target2_lengths = torch.LongTensor([mel2.size(2)]).to(mel2.device)
+
+        feat2 = torchaudio.compliance.kaldi.fbank(
+            ori_16k, num_mel_bins=80, dither=0, sample_frequency=16000
+        )
+        feat2 = feat2 - feat2.mean(dim=0, keepdim=True)
+        style2 = self.bundle["campplus_model"](feat2.unsqueeze(0))
+
+        f0_ori: torch.Tensor | None = None
+        if f0_condition and self.bundle["rmvpe"] is not None:
+            f0_ori_np = self.bundle["rmvpe"].infer_from_audio(ori_16k[0].cpu().numpy(), thred=0.03)
+            f0_ori = torch.from_numpy(f0_ori_np).to(self.device)[None]
+
+        prompt_condition, _, _, _, _ = inference_module.length_regulator(
+            s_ori, ylens=target2_lengths, n_quantizers=3, f0=f0_ori
+        )
+
+        self._target_cache = TargetSpeakerCache(
+            target_path=target_path,
+            f0_condition=f0_condition,
+            mel2=mel2,
+            style2=style2,
+            prompt_condition=prompt_condition,
+            f0_ori=f0_ori,
+        )
+        return self._target_cache
+
+    @torch.inference_mode()
+    def convert_segment(
+        self,
+        source_audio_np: np.ndarray,
+        source_sr: int,
+        target_path: str,
+        params: VCParams,
+        *,
+        progress_callback: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[int, np.ndarray]:
+        """Convert a mono float32 source segment using cached target speaker features."""
+        self.load(params.f0_condition)
+        assert self.bundle is not None
+
+        sr_vc = int(self.bundle["sr"])
+        hop_length = int(self.bundle["hop_length"])
+        inference_module = self.bundle["model_f0"] if params.f0_condition else self.bundle["model"]
+        mel_fn = self.bundle["to_mel_f0"] if params.f0_condition else self.bundle["to_mel"]
+        bigvgan_fn = (
+            self.bundle["bigvgan_44k_model"]
+            if params.f0_condition
+            else self.bundle["bigvgan_model"]
+        )
+
+        target_cache = self.prepare_target_speaker(target_path, params.f0_condition)
+
+        source_tensor = torch.from_numpy(
+            np.ascontiguousarray(source_audio_np, dtype=np.float32)
+        ).unsqueeze(0).to(self.device)
+        if source_sr != sr_vc:
+            source_tensor = torchaudio.functional.resample(source_tensor, source_sr, sr_vc)
+
+        src_16k = torchaudio.functional.resample(source_tensor, sr_vc, 16000)
+        s_alt = extract_whisper_features(
+            src_16k,
+            self.bundle["whisper_model"],
+            self.bundle["whisper_feature_extractor"],
+            self.device,
+        )
+
+        mel = mel_fn(source_tensor.float())
+        target_lengths = torch.LongTensor([int(mel.size(2) * params.length_adjust)]).to(mel.device)
+
+        shifted_f0_alt: torch.Tensor | None = None
+        if params.f0_condition and self.bundle["rmvpe"] is not None:
+            f0_alt_np = self.bundle["rmvpe"].infer_from_audio(src_16k[0].cpu().numpy(), thred=0.03)
+            f0_alt = torch.from_numpy(f0_alt_np).to(self.device)[None]
+            log_f0_alt = torch.log(f0_alt + 1e-5)
+            if params.auto_f0_adjust and target_cache.f0_ori is not None:
+                voiced_ori = target_cache.f0_ori[target_cache.f0_ori > 1]
+                voiced_alt = f0_alt[f0_alt > 1]
+                if voiced_ori.numel() > 0 and voiced_alt.numel() > 0:
+                    med_ori = torch.median(torch.log(voiced_ori + 1e-5))
+                    med_alt = torch.median(torch.log(voiced_alt + 1e-5))
+                    log_f0_alt[f0_alt > 1] = log_f0_alt[f0_alt > 1] - med_alt + med_ori
+            shifted_f0_alt = torch.exp(log_f0_alt)
+            if params.pitch_shift != 0:
+                shifted_f0_alt[f0_alt > 1] = adjust_f0_semitones(
+                    shifted_f0_alt[f0_alt > 1], params.pitch_shift
+                )
+
+        cond, _, _, _, _ = inference_module.length_regulator(
+            s_alt, ylens=target_lengths, n_quantizers=3, f0=shifted_f0_alt
+        )
+
+        max_context = (sr_vc // hop_length) * 30
+        overlap_frames = 16
+        overlap_wave = overlap_frames * hop_length
+        max_source_window = max_context - target_cache.mel2.size(2)
+        if max_source_window <= 0:
+            max_source_window = cond.size(1)
+
+        total_frames = cond.size(1)
+        num_chunks = max(1, (total_frames + max_source_window - 1) // max_source_window)
+        processed_frames = 0
+        chunks_out: list[np.ndarray] = []
+        prev_overlap: np.ndarray | None = None
+        amp_dtype = torch.float16 if self.device.type == "cuda" else torch.float32
+
+        chunk_idx = 0
+        while processed_frames < total_frames:
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("Voice conversion cancelled by user.")
+
+            chunk_idx += 1
+            chunk_cond = cond[:, processed_frames : processed_frames + max_source_window]
+            is_last = (processed_frames + max_source_window) >= total_frames
+            cat_cond = torch.cat([target_cache.prompt_condition, chunk_cond], dim=1)
+
+            with torch.autocast(device_type=self.device.type, dtype=amp_dtype):
+                vc_mel = inference_module.cfm.inference(
+                    cat_cond,
+                    torch.LongTensor([cat_cond.size(1)]).to(target_cache.mel2.device),
+                    target_cache.mel2,
+                    target_cache.style2,
+                    None,
+                    params.diffusion_steps,
+                    inference_cfg_rate=params.inference_cfg_rate,
+                )
+                vc_mel = vc_mel[:, :, target_cache.mel2.size(-1) :]
+
+            vc_wave = bigvgan_fn(vc_mel.float())[0][0].cpu().numpy()
+
+            if progress_callback:
+                pct = int((chunk_idx / num_chunks) * 100)
+                progress_callback(pct, f"VC DiT chunk {chunk_idx}/{num_chunks}")
+
+            if not chunks_out:
+                if is_last or overlap_wave == 0:
+                    chunks_out.append(vc_wave)
+                else:
+                    chunks_out.append(vc_wave[:-overlap_wave])
+                    prev_overlap = vc_wave[-overlap_wave:]
+            elif is_last or overlap_wave == 0:
+                if prev_overlap is not None and overlap_wave > 0:
+                    chunks_out.append(crossfade_arrays(prev_overlap, vc_wave, overlap_wave))
+                else:
+                    chunks_out.append(vc_wave)
+            else:
+                assert prev_overlap is not None
+                chunks_out.append(
+                    crossfade_arrays(prev_overlap, vc_wave[:-overlap_wave], overlap_wave)
+                )
+                prev_overlap = vc_wave[-overlap_wave:]
+
+            if is_last:
+                break
+            processed_frames += vc_mel.size(2) - (overlap_frames if overlap_wave > 0 else 0)
+
+        out_audio = np.concatenate(chunks_out) if chunks_out else np.zeros(0, dtype=np.float32)
+        return sr_vc, out_audio.astype(np.float32, copy=False)

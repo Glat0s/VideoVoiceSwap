@@ -1,0 +1,110 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "videovoiceswap"
+version = "0.2.0"
+description = "Zero-shot video voice conversion with Speech2RIR acoustics matching, speaker diarization, and background preservation."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "torch>=2.7.0",
+    "torchaudio>=2.7.0",
+    "torchvision>=0.22.0",
+    "numpy>=1.26.4,<3.0",
+    "scipy>=1.15.0",
+    "librosa>=0.11.0",
+    "soundfile>=0.13.0",
+    "resampy>=0.4.3",
+    "julius>=0.2.7",
+    "huggingface-hub>=0.31.0",
+    "transformers>=4.51.0",
+    "munch>=4.0.0",
+    "einops>=0.8.0",
+    "rotary-embedding-torch>=0.8.6",
+    "PyYAML>=6.0.2",
+    "python-dotenv>=1.0.1",
+    "PySide6>=6.9.0",
+    "pyannote.audio>=3.3.2",
+    "pyroomacoustics>=0.8.3",
+    "pedalboard>=0.9.16",
+    "blind_rt60>=0.1.1",
+    "demucs>=4.0.1",
+    "scenedetect[opencv]>=0.6.5",
+    "ffmpeg-python>=0.2.0",
+    "yamlargparse>=1.31.1",
+    "gdown>=5.2.0",
+    "tqdm>=4.67.0",
+    "descript-audiotools>=0.7.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-cov>=6.0.0",
+    "pytest-qt>=4.4.0",
+    "ruff>=0.9.0",
+    "mypy>=1.14.0",
+    "pre-commit>=4.0.0",
+    "types-PyYAML>=6.0.12",
+]
+
+[project.scripts]
+videovoiceswap = "videovoiceswap.main:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/videovoiceswap"]
+
+# uv PyTorch CUDA 13.2 wheel configuration
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu132" }
+torchaudio = { index = "pytorch-cu132" }
+torchvision = { index = "pytorch-cu132" }
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+exclude = [
+    "dac",
+    "layers",
+    "models",
+    "modules",
+    "checkpoints",
+    "tmp_processing",
+]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM"]
+ignore = [
+    "E501",  # handled by formatter
+    "B008",  # function calls in default arguments
+]
+
+[tool.mypy]
+python_version = "3.12"
+warn_return_any = false
+warn_unused_configs = true
+ignore_missing_imports = true
+files = ["src/videovoiceswap"]
+exclude = ["^dac/", "^layers/", "^models/", "^modules/"]
+
+[[tool.mypy.overrides]]
+module = ["dac.*", "layers.*", "models.*", "modules.*"]
+follow_imports = "skip"
+ignore_errors = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra -q"
+markers = [
+    "gpu: tests requiring a CUDA GPU and downloaded model checkpoints",
+    "slow: slow integration tests",
+]
