@@ -478,7 +478,7 @@ class BigVGAN(
                 local_files_only=local_files_only,
             )
 
-        checkpoint_dict = torch.load(model_file, map_location=map_location)
+        checkpoint_dict = torch.load(model_file, map_location=map_location, weights_only=False)
 
         try:
             model.load_state_dict(checkpoint_dict["generator"])
