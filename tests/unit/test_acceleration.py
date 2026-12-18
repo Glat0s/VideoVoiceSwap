@@ -47,3 +47,16 @@ def test_hardware_detection_and_autocast_dtype() -> None:
     perf = PerformanceConfig(enable_bf16=True)
     configure_torch_acceleration(perf)
     assert get_autocast_dtype(torch.device("cpu"), perf) == torch.float32
+
+
+def test_trim_silence_strips_leading_and_trailing_dead_air() -> None:
+    import numpy as np
+
+    from videovoiceswap.models.seed_vc import _trim_silence
+
+    sr = 16000
+    tone = (0.3 * np.sin(2.0 * np.pi * 220.0 * np.linspace(0, 1.0, sr))).astype(np.float32)
+    padded = np.concatenate([np.zeros(sr, dtype=np.float32), tone, np.zeros(sr, dtype=np.float32)])
+    trimmed = _trim_silence(padded, sr, top_db=38.0, pad_s=0.05)
+    assert trimmed.size < padded.size
+    assert abs(trimmed.size - sr) < int(0.2 * sr)

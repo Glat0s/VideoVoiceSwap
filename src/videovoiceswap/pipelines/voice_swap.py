@@ -90,20 +90,14 @@ def run_voice_swap_pipeline(
         )
 
         if params.reduce_source_echo and cv_runner is None:
-            if ClearVoiceRunner.is_available(config):
-                cv_runner = ClearVoiceRunner(config)
-                cv_runner.load(
-                    progress_callback=lambda v, d: _progress(12 + int(v * 0.03), f"SE Load: {d}")
-                )
-                model_manager.set("clearvoice", cv_runner)
-                managed_cv = True
-            else:
-                _log("ClearVoice unavailable; skipping source echo reduction.", True)
+            cached_cv = model_manager.get("clearvoice")
+            if isinstance(cached_cv, ClearVoiceRunner):
+                cv_runner = cached_cv
 
         total_markers = len(markers)
         replacements: list[tuple[float, float, np.ndarray]] = []
         base_pct = 15.0
-        span_pct = 72.0
+        span_pct = 73.0
 
         for idx, marker in enumerate(markers):
             if cancel_event and cancel_event.is_set():
@@ -125,75 +119,66 @@ def run_voice_swap_pipeline(
             if seg_audio.size == 0:
                 continue
 
-            # Split very long segments into 25s sub-chunks for bounded VRAM
-            max_chunk_samples = int(25.0 * source_sr)
-            num_chunks = max(1, (seg_audio.shape[0] + max_chunk_samples - 1) // max_chunk_samples)
-            converted_chunks: list[np.ndarray] = []
+            work_audio = seg_audio
+            work_sr = source_sr
 
-            for c_idx in range(num_chunks):
-                if cancel_event and cancel_event.is_set():
-                    raise InterruptedError("Voice swap cancelled by user.")
+            # Optional echo reduction gated by fast BlindRT60 (lazy ClearVoice load, in-memory GPU SE).
+            # Guard upper bound <= 3.5s so background music false-positives (e.g. RT60=5s+) don't
+            # trigger unnecessary ClearVoice passes that slow down conversion and hollow out speech.
+            if params.reduce_source_echo:
+                est_rt60 = estimate_rt60_blind_array(seg_audio, source_sr)
+                if est_rt60 is not None and params.source_echo_rt60_threshold < est_rt60 <= 3.5:
+                    if cv_runner is None and ClearVoiceRunner.is_available(config):
+                        cv_runner = ClearVoiceRunner(config)
+                        seg_base_int = int(seg_base)
 
-                c_start = c_idx * max_chunk_samples
-                c_end = min(seg_audio.shape[0], (c_idx + 1) * max_chunk_samples)
-                chunk_np = seg_audio[c_start:c_end]
-                chunk_sr = source_sr
+                        def _se_load_prog(_v: int, d: str, _sb: int = seg_base_int) -> None:
+                            _progress(_sb, f"SE Load: {d}")
 
-                # Optional echo reduction gated by fast BlindRT60 (null-safe!)
-                if params.reduce_source_echo and cv_runner is not None:
-                    est_rt60 = estimate_rt60_blind_array(chunk_np, chunk_sr)
-                    if est_rt60 is not None and est_rt60 > params.source_echo_rt60_threshold:
+                        cv_runner.load(progress_callback=_se_load_prog)
+                        model_manager.set("clearvoice", cv_runner)
+                        managed_cv = True
+                    if cv_runner is not None:
                         _log(
-                            f"Seg {idx + 1} chunk {c_idx + 1}: RT60={est_rt60:.2f}s > "
-                            f"{params.source_echo_rt60_threshold:.2f}s -> applying ClearVoice SE."
+                            f"Seg {idx + 1}: RT60={est_rt60:.2f}s > "
+                            f"{params.source_echo_rt60_threshold:.2f}s -> applying ClearVoice SE (GPU)."
                         )
-                        raw_tmp = config.tmp_dir / f"se_in_{idx}_{c_idx}.wav"
-                        clean_tmp = config.tmp_dir / f"se_out_{idx}_{c_idx}.wav"
                         try:
-                            save_audio(raw_tmp, chunk_np, chunk_sr)
-                            cv_runner.enhance_file(raw_tmp, clean_tmp)
-                            chunk_np, chunk_sr = load_audio(clean_tmp, mono=True)
+                            work_audio, work_sr = cv_runner.enhance_array(seg_audio, source_sr)
                         except Exception as exc:
                             _log(f"ClearVoice SE failed on seg {idx + 1}: {exc}", True)
-                        finally:
-                            raw_tmp.unlink(missing_ok=True)
-                            clean_tmp.unlink(missing_ok=True)
-
-                c_base = seg_base + (c_idx / num_chunks) * seg_span
-                c_span = seg_span / num_chunks
-
-                def _chunk_prog(
-                    val: int,
-                    desc: str,
-                    *,
-                    _cb: float = c_base,
-                    _cs: float = c_span,
-                    _i: int = idx,
-                    _c: int = c_idx,
-                    _nc: int = num_chunks,
-                ) -> None:
-                    _progress(
-                        int(_cb + (val / 100.0) * _cs),
-                        f"Seg {_i + 1}/{total_markers} Chunk {_c + 1}/{_nc}: {desc}",
+                elif est_rt60 is not None and est_rt60 > 3.5:
+                    _log(
+                        f"Seg {idx + 1}: RT60={est_rt60:.2f}s (>3.5s likely music/ambience) -> "
+                        "skipping ClearVoice SE to preserve natural vocal tone."
                     )
 
-                vc_sr, vc_chunk = runner.convert_segment(
-                    chunk_np,
-                    chunk_sr,
-                    str(target_voice_path),
-                    params,
-                    progress_callback=_chunk_prog,
-                    cancel_event=cancel_event,
+            def _seg_prog(
+                val: int,
+                desc: str,
+                *,
+                _sb: float = seg_base,
+                _ss: float = seg_span,
+                _i: int = idx,
+            ) -> None:
+                _progress(
+                    int(_sb + (val / 100.0) * _ss),
+                    f"Seg {_i + 1}/{total_markers}: {desc}",
                 )
-                if vc_sr != source_sr:
-                    vc_chunk = resample_audio(vc_chunk, vc_sr, source_sr)
-                converted_chunks.append(vc_chunk)
 
-            full_seg = (
-                np.concatenate(converted_chunks)
-                if converted_chunks
-                else np.zeros(seg_audio.shape[0], dtype=np.float32)
+            # Pass the full marker segment directly to SeedVCRunner so Whisper overlap,
+            # global median F0 alignment, and 370ms Hann crossfades stay seamless across the segment.
+            vc_sr, full_seg = runner.convert_segment(
+                work_audio,
+                work_sr,
+                str(target_voice_path),
+                params,
+                progress_callback=_seg_prog,
+                cancel_event=cancel_event,
             )
+            if vc_sr != source_sr:
+                full_seg = resample_audio(full_seg, vc_sr, source_sr)
+
             full_seg = match_length(full_seg, seg_audio.shape[0])
             if params.match_source_loudness:
                 full_seg = match_rms_loudness(full_seg, seg_audio)
@@ -216,7 +201,9 @@ def run_voice_swap_pipeline(
             envelope=envelope,
         )
     finally:
-        if managed_vc:
-            model_manager.unload("seed_vc")
-        if managed_cv:
-            model_manager.unload("clearvoice")
+        # Keep models warm in VRAM across runs unless user enabled auto_unload_models
+        if config.automation.auto_unload_models:
+            if managed_vc:
+                model_manager.unload("seed_vc")
+            if managed_cv:
+                model_manager.unload("clearvoice")

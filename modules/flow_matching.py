@@ -71,10 +71,12 @@ class BASECFM(torch.nn.Module, ABC):
         batched_cfg=True,
         step_callback=None,
         cancel_event=None,
+        use_cuda_graph=True,
     ):
-        """Fixed Euler ODE solver with batched CFG (B=2) and zero-allocation inner loop."""
-        t, dt = t_span[0], t_span[1] - t_span[0]
+        """Fixed Euler ODE solver with batched CFG, step-invariant caching, and CUDA Graph replay."""
         total_steps = len(t_span) - 1
+        if total_steps <= 0:
+            return x
 
         prompt_len = prompt.size(-1)
         prompt_x = torch.zeros_like(x)
@@ -85,7 +87,96 @@ class BASECFM(torch.nn.Module, ABC):
 
         use_cfg = inference_cfg_rate > 0
         use_batched_cfg = use_cfg and batched_cfg and (f0 is None)
+        has_cached_api = hasattr(self.estimator, "prepare_static_cache") and hasattr(
+            self.estimator, "forward_cached"
+        )
+        # Throttle GUI progress callbacks to avoid saturating Qt cross-thread signal queue
+        cb_stride = max(1, total_steps // 12)
 
+        def _notify(step_num: int) -> None:
+            if step_callback is not None and (
+                step_num == total_steps or step_num == 1 or (step_num % cb_stride == 0)
+            ):
+                step_callback(step_num, total_steps)
+
+        if use_batched_cfg and has_cached_api:
+            B = x.size(0)
+            prompt_cat = torch.cat([prompt_x, torch.zeros_like(prompt_x)], dim=0)
+            x_lens_cat = torch.cat([x_lens, x_lens], dim=0)
+            style_cat = torch.cat([style, torch.zeros_like(style)], dim=0)
+            mu_cat = torch.cat([mu, torch.zeros_like(mu)], dim=0)
+
+            static_cache = self.estimator.prepare_static_cache(
+                prompt_cat, x_lens_cat, style_cat, mu_cat, None
+            )
+            t_steps = t_span[:-1].unsqueeze(1).expand(total_steps, 2 * B).contiguous()
+            dt_steps = (t_span[1:] - t_span[:-1]).contiguous()
+            cfg_pos = 1.0 + float(inference_cfg_rate)
+            cfg_neg = float(inference_cfg_rate)
+
+            def _eager_step(cur_x, t_in, dt_val):
+                x_in = torch.cat([cur_x, cur_x], dim=0)
+                out_cat = self.estimator.forward_cached(x_in, t_in, static_cache)
+                dphi_dt, cfg_dphi_dt = out_cat.chunk(2, dim=0)
+                vel = cfg_pos * dphi_dt - cfg_neg * cfg_dphi_dt
+                cur_x = cur_x + dt_val * vel
+                cur_x[:, :, :prompt_len] = 0
+                return cur_x
+
+            # Run steps 0 and 1 eagerly (advances ODE + warms up cuBLAS/cuDNN/SDPA workspaces)
+            warmup_steps = min(2, total_steps)
+            for s in range(warmup_steps):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Diffusion cancelled by user.")
+                x = _eager_step(x, t_steps[s], dt_steps[s])
+                _notify(s + 1)
+
+            if warmup_steps >= total_steps:
+                return x
+
+            # Capture a single CUDA Graph for all remaining diffusion steps on CUDA
+            graph = None
+            g_x = None
+            g_t = None
+            g_dt = None
+            if use_cuda_graph and x.is_cuda and (total_steps - warmup_steps) >= 3:
+                try:
+                    g_x = x.clone()
+                    g_t = t_steps[warmup_steps].clone()
+                    g_dt = dt_steps[warmup_steps].clone()
+                    torch.cuda.synchronize(x.device)
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        x_in = torch.cat([g_x, g_x], dim=0)
+                        out_cat = self.estimator.forward_cached(x_in, g_t, static_cache)
+                        dphi_dt, cfg_dphi_dt = out_cat.chunk(2, dim=0)
+                        vel = cfg_pos * dphi_dt - cfg_neg * cfg_dphi_dt
+                        g_x.add_(vel * g_dt)
+                        g_x[:, :, :prompt_len].zero_()
+                    # Capture does not execute ops; ensure g_x matches current x before replay
+                    g_x.copy_(x)
+                except Exception:
+                    graph = None
+
+            if graph is not None and g_x is not None and g_t is not None and g_dt is not None:
+                for s in range(warmup_steps, total_steps):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("Diffusion cancelled by user.")
+                    g_t.copy_(t_steps[s])
+                    g_dt.copy_(dt_steps[s])
+                    graph.replay()
+                    _notify(s + 1)
+                return g_x
+
+            for s in range(warmup_steps, total_steps):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Diffusion cancelled by user.")
+                x = _eager_step(x, t_steps[s], dt_steps[s])
+                _notify(s + 1)
+            return x
+
+        # Fallback path (unbatched CFG, non-cached estimator, or explicit f0 tensor)
+        t, dt = t_span[0], t_span[1] - t_span[0]
         if use_batched_cfg:
             prompt_cat = torch.cat([prompt_x, torch.zeros_like(prompt_x)], dim=0)
             x_lens_cat = torch.cat([x_lens, x_lens], dim=0)
@@ -120,9 +211,7 @@ class BASECFM(torch.nn.Module, ABC):
             if step < total_steps:
                 dt = t_span[step + 1] - t
             x[:, :, :prompt_len] = 0
-
-            if step_callback is not None:
-                step_callback(step, total_steps)
+            _notify(step)
 
         return x
 

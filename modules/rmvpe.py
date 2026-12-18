@@ -546,55 +546,67 @@ class RMVPE:
         return f0
 
     def infer_from_audio(self, audio, thred=0.03):
-        # torch.cuda.synchronize()
-        # t0 = ttime()
         if not torch.is_tensor(audio):
             audio = torch.from_numpy(audio)
-        mel = self.mel_extractor(
-            audio.float().to(self.device).unsqueeze(0), center=True
-        )
-        # print(123123123,mel.device.type)
-        # torch.cuda.synchronize()
-        # t1 = ttime()
-        hidden = self.mel2hidden(mel)
-        # torch.cuda.synchronize()
-        # t2 = ttime()
-        # print(234234,hidden.device.type)
-        if "privateuseone" not in str(self.device):
-            hidden = hidden.squeeze(0).cpu().numpy()
-        else:
-            hidden = hidden[0]
-        if self.is_half == True:
-            hidden = hidden.astype("float32")
+        audio_f = audio.float()
+        # Process very long clips (>60s) in bounded 60s chunks to prevent VRAM spikes
+        max_samples = 16000 * 60
+        if audio_f.numel() <= max_samples:
+            mel = self.mel_extractor(
+                audio_f.to(self.device).unsqueeze(0), center=True
+            )
+            hidden = self.mel2hidden(mel)
+            if "privateuseone" not in str(self.device):
+                hidden = hidden.squeeze(0).cpu().numpy()
+            else:
+                hidden = hidden[0]
+            if self.is_half:
+                hidden = hidden.astype("float32")
+            return self.decode(hidden, thred=thred)
 
-        f0 = self.decode(hidden, thred=thred)
-        # torch.cuda.synchronize()
-        # t3 = ttime()
-        # print("hmvpe:%s\t%s\t%s\t%s"%(t1-t0,t2-t1,t3-t2,t3-t0))
-        return f0
+        # Chunked RMVPE for long segments with exact frame count alignment (hop=160)
+        hop = 160
+        overlap_samples = 16000 * 2
+        overlap_frames = overlap_samples // hop
+        f0_parts = []
+        cursor = 0
+        total_samples = audio_f.numel()
+        while cursor < total_samples:
+            end = min(cursor + max_samples, total_samples)
+            feed_start = max(0, cursor - (overlap_samples if cursor > 0 else 0))
+            chunk = audio_f[feed_start:end]
+            mel = self.mel_extractor(chunk.to(self.device).unsqueeze(0), center=True)
+            hidden = self.mel2hidden(mel)
+            if "privateuseone" not in str(self.device):
+                hidden = hidden.squeeze(0).cpu().numpy()
+            else:
+                hidden = hidden[0]
+            if self.is_half:
+                hidden = hidden.astype("float32")
+            f0_chunk = self.decode(hidden, thred=thred)
+            if cursor > 0 and f0_chunk.shape[0] > overlap_frames:
+                f0_chunk = f0_chunk[overlap_frames:]
+            f0_parts.append(f0_chunk)
+            cursor = end
+        f0_all = np.concatenate(f0_parts, axis=0)
+        expected_frames = total_samples // hop + 1
+        if f0_all.shape[0] > expected_frames:
+            f0_all = f0_all[:expected_frames]
+        elif f0_all.shape[0] < expected_frames:
+            f0_all = np.pad(f0_all, (0, expected_frames - f0_all.shape[0]), mode="edge")
+        return f0_all
 
     def to_local_average_cents(self, salience, thred=0.05):
-        # t0 = ttime()
-        center = np.argmax(salience, axis=1)  # 帧长#index
-        salience = np.pad(salience, ((0, 0), (4, 4)))  # 帧长,368
-        # t1 = ttime()
+        center = np.argmax(salience, axis=1)
+        salience = np.pad(salience, ((0, 0), (4, 4)))
         center += 4
-        todo_salience = []
-        todo_cents_mapping = []
-        starts = center - 4
-        ends = center + 5
-        for idx in range(salience.shape[0]):
-            todo_salience.append(salience[:, starts[idx] : ends[idx]][idx])
-            todo_cents_mapping.append(self.cents_mapping[starts[idx] : ends[idx]])
-        # t2 = ttime()
-        todo_salience = np.array(todo_salience)  # 帧长，9
-        todo_cents_mapping = np.array(todo_cents_mapping)  # 帧长，9
-        product_sum = np.sum(todo_salience * todo_cents_mapping, 1)
-        weight_sum = np.sum(todo_salience, 1)  # 帧长
-        devided = product_sum / weight_sum  # 帧长
-        # t3 = ttime()
-        maxx = np.max(salience, axis=1)  # 帧长
+        offsets = center[:, None] + np.arange(-4, 5)
+        rows = np.arange(salience.shape[0])[:, None]
+        todo_salience = salience[rows, offsets]
+        todo_cents_mapping = self.cents_mapping[offsets]
+        product_sum = np.sum(todo_salience * todo_cents_mapping, axis=1)
+        weight_sum = np.sum(todo_salience, axis=1)
+        devided = product_sum / np.maximum(weight_sum, 1e-12)
+        maxx = np.max(salience, axis=1)
         devided[maxx <= thred] = 0
-        # t4 = ttime()
-        # print("decode:%s\t%s\t%s\t%s" % (t1 - t0, t2 - t1, t3 - t2, t4 - t3))
         return devided

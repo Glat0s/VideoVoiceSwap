@@ -8,8 +8,10 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import torch
+import torchaudio
 
-from videovoiceswap.audio.io import save_audio
+from videovoiceswap.audio.io import load_audio, save_audio
 from videovoiceswap.config import AppConfig
 from videovoiceswap.models.manager import ProgressCallback
 
@@ -54,7 +56,72 @@ class ClearVoiceRunner:
             progress_callback(100, "ClearVoice model loaded.")
 
     def unload(self) -> None:
+        if self._instance is not None:
+            for m in getattr(self._instance, "models", []):
+                mod = getattr(m, "model", None)
+                if mod is not None and hasattr(mod, "to"):
+                    try:
+                        mod.to("cpu")
+                    except Exception:
+                        pass
         self._instance = None
+
+    def enhance_array(
+        self,
+        audio: np.ndarray,
+        sr: int,
+        progress_callback: ProgressCallback | None = None,
+    ) -> tuple[np.ndarray, int]:
+        """Enhance an in-memory mono float32 array directly on GPU without temp WAV disk I/O."""
+        self.load()
+        assert self._instance is not None
+        if progress_callback:
+            progress_callback(25, "Running ClearVoice speech enhancement (GPU)...")
+
+        arr = np.asarray(audio, dtype=np.float32)
+        if arr.ndim > 1:
+            arr = np.mean(arr, axis=1, dtype=np.float32)
+        if arr.size == 0:
+            return arr, self.sample_rate
+
+        models = getattr(self._instance, "models", None)
+        if models:
+            from modules.clearvoice.utils.decode import decode_one_audio
+
+            speech_model = models[0]
+            target_sr = int(getattr(speech_model.args, "sampling_rate", self.sample_rate))
+            dev = getattr(speech_model, "device", torch.device("cpu"))
+            if sr != target_sr:
+                with torch.inference_mode():
+                    t_wav = torch.from_numpy(np.ascontiguousarray(arr)).unsqueeze(0).to(dev)
+                    arr = (
+                        torchaudio.functional.resample(t_wav, sr, target_sr)
+                        .squeeze(0)
+                        .cpu()
+                        .numpy()
+                    )
+            orig_len = arr.shape[0]
+            out = decode_one_audio(
+                speech_model.model,
+                dev,
+                np.ascontiguousarray(arr[np.newaxis, :], dtype=np.float32),
+                speech_model.args,
+            )
+            arr_out = np.asarray(out, dtype=np.float32).reshape(-1)[:orig_len]
+            if progress_callback:
+                progress_callback(100, "Speech enhancement complete.")
+            return np.ascontiguousarray(arr_out, dtype=np.float32), target_sr
+
+        # Fallback via file if custom/mocked ClearVoice instance has no `.models`
+        tmp_in = self.config.tmp_dir / "_cv_in.wav"
+        tmp_out = self.config.tmp_dir / "_cv_out.wav"
+        try:
+            save_audio(tmp_in, arr, sr)
+            self.enhance_file(tmp_in, tmp_out, progress_callback=progress_callback)
+            return load_audio(tmp_out, mono=True)
+        finally:
+            tmp_in.unlink(missing_ok=True)
+            tmp_out.unlink(missing_ok=True)
 
     def enhance_file(
         self,
@@ -62,19 +129,6 @@ class ClearVoiceRunner:
         output_path: Path | str,
         progress_callback: ProgressCallback | None = None,
     ) -> Path:
-        self.load()
-        assert self._instance is not None
-        if progress_callback:
-            progress_callback(30, "Running ClearVoice speech enhancement...")
-        raw = self._instance(input_path=str(input_path), online_write=False)
-        if isinstance(raw, dict):
-            data = raw[next(iter(raw))]
-        else:
-            data = raw
-        arr = np.asarray(data, dtype=np.float32)
-        if arr.ndim > 1:
-            arr = arr[0, :]
-        out = save_audio(output_path, arr, self.sample_rate)
-        if progress_callback:
-            progress_callback(100, "Speech enhancement complete.")
-        return out
+        wav, sr = load_audio(input_path, mono=True)
+        enhanced, out_sr = self.enhance_array(wav, sr, progress_callback=progress_callback)
+        return save_audio(output_path, enhanced, out_sr)
