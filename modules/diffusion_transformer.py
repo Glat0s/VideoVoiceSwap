@@ -183,6 +183,95 @@ class DiT(torch.nn.Module):
 
     def setup_caches(self, max_batch_size, max_seq_length):
         self.transformer.setup_caches(max_batch_size, max_seq_length, use_kv_cache=False)
+
+    def strip_weight_norm(self):
+        """Remove weight_norm parametrizations once at load time for faster inference."""
+        for sub in self.modules():
+            try:
+                torch.nn.utils.remove_weight_norm(sub)
+            except ValueError:
+                pass
+
+    def prepare_static_cache(self, prompt_x, x_lens, style, cond, f0=None):
+        """Precompute step-invariant projections and masks once before the ODE diffusion loop."""
+        B, _, T = prompt_x.size()
+        cond_proj = self.cond_projection(cond)
+        if self.f0_condition and f0 is not None:
+            quantized_f0 = torch.bucketize(f0, self.f0_bins.to(f0.device))
+            cond_proj = cond_proj + self.f0_embedder(quantized_f0)
+
+        prompt_t = prompt_x.transpose(1, 2)
+        static_parts = [prompt_t, cond_proj]
+        if self.transformer_style_condition and not self.style_as_token:
+            static_parts.append(style[:, None, :].expand(B, T, -1))
+        static_cat = torch.cat(static_parts, dim=-1)
+
+        # Precompute the constant portion of cond_x_merge_linear([x_T, prompt_T, cond_proj, ...])
+        merge_w = self.cond_x_merge_linear.weight
+        merge_b = self.cond_x_merge_linear.bias
+        static_merge = torch.nn.functional.linear(
+            static_cat, merge_w[:, self.in_channels :], merge_b
+        )
+
+        style_tok = self.style_in(style).unsqueeze(1) if self.style_as_token else None
+        total_len = T + int(self.style_as_token) + int(self.time_as_token)
+        x_mask = (
+            sequence_mask(
+                x_lens + self.style_as_token + self.time_as_token, max_length=total_len
+            )
+            .to(prompt_x.device)
+            .unsqueeze(1)
+        )
+        all_full_len = (not self.is_causal) and bool(
+            torch.all((x_lens + self.style_as_token + self.time_as_token) == total_len)
+        )
+        x_mask_expanded = (
+            None
+            if (self.is_causal or all_full_len)
+            else x_mask[:, None, :].repeat(1, 1, total_len, 1)
+        )
+        return {
+            "static_merge": static_merge,
+            "style_tok": style_tok,
+            "x_mask": x_mask,
+            "x_mask_expanded": x_mask_expanded,
+        }
+
+    def forward_cached(self, x, t, cache):
+        """Fast zero-sync diffusion step using precomputed step-invariant cache (CUDA-Graph safe)."""
+        t1 = self.t_embedder(t)  # (N, D)
+        x_t = x.transpose(1, 2)
+        x_merge_w = self.cond_x_merge_linear.weight[:, : self.in_channels]
+        x_in = torch.nn.functional.linear(x_t, x_merge_w, None) + cache["static_merge"]
+
+        if self.style_as_token:
+            x_in = torch.cat([cache["style_tok"], x_in], dim=1)
+        if self.time_as_token:
+            x_in = torch.cat([t1.unsqueeze(1), x_in], dim=1)
+
+        x_res = self.transformer(
+            x_in,
+            None if self.time_as_token else t1.unsqueeze(1),
+            None,
+            cache["x_mask_expanded"],
+            is_causal=self.is_causal,
+        )
+        if self.time_as_token:
+            x_res = x_res[:, 1:]
+        if self.style_as_token:
+            x_res = x_res[:, 1:]
+        if self.long_skip_connection:
+            x_res = self.skip_linear(torch.cat([x_res, x_t], dim=-1))
+        if self.final_layer_type == "wavenet":
+            h = self.conv1(x_res).transpose(1, 2)
+            t2 = self.t_embedder2(t)
+            h = self.wavenet(h, cache["x_mask"], g=t2.unsqueeze(2)).transpose(
+                1, 2
+            ) + self.res_projection(x_res)
+            h = self.final_layer(h, t1).transpose(1, 2)
+            return self.conv2(h)
+        return self.final_mlp(x_res).transpose(1, 2)
+
     def forward(self, x, prompt_x, x_lens, t, style, cond, f0=None, mask_content=False):
         class_dropout = False
         if self.training and torch.rand(1) < self.class_dropout_prob:

@@ -168,12 +168,15 @@ class Transformer(nn.Module):
                 ) -> Tensor:
         assert self.freqs_cis is not None, "Caches must be initialized first"
         if mask is None and is_causal:  # causal model builds causal mask; non-causal uses fast unmasked FlashAttention
-            if not self.training and self.use_kv_cache:
+            if input_pos is None:
+                seqlen = x.size(1)
+                mask = self.causal_mask[None, None, :seqlen, :seqlen]
+            elif not self.training and self.use_kv_cache:
                 mask = self.causal_mask[None, None, input_pos]
             else:
                 mask = self.causal_mask[None, None, input_pos]
                 mask = mask[..., input_pos]
-        freqs_cis = self.freqs_cis[input_pos]
+        freqs_cis = self.freqs_cis[: x.size(1)] if input_pos is None else self.freqs_cis[input_pos]
         if context is not None:
             context_freqs_cis = self.freqs_cis[context_input_pos]
         else:
@@ -295,8 +298,10 @@ class Attention(nn.Module):
         if self.kv_cache is not None:
             k, v = self.kv_cache.update(input_pos, k, v)
 
-        k = k.repeat_interleave(self.n_head // self.n_local_heads, dim=1)
-        v = v.repeat_interleave(self.n_head // self.n_local_heads, dim=1)
+        if self.n_head != self.n_local_heads:
+            repeat_factor = self.n_head // self.n_local_heads
+            k = k.repeat_interleave(repeat_factor, dim=1)
+            v = v.repeat_interleave(repeat_factor, dim=1)
         y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.0)
 
         y = y.transpose(1, 2).contiguous().view(bsz, seqlen, self.head_dim * self.n_head)
@@ -326,6 +331,8 @@ class RMSNorm(nn.Module):
         return x * torch.rsqrt(torch.mean(x * x, dim=-1, keepdim=True) + self.eps)
 
     def forward(self, x: Tensor) -> Tensor:
+        if hasattr(F, "rms_norm"):
+            return F.rms_norm(x, (x.shape[-1],), self.weight, self.eps)
         output = self._norm(x.float()).type_as(x)
         return output * self.weight
 

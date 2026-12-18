@@ -283,6 +283,11 @@ class OnnxSessionWrapper:
                 model.to(was_device)
 
         register_tensorrt_dll_paths()
+        if hasattr(ort, "set_default_logger_severity"):
+            try:
+                ort.set_default_logger_severity(3)
+            except Exception:
+                pass
 
         available = ort.get_available_providers()
         providers: list[Any] = []
@@ -344,3 +349,28 @@ class OnnxSessionWrapper:
             {self.input_name: np.ascontiguousarray(x, dtype=np.float32)},
         )[0]
         return np.asarray(out, dtype=np.float32)
+
+    def run_torch(self, tensor: torch.Tensor) -> np.ndarray:
+        """Zero-copy GPU input binding via ORT IOBinding when running on CUDA/TensorRT EP."""
+        t = tensor.detach().contiguous().float()
+        if t.is_cuda and self.active_provider in (
+            "TensorrtExecutionProvider",
+            "CUDAExecutionProvider",
+        ):
+            try:
+                io_binding = self._session.io_binding()
+                io_binding.bind_input(
+                    name=self.input_name,
+                    device_type="cuda",
+                    device_id=t.device.index or 0,
+                    element_type=np.float32,
+                    shape=tuple(t.shape),
+                    buffer_ptr=int(t.data_ptr()),
+                )
+                io_binding.bind_output(self.output_name, "cpu")
+                torch.cuda.current_stream(t.device).synchronize()
+                self._session.run_with_iobinding(io_binding)
+                return np.asarray(io_binding.copy_outputs_to_cpu()[0], dtype=np.float32)
+            except Exception as exc:
+                logger.debug("ORT IOBinding fallback to numpy copy: %s", exc)
+        return self.run(t.cpu().numpy())

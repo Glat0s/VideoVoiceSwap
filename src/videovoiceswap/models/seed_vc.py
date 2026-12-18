@@ -28,8 +28,37 @@ from videovoiceswap.models.acceleration import (
     maybe_compile_module,
 )
 from videovoiceswap.models.manager import ProgressCallback, get_best_device
+from videovoiceswap.models.rt60 import select_active_speech_window
 
 logger = logging.getLogger(__name__)
+
+
+def _trim_silence(
+    audio: np.ndarray,
+    sr: int,
+    *,
+    top_db: float = 38.0,
+    pad_s: float = 0.08,
+) -> np.ndarray:
+    """Trim leading and trailing silence below `-top_db` relative to peak amplitude."""
+    if audio.size == 0:
+        return audio
+    peak = float(np.max(np.abs(audio)))
+    if peak <= 1e-6:
+        return audio
+    thresh = peak * (10.0 ** (-top_db / 20.0))
+    frame = max(1, int(0.02 * sr))
+    n_frames = audio.size // frame
+    if n_frames <= 1:
+        return audio
+    rms = np.sqrt(np.mean(audio[: n_frames * frame].reshape(n_frames, frame) ** 2, axis=1))
+    active = np.where(rms >= thresh)[0]
+    if active.size == 0:
+        return audio
+    pad = int(round(pad_s * sr))
+    start = max(0, int(active[0]) * frame - pad)
+    end = min(audio.size, int(active[-1] + 1) * frame + pad)
+    return audio[start:end]
 
 
 def _download_hf(
@@ -102,21 +131,32 @@ def extract_whisper_features(
     chunk_samples = 16000 * 30
     overlap_samples = 16000 * 5
     overlap_frames = overlap_samples // 320
-    features_list: list[torch.Tensor] = []
+    wav_np = audio_16k.squeeze(0).cpu().numpy()
 
+    # Slice into strictly <=30s overlapping windows so Whisper never truncates audio
+    chunk_specs: list[tuple[np.ndarray, int, bool]] = []
     cursor = 0
-    chunk_idx = 0
     while cursor < total_samples:
-        chunk_idx += 1
-        end = min(cursor + chunk_samples, total_samples)
-        feed_start = max(0, cursor - (overlap_samples if chunk_idx > 1 else 0))
-        chunk = audio_16k[:, feed_start:end]
-        if chunk.size(-1) < 1600:
-            cursor = end
-            continue
+        has_overlap = cursor > 0
+        feed_start = max(0, cursor - (overlap_samples if has_overlap else 0))
+        end = min(feed_start + chunk_samples, total_samples)
+        chunk_np = wav_np[feed_start:end]
+        if chunk_np.shape[0] >= 1600:
+            chunk_specs.append((chunk_np, chunk_np.shape[0], has_overlap))
+        if end >= total_samples:
+            break
+        cursor = end
 
+    if not chunk_specs:
+        return torch.empty((1, 0, d_model), device=device, dtype=torch.float32)
+
+    # Batch up to 8 x 30s Whisper windows in a single GPU forward pass
+    batch_size = 8
+    features_list: list[torch.Tensor] = []
+    for b_start in range(0, len(chunk_specs), batch_size):
+        batch = chunk_specs[b_start : b_start + batch_size]
         inputs = feature_extractor(
-            [chunk.squeeze(0).cpu().numpy()],
+            [c[0] for c in batch],
             return_tensors="pt",
             return_attention_mask=True,
             sampling_rate=16000,
@@ -131,16 +171,18 @@ def extract_whisper_features(
             output_hidden_states=False,
             return_dict=True,
         )
-        feats = out.last_hidden_state.to(torch.float32)[:, : chunk.size(-1) // 320 + 1]
-        if chunk_idx > 1:
-            feats = (
-                feats[:, overlap_frames:, :]
-                if feats.size(1) > overlap_frames
-                else torch.empty((1, 0, d_model), device=device, dtype=torch.float32)
-            )
-        if feats.size(1) > 0:
-            features_list.append(feats)
-        cursor = end
+        hidden = out.last_hidden_state.to(torch.float32)
+        for i, (_, n_samples, has_overlap) in enumerate(batch):
+            valid_frames = min(hidden.size(1), n_samples // 320 + 1)
+            feats = hidden[i : i + 1, :valid_frames, :]
+            if has_overlap:
+                feats = (
+                    feats[:, overlap_frames:, :]
+                    if feats.size(1) > overlap_frames
+                    else torch.empty((1, 0, d_model), device=device, dtype=torch.float32)
+                )
+            if feats.size(1) > 0:
+                features_list.append(feats)
 
     if not features_list:
         return torch.empty((1, 0, d_model), device=device, dtype=torch.float32)
@@ -155,6 +197,21 @@ class SeedVCRunner:
         self.device = device or get_best_device()
         self.bundle: dict[str, Any] | None = None
         self._target_cache: TargetSpeakerCache | None = None
+        self._resamplers: dict[tuple[int, int], torchaudio.transforms.Resample] = {}
+
+    def _resample_gpu(self, tensor: torch.Tensor, orig_sr: int, new_sr: int) -> torch.Tensor:
+        if orig_sr == new_sr:
+            return tensor
+        key = (orig_sr, new_sr)
+        resampler = self._resamplers.get(key)
+        if resampler is None:
+            resampler = torchaudio.transforms.Resample(
+                orig_freq=orig_sr,
+                new_freq=new_sr,
+                lowpass_filter_width=16,
+            ).to(self.device)
+            self._resamplers[key] = resampler
+        return resampler(tensor)
 
     @property
     def is_loaded(self) -> bool:
@@ -218,6 +275,8 @@ class SeedVCRunner:
         )
         for key in model:
             model[key].eval().to(self.device)
+        if hasattr(model.cfm.estimator, "strip_weight_norm"):
+            model.cfm.estimator.strip_weight_norm()
         # Allocate caches for batch_size=2 to support batched CFG in a single GPU pass
         model.cfm.estimator.setup_caches(max_batch_size=2, max_seq_length=8192)
         model.cfm.estimator = maybe_compile_module(model.cfm.estimator, perf, name="SeedVC-DiT")
@@ -321,6 +380,8 @@ class SeedVCRunner:
             )
             for key in model_f0:
                 model_f0[key].eval().to(self.device)
+            if hasattr(model_f0.cfm.estimator, "strip_weight_norm"):
+                model_f0.cfm.estimator.strip_weight_norm()
             model_f0.cfm.estimator.setup_caches(max_batch_size=2, max_seq_length=8192)
             model_f0.cfm.estimator = maybe_compile_module(
                 model_f0.cfm.estimator, perf, name="SeedVC-DiT-F0"
@@ -430,6 +491,7 @@ class SeedVCRunner:
                     pass
         self.bundle.clear()
         self.bundle = None
+        self._resamplers.clear()
 
     @torch.inference_mode()
     def prepare_target_speaker(self, target_path: str, f0_condition: bool) -> TargetSpeakerCache:
@@ -447,11 +509,22 @@ class SeedVCRunner:
         mel_fn = self.bundle["to_mel_f0"] if f0_condition else self.bundle["to_mel"]
 
         ref_np, _ = load_audio(target_path, target_sr=sr_vc, mono=True)
-        if ref_np.shape[0] > sr_vc * 25:
-            ref_np = ref_np[: sr_vc * 25]
+        ref_trimmed = _trim_silence(ref_np, sr_vc)
+        # Use up to 25s of trimmed clean speech for rich CAMPPlus speaker timbre embedding
+        ref_style_np = ref_trimmed[: sr_vc * 25] if ref_trimmed.shape[0] > sr_vc * 25 else ref_trimmed
+        # Select the best 12s active-speech window for the DiT acoustic prompt:
+        # leaves >=18s of source audio per 30s DiT context (up to 3x fewer chunks + cleaner seams!)
+        ref_prompt_np = select_active_speech_window(ref_style_np, sr_vc, target_duration_s=12.0)
 
-        ref_audio = torch.from_numpy(ref_np).unsqueeze(0).float().to(self.device)
-        ori_16k = torchaudio.functional.resample(ref_audio, sr_vc, 16000)
+        ref_style_tensor = torch.from_numpy(
+            np.ascontiguousarray(ref_style_np, dtype=np.float32)
+        ).unsqueeze(0).to(self.device)
+        style_16k = self._resample_gpu(ref_style_tensor, sr_vc, 16000)
+
+        ref_audio = torch.from_numpy(
+            np.ascontiguousarray(ref_prompt_np, dtype=np.float32)
+        ).unsqueeze(0).to(self.device)
+        ori_16k = self._resample_gpu(ref_audio, sr_vc, 16000)
 
         s_ori = extract_whisper_features(
             ori_16k,
@@ -463,7 +536,7 @@ class SeedVCRunner:
         target2_lengths = torch.LongTensor([mel2.size(2)]).to(mel2.device)
 
         feat2 = torchaudio.compliance.kaldi.fbank(
-            ori_16k, num_mel_bins=80, dither=0, sample_frequency=16000
+            style_16k, num_mel_bins=80, dither=0, sample_frequency=16000
         )
         feat2 = feat2 - feat2.mean(dim=0, keepdim=True)
         style2 = self.bundle["campplus_model"](feat2.unsqueeze(0))
@@ -514,13 +587,15 @@ class SeedVCRunner:
 
         target_cache = self.prepare_target_speaker(target_path, params.f0_condition)
 
-        source_tensor = torch.from_numpy(
-            np.ascontiguousarray(source_audio_np, dtype=np.float32)
-        ).unsqueeze(0).to(self.device)
+        source_tensor = (
+            torch.from_numpy(np.ascontiguousarray(source_audio_np, dtype=np.float32))
+            .unsqueeze(0)
+            .to(self.device)
+        )
         if source_sr != sr_vc:
-            source_tensor = torchaudio.functional.resample(source_tensor, source_sr, sr_vc)
+            source_tensor = self._resample_gpu(source_tensor, source_sr, sr_vc)
 
-        src_16k = torchaudio.functional.resample(source_tensor, sr_vc, 16000)
+        src_16k = self._resample_gpu(source_tensor, sr_vc, 16000)
         s_alt = extract_whisper_features(
             src_16k,
             self.bundle["whisper_model"],
@@ -554,10 +629,10 @@ class SeedVCRunner:
         )
 
         max_context = (sr_vc // hop_length) * 30
-        overlap_frames = 16
+        overlap_frames = 32
         overlap_wave = overlap_frames * hop_length
         max_source_window = max_context - target_cache.mel2.size(2)
-        if max_source_window <= 0:
+        if max_source_window <= overlap_frames:
             max_source_window = cond.size(1)
 
         total_frames = cond.size(1)
@@ -614,7 +689,7 @@ class SeedVCRunner:
                 vc_mel = vc_mel[:, :, target_cache.mel2.size(-1) :]
 
             if bigvgan_onnx is not None:
-                vc_wave = bigvgan_onnx.run(vc_mel.float().cpu().numpy())[0, 0]
+                vc_wave = bigvgan_onnx.run_torch(vc_mel.float())[0, 0]
             else:
                 # Run BigVGAN vocoder in FP32 (+TF32) for maximum fidelity and compatibility
                 # with both PyTorch Conv1d and fused anti-aliased CUDA kernels.
