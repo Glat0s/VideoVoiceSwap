@@ -22,8 +22,9 @@ from videovoiceswap.models.rt60 import measure_rt60_from_rir, select_active_spee
 logger = logging.getLogger(__name__)
 
 try:
-    import gdown
+    import gdown as _gdown
 
+    gdown: Any = _gdown
     GDOWN_AVAILABLE = True
 except ImportError:
     gdown = None
