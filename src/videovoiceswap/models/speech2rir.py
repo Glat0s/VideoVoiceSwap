@@ -239,7 +239,12 @@ class Speech2RIRRunner:
                 torch.randn(1, 1, win_samples),
                 self.config.onnx_cache_dir / f"speech2rir_{win_samples}.onnx",
                 use_tensorrt=perf.backend == InferenceBackend.ONNX_TENSORRT,
-                trt_cache_dir=self.config.onnx_cache_dir / "trt_cache",
+                trt_cache_dir=self.config.tensorrt_cache_dir,
+                trt_profile_shapes=(
+                    f"input:1x1x{win_samples}",
+                    f"input:{self.batch_size}x1x{win_samples}",
+                    f"input:{max(16, self.batch_size)}x1x{win_samples}",
+                ),
             )
 
         self.model = maybe_compile_module(model, perf, name="Speech2RIR")

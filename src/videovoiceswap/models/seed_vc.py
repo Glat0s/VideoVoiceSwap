@@ -237,14 +237,21 @@ class SeedVCRunner:
         bigvgan_22k = maybe_compile_module(bigvgan_22k, perf, name="BigVGAN-22k")
 
         bigvgan_22k_onnx: OnnxSessionWrapper | None = None
-        if perf.backend in (InferenceBackend.ONNX_CUDA, InferenceBackend.ONNX_TENSORRT):
+        if not f0_condition and perf.backend in (
+            InferenceBackend.ONNX_CUDA,
+            InferenceBackend.ONNX_TENSORRT,
+        ):
             bigvgan_22k_onnx = OnnxSessionWrapper.from_torch_model(
                 bigvgan_22k,
                 torch.randn(1, 80, 64),
                 self.config.onnx_cache_dir / "bigvgan_22k.onnx",
                 use_tensorrt=perf.backend == InferenceBackend.ONNX_TENSORRT,
-                trt_cache_dir=self.config.onnx_cache_dir / "trt_cache",
-                dynamic_axes={"input": {0: "batch", 2: "frames"}, "output": {0: "batch", 2: "samples"}},
+                trt_cache_dir=self.config.tensorrt_cache_dir,
+                trt_profile_shapes=("input:1x80x16", "input:1x80x1024", "input:1x80x3072"),
+                dynamic_axes={
+                    "input": {0: "batch", 2: "frames"},
+                    "output": {0: "batch", 2: "samples"},
+                },
             )
 
         if progress_callback:
@@ -347,8 +354,12 @@ class SeedVCRunner:
                     torch.randn(1, 128, 64),
                     self.config.onnx_cache_dir / "bigvgan_44k.onnx",
                     use_tensorrt=perf.backend == InferenceBackend.ONNX_TENSORRT,
-                    trt_cache_dir=self.config.onnx_cache_dir / "trt_cache",
-                    dynamic_axes={"input": {0: "batch", 2: "frames"}, "output": {0: "batch", 2: "samples"}},
+                    trt_cache_dir=self.config.tensorrt_cache_dir,
+                    trt_profile_shapes=("input:1x128x16", "input:1x128x1024", "input:1x128x3072"),
+                    dynamic_axes={
+                        "input": {0: "batch", 2: "frames"},
+                        "output": {0: "batch", 2: "samples"},
+                    },
                 )
 
         self.bundle = {

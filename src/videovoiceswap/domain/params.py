@@ -203,3 +203,39 @@ class PerformanceConfig:
             enable_bigvgan_cuda_kernel=bool(data.get("enable_bigvgan_cuda_kernel", False)),
             cpu_threads=max(1, int(data.get("cpu_threads", 4))),
         )
+
+
+@dataclass(slots=True)
+class AutomationConfig:
+    """User-configurable toggles for automatic background analysis and workflow behaviors."""
+
+    auto_estimate_rt60_on_load: bool = True
+    auto_mark_full_audio_on_load: bool = True
+    auto_clean_target_voice: bool = True
+    auto_detect_scenes_in_auto_pipeline: bool = True
+    auto_match_acoustics_in_auto_pipeline: bool = True
+    auto_reduce_source_echo: bool = True
+    auto_match_loudness: bool = True
+    auto_advance_tabs: bool = True
+    auto_unload_models: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AutomationConfig:
+        return cls(
+            auto_estimate_rt60_on_load=bool(data.get("auto_estimate_rt60_on_load", True)),
+            auto_mark_full_audio_on_load=bool(data.get("auto_mark_full_audio_on_load", True)),
+            auto_clean_target_voice=bool(data.get("auto_clean_target_voice", True)),
+            auto_detect_scenes_in_auto_pipeline=bool(
+                data.get("auto_detect_scenes_in_auto_pipeline", True)
+            ),
+            auto_match_acoustics_in_auto_pipeline=bool(
+                data.get("auto_match_acoustics_in_auto_pipeline", True)
+            ),
+            auto_reduce_source_echo=bool(data.get("auto_reduce_source_echo", True)),
+            auto_match_loudness=bool(data.get("auto_match_loudness", True)),
+            auto_advance_tabs=bool(data.get("auto_advance_tabs", True)),
+            auto_unload_models=bool(data.get("auto_unload_models", False)),
+        )

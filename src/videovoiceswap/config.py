@@ -11,7 +11,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from videovoiceswap.domain.params import PerformanceConfig
+from videovoiceswap.domain.params import AutomationConfig, PerformanceConfig
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +41,7 @@ class AppConfig:
     s2r_gdrive_id: str = "1CcF1c9i76-MVPJ-PGoBwvaVtOUBPD57y"
     s2r_config_filename: str = "config_speech2rir.yml"
     performance: PerformanceConfig = field(default_factory=PerformanceConfig)
+    automation: AutomationConfig = field(default_factory=AutomationConfig)
 
     def __post_init__(self) -> None:
         load_dotenv(self.app_root / ".env", override=False)
@@ -51,9 +52,11 @@ class AppConfig:
         self.hf_token = os.environ.get("HF_TOKEN", "").strip()
 
     def ensure_dirs(self) -> None:
-        """Ensure checkpoint and temporary working directories exist."""
+        """Ensure checkpoint, ONNX/TensorRT engine cache, and temp directories exist."""
         self.checkpoints_dir.mkdir(parents=True, exist_ok=True)
         self.s2r_dir.mkdir(parents=True, exist_ok=True)
+        self.onnx_cache_dir.mkdir(parents=True, exist_ok=True)
+        self.tensorrt_cache_dir.mkdir(parents=True, exist_ok=True)
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
         os.environ["HF_HOME"] = str(self.checkpoints_dir)
 
@@ -68,6 +71,11 @@ class AppConfig:
     @property
     def onnx_cache_dir(self) -> Path:
         return self.checkpoints_dir / "onnx"
+
+    @property
+    def tensorrt_cache_dir(self) -> Path:
+        """Permanent folder storing compiled TensorRT engines & timing caches across runs."""
+        return self.checkpoints_dir / "tensorrt_engines"
 
     def cleanup_tmp(self) -> None:
         """Remove the session temporary directory safely."""

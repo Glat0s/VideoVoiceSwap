@@ -42,6 +42,9 @@ dependencies = [
     "onnx>=1.17.0",
     "onnxscript>=0.2.0",
     "onnxruntime-gpu>=1.21.0; sys_platform != 'darwin'",
+    "tensorrt-cu13>=10.0,<11.0; sys_platform != 'darwin'",
+    "tensorrt-cu13-bindings>=10.0,<11.0; sys_platform != 'darwin'",
+    "tensorrt-cu13-libs>=10.0,<11.0; sys_platform != 'darwin'",
     "ninja>=1.11.1",
 ]
 
@@ -50,6 +53,9 @@ accel = [
     "onnx>=1.17.0",
     "onnxscript>=0.2.0",
     "onnxruntime-gpu>=1.21.0; sys_platform != 'darwin'",
+    "tensorrt-cu13>=10.0,<11.0; sys_platform != 'darwin'",
+    "tensorrt-cu13-bindings>=10.0,<11.0; sys_platform != 'darwin'",
+    "tensorrt-cu13-libs>=10.0,<11.0; sys_platform != 'darwin'",
     "ninja>=1.11.1",
 ]
 dev = [
@@ -74,16 +80,24 @@ environments = [
     "sys_platform == 'linux'",
 ]
 
-# uv PyTorch CUDA 13.2 wheel configuration
+# uv PyTorch CUDA 13.2 & NVIDIA TensorRT wheel configuration
 [[tool.uv.index]]
 name = "pytorch-cu132"
 url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[[tool.uv.index]]
+name = "nvidia"
+url = "https://pypi.nvidia.com"
 explicit = true
 
 [tool.uv.sources]
 torch = { index = "pytorch-cu132" }
 torchaudio = { index = "pytorch-cu132" }
 torchvision = { index = "pytorch-cu132" }
+tensorrt-cu13 = { index = "nvidia" }
+tensorrt-cu13-bindings = { index = "nvidia" }
+tensorrt-cu13-libs = { index = "nvidia" }
 
 [tool.ruff]
 target-version = "py312"

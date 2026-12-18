@@ -8,6 +8,7 @@ from videovoiceswap.domain.markers import (
     VoiceMarker,
 )
 from videovoiceswap.domain.params import (
+    AutomationConfig,
     DemucsParams,
     EnvironmentPreset,
     InferenceBackend,
@@ -19,6 +20,7 @@ from videovoiceswap.domain.params import (
 from videovoiceswap.domain.project import ProjectState
 
 __all__ = [
+    "AutomationConfig",
     "DemucsParams",
     "EnvironmentPreset",
     "InferenceBackend",
