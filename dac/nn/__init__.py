@@ -1,3 +1,7 @@
 from . import layers
-from . import loss
 from . import quantize
+
+try:
+    from . import loss
+except ImportError:
+    pass

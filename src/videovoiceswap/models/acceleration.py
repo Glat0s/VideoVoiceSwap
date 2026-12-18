@@ -211,13 +211,14 @@ class OnnxSessionWrapper:
 
         available = ort.get_available_providers()
         providers: list[Any] = []
-        if use_tensorrt and "TensorRTExecutionProvider" in available:
+        trt_ep = next((p for p in available if p.lower() == "tensorrtexecutionprovider"), None)
+        if use_tensorrt and trt_ep is not None:
             trt_opts: dict[str, Any] = {"trt_fp16_enable": True}
             if trt_cache_dir is not None:
                 trt_cache_dir.mkdir(parents=True, exist_ok=True)
                 trt_opts["trt_engine_cache_enable"] = True
                 trt_opts["trt_engine_cache_path"] = str(trt_cache_dir)
-            providers.append(("TensorRTExecutionProvider", trt_opts))
+            providers.append((trt_ep, trt_opts))
         if "CUDAExecutionProvider" in available:
             providers.append("CUDAExecutionProvider")
         providers.append("CPUExecutionProvider")

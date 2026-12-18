@@ -1,4 +1,7 @@
-from .base import CodecMixin
-from .base import DACFile
-from .dac import DAC
-from .discriminator import Discriminator
+try:
+    from .base import CodecMixin
+    from .base import DACFile
+    from .dac import DAC
+    from .discriminator import Discriminator
+except ImportError:
+    pass
