@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes.util
 import importlib.util
 import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,57 @@ import torch.nn as nn
 from videovoiceswap.domain.params import InferenceBackend, PerformanceConfig
 
 logger = logging.getLogger(__name__)
+_DLL_DIR_HANDLES: list[Any] = []
+_REGISTERED_TRT_DIRS: set[str] = set()
+
+
+def register_tensorrt_dll_paths() -> Path | None:
+    """Register `tensorrt_libs` DLL directory on PATH & Windows DLL loader so ORT finds nvinfer_10."""
+    spec = importlib.util.find_spec("tensorrt_libs")
+    if spec is None:
+        return None
+
+    candidate_dirs: list[Path] = []
+    if spec.origin:
+        candidate_dirs.append(Path(spec.origin).resolve().parent)
+    if spec.submodule_search_locations:
+        for loc in spec.submodule_search_locations:
+            candidate_dirs.append(Path(loc).resolve())
+
+    for trt_dir in candidate_dirs:
+        if not trt_dir.is_dir():
+            continue
+        dir_str = str(trt_dir)
+        if dir_str not in _REGISTERED_TRT_DIRS:
+            _REGISTERED_TRT_DIRS.add(dir_str)
+            cur_path = os.environ.get("PATH", "")
+            if dir_str.lower() not in cur_path.lower().split(os.pathsep):
+                os.environ["PATH"] = dir_str + (os.pathsep + cur_path if cur_path else "")
+            if hasattr(os, "add_dll_directory"):
+                try:
+                    _DLL_DIR_HANDLES.append(os.add_dll_directory(dir_str))
+                except OSError:
+                    pass
+        return trt_dir
+    return None
+
+
+def detect_tensorrt_version() -> str | None:
+    """Return installed TensorRT version string, or `'System DLL'` / `None`."""
+    register_tensorrt_dll_paths()
+    if importlib.util.find_spec("tensorrt") is not None:
+        try:
+            import tensorrt as trt
+
+            return str(getattr(trt, "__version__", "Installed"))
+        except Exception:
+            pass
+    if (
+        ctypes.util.find_library("nvinfer_10") is not None
+        or ctypes.util.find_library("nvinfer") is not None
+    ):
+        return "System DLL"
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +86,7 @@ class HardwareCapabilities:
     ort_providers: tuple[str, ...]
     vram_total_gb: float
     vram_used_gb: float
+    tensorrt_version: str | None = None
 
 
 def detect_hardware_capabilities() -> HardwareCapabilities:
@@ -63,6 +116,7 @@ def detect_hardware_capabilities() -> HardwareCapabilities:
     triton_ok = importlib.util.find_spec("triton") is not None
     ninja_ok = importlib.util.find_spec("ninja") is not None
     onnx_ok = importlib.util.find_spec("onnx") is not None
+    trt_version = detect_tensorrt_version()
 
     ort_providers: tuple[str, ...] = ()
     if importlib.util.find_spec("onnxruntime") is not None:
@@ -86,6 +140,7 @@ def detect_hardware_capabilities() -> HardwareCapabilities:
         ort_providers=ort_providers,
         vram_total_gb=vram_total,
         vram_used_gb=vram_used,
+        tensorrt_version=trt_version,
     )
 
 
@@ -160,10 +215,11 @@ def maybe_compile_module(
 
 
 def _is_tensorrt_runtime_available() -> bool:
-    """Return True if TensorRT native libraries (nvinfer) or Python packages are present."""
-    if (
-        importlib.util.find_spec("tensorrt") is not None
-        or importlib.util.find_spec("tensorrt_libs") is not None
+    """Return True if TensorRT native libraries (nvinfer_10) are loadable."""
+    trt_dir = register_tensorrt_dll_paths()
+    if trt_dir is not None and (
+        (trt_dir / "nvinfer_10.dll").exists()
+        or any(trt_dir.glob("libnvinfer.so*"))
     ):
         return True
     return (
@@ -190,6 +246,7 @@ class OnnxSessionWrapper:
         *,
         use_tensorrt: bool = False,
         trt_cache_dir: Path | None = None,
+        trt_profile_shapes: tuple[str, str, str] | None = None,
         dynamic_axes: dict[str, dict[int, str]] | None = None,
     ) -> OnnxSessionWrapper | None:
         """Export `model` to `onnx_path` if needed and create an ORT GPU session."""
@@ -225,22 +282,35 @@ class OnnxSessionWrapper:
             finally:
                 model.to(was_device)
 
-        if hasattr(ort, "preload_dlls"):
-            try:
-                ort.preload_dlls()
-            except Exception:
-                pass
+        register_tensorrt_dll_paths()
 
         available = ort.get_available_providers()
         providers: list[Any] = []
         trt_ep = next((p for p in available if p.lower() == "tensorrtexecutionprovider"), None)
         if use_tensorrt and trt_ep is not None:
             if _is_tensorrt_runtime_available():
-                trt_opts: dict[str, Any] = {"trt_fp16_enable": True}
+                trt_opts: dict[str, Any] = {
+                    "trt_fp16_enable": True,
+                    "trt_builder_optimization_level": 3,
+                }
                 if trt_cache_dir is not None:
-                    trt_cache_dir.mkdir(parents=True, exist_ok=True)
+                    model_engine_dir = trt_cache_dir / onnx_path.stem
+                    model_engine_dir.mkdir(parents=True, exist_ok=True)
                     trt_opts["trt_engine_cache_enable"] = True
-                    trt_opts["trt_engine_cache_path"] = str(trt_cache_dir)
+                    trt_opts["trt_engine_cache_path"] = str(model_engine_dir)
+                    trt_opts["trt_timing_cache_enable"] = True
+                    trt_opts["trt_timing_cache_path"] = str(trt_cache_dir)
+                    if not any(model_engine_dir.glob("*.engine")):
+                        logger.info(
+                            "Building permanent TensorRT FP16 engine for %s (one-time; cached in %s)...",
+                            onnx_path.name,
+                            model_engine_dir,
+                        )
+                if trt_profile_shapes is not None:
+                    min_s, opt_s, max_s = trt_profile_shapes
+                    trt_opts["trt_profile_min_shapes"] = min_s
+                    trt_opts["trt_profile_opt_shapes"] = opt_s
+                    trt_opts["trt_profile_max_shapes"] = max_s
                 providers.append((trt_ep, trt_opts))
             else:
                 logger.info(

@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from videovoiceswap.domain import (
+    AutomationConfig,
     DemucsParams,
     EnvironmentPreset,
     ProjectState,
@@ -68,3 +69,13 @@ def test_project_state_roundtrip_json(tmp_path: Path) -> None:
     assert len(loaded.voice_markers) == 1
     assert loaded.rir_markers[0].mode == RirMode.SIMULATED
     assert loaded.rir_markers[0].effects.highpass_enabled is True
+
+
+def test_automation_config_roundtrip() -> None:
+    cfg = AutomationConfig(
+        auto_estimate_rt60_on_load=False,
+        auto_mark_full_audio_on_load=False,
+        auto_unload_models=True,
+    )
+    restored = AutomationConfig.from_dict(cfg.to_dict())
+    assert restored == cfg

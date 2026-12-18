@@ -130,3 +130,50 @@ def test_performance_dialog_and_quality_preset_wiring(qtbot: Any) -> None:
     assert win.swap_tab.get_vc_params().f0_condition is True
     assert win.swap_tab.get_vc_params().diffusion_steps == 45
     win.close()
+
+
+def test_automation_preferences_and_rt60_disable(qtbot: Any, tmp_path: Any) -> None:
+    from videovoiceswap.config import AppConfig
+    from videovoiceswap.domain import AutomationConfig, PerformanceConfig
+    from videovoiceswap.ui.dialogs.performance_dialog import PerformanceDialog
+    from videovoiceswap.ui.main_window import MainWindow
+
+    auto = AutomationConfig(auto_estimate_rt60_on_load=False, auto_mark_full_audio_on_load=False)
+    trt_dir = tmp_path / "tensorrt_engines"
+    trt_dir.mkdir()
+    (trt_dir / "bigvgan_22k.engine").write_bytes(b"0" * 1024)
+    dlg = PerformanceDialog(PerformanceConfig(), auto, initial_tab=1, trt_cache_dir=trt_dir)
+    qtbot.addWidget(dlg)
+    assert dlg.tabs.currentIndex() == 1
+    assert "1 engine(s)" in dlg.trt_cache_label.text()
+    assert dlg.get_automation_config().auto_estimate_rt60_on_load is False
+    assert dlg.get_automation_config().auto_mark_full_audio_on_load is False
+
+    dlg._apply_auto_preset(False)
+    disabled = dlg.get_automation_config()
+    assert disabled.auto_clean_target_voice is False
+    assert disabled.auto_detect_scenes_in_auto_pipeline is False
+    assert disabled.auto_match_acoustics_in_auto_pipeline is False
+    assert disabled.auto_advance_tabs is False
+
+    cfg = AppConfig()
+    cfg.automation.auto_estimate_rt60_on_load = False
+    cfg.automation.auto_mark_full_audio_on_load = False
+    win = MainWindow(config=cfg)
+    qtbot.addWidget(win)
+    win.input_video_path = tmp_path / "clip.mp4"
+    env = compute_waveform_envelope(np.zeros(16000, dtype=np.float32), 16000)
+    win._on_source_audio_loaded(
+        {
+            "audio_path": tmp_path / "clip.wav",
+            "sr": 16000,
+            "duration_s": 1.0,
+            "fps": 30.0,
+            "envelope": env,
+            "estimated_rt60": None,
+            "rt60_skipped": True,
+        }
+    )
+    assert win.voice_markers == []
+    assert win.rir_tab.rt60_display_edit.text() == "Skipped"
+    win.close()

@@ -53,6 +53,8 @@ def run_one_click_auto_pipeline(
     scene_detect_params: SceneDetectParams,
     demucs_params: DemucsParams,
     auto_clean_target: bool = True,
+    auto_detect_scenes: bool = True,
+    auto_match_acoustics: bool = True,
     progress_callback: ProgressCallback | None = None,
     log_callback: LogCallback | None = None,
     cancel_event: threading.Event | None = None,
@@ -109,8 +111,12 @@ def run_one_click_auto_pipeline(
     _check_cancel()
     scene_cuts: list[float] = []
     rir_markers: list[RirMarker] = []
-    if environment != EnvironmentPreset.OUTSIDE and Speech2RIRRunner.is_available(config):
-        if SCENEDETECT_AVAILABLE and source_duration_s > 15.0:
+    if (
+        auto_match_acoustics
+        and environment != EnvironmentPreset.OUTSIDE
+        and Speech2RIRRunner.is_available(config)
+    ):
+        if auto_detect_scenes and SCENEDETECT_AVAILABLE and source_duration_s > 15.0:
             try:
                 _progress(56, "Auto 3/5: Detecting video scene cuts for per-scene acoustics...")
                 scene_cuts = detect_scene_cuts(input_video_path, scene_detect_params)

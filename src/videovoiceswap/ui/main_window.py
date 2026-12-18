@@ -40,7 +40,12 @@ from videovoiceswap.audio.io import (
 from videovoiceswap.audio.waveform import WaveformEnvelope, compute_waveform_envelope
 from videovoiceswap.config import AppConfig
 from videovoiceswap.domain.markers import RirMarker, RirMode, SimulatedRirParams, VoiceMarker
-from videovoiceswap.domain.params import EnvironmentPreset, PerformanceConfig, QualityPreset
+from videovoiceswap.domain.params import (
+    AutomationConfig,
+    EnvironmentPreset,
+    PerformanceConfig,
+    QualityPreset,
+)
 from videovoiceswap.domain.project import ProjectState
 from videovoiceswap.models.acceleration import (
     configure_torch_acceleration,
@@ -77,6 +82,8 @@ logger = logging.getLogger(__name__)
 def _extract_source_audio_task(
     video_path: Path,
     tmp_dir: Path,
+    *,
+    estimate_rt60: bool = True,
     progress_callback: Any = None,
 ) -> dict[str, Any]:
     if progress_callback:
@@ -91,13 +98,15 @@ def _extract_source_audio_task(
     extract_audio_from_video(video_path, out_wav)
 
     if progress_callback:
-        progress_callback(68, "Computing waveform envelope...")
+        progress_callback(70, "Computing waveform envelope...")
     audio, sr = load_audio(out_wav, mono=True)
     envelope = compute_waveform_envelope(audio, sr)
 
-    if progress_callback:
-        progress_callback(85, "Estimating source room RT60...")
-    est_rt60 = estimate_rt60_blind_file(str(out_wav))
+    est_rt60: float | None = None
+    if estimate_rt60:
+        if progress_callback:
+            progress_callback(85, "Estimating source room RT60...")
+        est_rt60 = estimate_rt60_blind_file(str(out_wav))
 
     if progress_callback:
         progress_callback(100, "Source audio ready.")
@@ -108,6 +117,7 @@ def _extract_source_audio_task(
         "fps": info.fps,
         "envelope": envelope,
         "estimated_rt60": est_rt60,
+        "rt60_skipped": not estimate_rt60,
     }
 
 
@@ -195,6 +205,9 @@ class MainWindow(QMainWindow):
         raw_perf = self.settings.value("performance_config", None)
         if isinstance(raw_perf, dict):
             self.config.performance = PerformanceConfig.from_dict(raw_perf)
+        raw_auto = self.settings.value("automation_config", None)
+        if isinstance(raw_auto, dict):
+            self.config.automation = AutomationConfig.from_dict(raw_auto)
 
     def _build_menu(self) -> None:
         file_menu = self.menuBar().addMenu("&File")
@@ -215,9 +228,14 @@ class MainWindow(QMainWindow):
 
         settings_menu = self.menuBar().addMenu("&Settings")
         perf_act = QAction("Performance & Hardware Acceleration...", self)
-        perf_act.triggered.connect(self.open_performance_dialog)
+        perf_act.triggered.connect(lambda: self.open_performance_dialog(initial_tab=0))
         settings_menu.addAction(perf_act)
 
+        auto_act = QAction("Automation & Workflow Preferences...", self)
+        auto_act.triggered.connect(lambda: self.open_performance_dialog(initial_tab=1))
+        settings_menu.addAction(auto_act)
+
+        settings_menu.addSeparator()
         vram_act = QAction("Free GPU VRAM", self)
         vram_act.triggered.connect(self.free_gpu_vram)
         settings_menu.addAction(vram_act)
@@ -345,7 +363,13 @@ class MainWindow(QMainWindow):
         self.setup_panel.openOutputDirRequested.connect(self.open_output_dir)
         self.setup_panel.qualityPresetChanged.connect(self._on_quality_preset_changed)
         self.setup_panel.autoProcessRequested.connect(self.run_one_click_auto)
-        self.setup_panel.openPerformanceDialogRequested.connect(self.open_performance_dialog)
+        self.setup_panel.openPerformanceDialogRequested.connect(
+            lambda: self.open_performance_dialog(initial_tab=0)
+        )
+        self.setup_panel.openAutomationDialogRequested.connect(
+            lambda: self.open_performance_dialog(initial_tab=1)
+        )
+        self.setup_panel.auto_clean_target_cb.toggled.connect(self._on_auto_clean_toggled)
 
         # Step 1: Swap Tab
         self.swap_tab.playRequested.connect(lambda: self.player.play_track("source"))
@@ -424,6 +448,19 @@ class MainWindow(QMainWindow):
                 self.output_dir_path = p
                 self.setup_panel.output_dir_edit.setText(str(p))
                 self.setup_panel.open_output_btn.setEnabled(True)
+        self._apply_automation_preferences_to_ui()
+
+    def _apply_automation_preferences_to_ui(self) -> None:
+        auto = self.config.automation
+        self.setup_panel.auto_clean_target_cb.blockSignals(True)
+        self.setup_panel.auto_clean_target_cb.setChecked(auto.auto_clean_target_voice)
+        self.setup_panel.auto_clean_target_cb.blockSignals(False)
+        self.swap_tab.reduce_echo_cb.setChecked(auto.auto_reduce_source_echo)
+        self.swap_tab.match_loudness_cb.setChecked(auto.auto_match_loudness)
+
+    def _on_auto_clean_toggled(self, checked: bool) -> None:
+        self.config.automation.auto_clean_target_voice = checked
+        self.settings.setValue("automation_config", self.config.automation.to_dict())
 
     def _refresh_workflow_badges(self) -> None:
         has_files = (
@@ -460,17 +497,27 @@ class MainWindow(QMainWindow):
             "• <b>Double-click</b> any marker in a list to jump & play it!",
         )
 
-    def open_performance_dialog(self) -> None:
-        dlg = PerformanceDialog(self.config.performance, parent=self)
+    def open_performance_dialog(self, initial_tab: int = 0) -> None:
+        dlg = PerformanceDialog(
+            self.config.performance,
+            self.config.automation,
+            initial_tab=initial_tab,
+            trt_cache_dir=self.config.tensorrt_cache_dir,
+            parent=self,
+        )
         dlg.clearVramRequested.connect(self.free_gpu_vram)
         if dlg.exec():
             self.config.performance = dlg.get_config()
+            self.config.automation = dlg.get_automation_config()
             configure_torch_acceleration(self.config.performance)
             self.settings.setValue("performance_config", self.config.performance.to_dict())
+            self.settings.setValue("automation_config", self.config.automation.to_dict())
+            self._apply_automation_preferences_to_ui()
             self._refresh_vram_badge()
             self.log_status(
-                f"Performance updated: {self.config.performance.backend.display_name} "
-                f"(Batched CFG={self.config.performance.enable_batched_cfg})"
+                f"Settings saved: {self.config.performance.backend.display_name} "
+                f"(Auto RT60={self.config.automation.auto_estimate_rt60_on_load}, "
+                f"Auto Mark={self.config.automation.auto_mark_full_audio_on_load})"
             )
 
     def free_gpu_vram(self) -> None:
@@ -561,6 +608,8 @@ class MainWindow(QMainWindow):
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100)
         self.progress_bar.setFormat(f"Done ({format_timecode(elapsed)})")
+        if self.config.automation.auto_unload_models:
+            self.model_manager.unload_all()
         self._set_busy(False)
         callback(result)
 
@@ -604,6 +653,7 @@ class MainWindow(QMainWindow):
             _extract_source_audio_task,
             self.input_video_path,
             self.config.tmp_dir,
+            estimate_rt60=self.config.automation.auto_estimate_rt60_on_load,
             on_success=self._on_source_audio_loaded,
         )
 
@@ -614,6 +664,7 @@ class MainWindow(QMainWindow):
         env: WaveformEnvelope = data["envelope"]
         fps = data.get("fps")
         est_rt60 = data.get("estimated_rt60")
+        rt60_skipped = bool(data.get("rt60_skipped", False))
 
         self.rir_tab.set_video_fps(fps)
         self.swap_tab.waveform.load_envelope(env)
@@ -625,14 +676,24 @@ class MainWindow(QMainWindow):
             f"{self.input_video_path.name}  ({format_timecode(self.source_audio_duration_s)} · {fps_txt})"
         )
 
-        # Auto-mark full audio by default so users can swap immediately without friction!
-        self.voice_markers = [
-            VoiceMarker(start_s=0.0, end_s=self.source_audio_duration_s, label="Full Audio (Auto)")
-        ]
+        # Auto-mark full audio only when enabled in Automation preferences
+        if self.config.automation.auto_mark_full_audio_on_load:
+            self.voice_markers = [
+                VoiceMarker(
+                    start_s=0.0, end_s=self.source_audio_duration_s, label="Full Audio (Auto)"
+                )
+            ]
+        else:
+            self.voice_markers = []
         self.swap_tab.refresh_markers(self.voice_markers)
 
         self.estimated_source_rt60 = est_rt60
-        self.rir_tab.rt60_display_edit.setText(f"{est_rt60:.3f}" if est_rt60 is not None else "N/A")
+        if est_rt60 is not None:
+            self.rir_tab.rt60_display_edit.setText(f"{est_rt60:.3f}")
+        elif rt60_skipped:
+            self.rir_tab.rt60_display_edit.setText("Skipped")
+        else:
+            self.rir_tab.rt60_display_edit.setText("N/A")
 
         # Reset downstream state cleanly
         self.diarization_results.clear()
@@ -653,9 +714,14 @@ class MainWindow(QMainWindow):
         self._refresh_workflow_badges()
 
         rt_str = f", RT60≈{est_rt60:.2f}s" if est_rt60 is not None else ""
+        mark_str = (
+            "Full audio auto-marked."
+            if self.config.automation.auto_mark_full_audio_on_load
+            else "Select regions or click 'Mark Full Audio'."
+        )
         self.log_status(
             f"Source ready ({format_timecode(self.source_audio_duration_s)} @ {self.source_audio_sr}Hz{rt_str}). "
-            "Full audio auto-marked."
+            f"{mark_str}"
         )
 
     def select_target_audio_file(self) -> None:
@@ -757,6 +823,8 @@ class MainWindow(QMainWindow):
             scene_detect_params=self.rir_tab.get_scene_detect_params(),
             demucs_params=self.final_mix_tab.get_demucs_params(),
             auto_clean_target=self.setup_panel.auto_clean_target_cb.isChecked(),
+            auto_detect_scenes=self.config.automation.auto_detect_scenes_in_auto_pipeline,
+            auto_match_acoustics=self.config.automation.auto_match_acoustics_in_auto_pipeline,
             on_success=self._on_auto_pipeline_done,
         )
 
@@ -778,7 +846,8 @@ class MainWindow(QMainWindow):
 
         self.last_exported_video_path = res.final_video_path
         self.output_path_edit.setText(str(res.final_video_path))
-        self.step_tabs.setCurrentIndex(2)
+        if self.config.automation.auto_advance_tabs:
+            self.step_tabs.setCurrentIndex(2)
         self._update_rir_controls_enabled()
         self._refresh_workflow_badges()
         self.log_status(f"One-Click Auto Export complete: {res.final_video_path}")
@@ -906,7 +975,8 @@ class MainWindow(QMainWindow):
         self.rir_tab.refresh_markers(self.rir_markers)
         self._update_rir_controls_enabled()
         self._refresh_workflow_badges()
-        self.step_tabs.setCurrentIndex(1)
+        if self.config.automation.auto_advance_tabs:
+            self.step_tabs.setCurrentIndex(1)
         self.log_status(f"Voice swap finished: {self.swapped_audio_path.name}")
 
     # --- Step 2: RT60, Scene Detection, Speech2RIR & Manual RIR ---
@@ -1099,7 +1169,8 @@ class MainWindow(QMainWindow):
         self.player.set_track_path("final_mix", result.preview_audio_path)
         self.final_mix_markers = result.active_markers
         self.final_mix_tab.set_markers(self.final_mix_markers)
-        self.step_tabs.setCurrentIndex(2)
+        if self.config.automation.auto_advance_tabs:
+            self.step_tabs.setCurrentIndex(2)
         self._refresh_workflow_badges()
         self.log_status("Final mix preview ready.")
 

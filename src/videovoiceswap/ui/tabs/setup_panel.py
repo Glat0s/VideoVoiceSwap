@@ -31,6 +31,7 @@ class SetupPanel(QWidget):
     qualityPresetChanged = Signal(QualityPreset)
     autoProcessRequested = Signal()
     openPerformanceDialogRequested = Signal()
+    openAutomationDialogRequested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -141,9 +142,15 @@ class SetupPanel(QWidget):
             "Configure hardware acceleration: PyTorch BF16/TF32/FlashAttention, torch.compile, "
             "ONNX Runtime (CUDA/TensorRT EP), BigVGAN CUDA kernel, and VRAM management."
         )
+        self.auto_prefs_btn = QPushButton("Auto Options...")
+        self.auto_prefs_btn.setToolTip(
+            "Enable or disable automatic behaviors (Auto RT60 on video load, auto full-audio marking, "
+            "auto echo/target cleanup, auto scene detection, auto tab switching, and VRAM auto-unload)."
+        )
         preset_row.addWidget(preset_lbl)
         preset_row.addWidget(self.quality_combo, 1)
         preset_row.addWidget(self.perf_btn)
+        preset_row.addWidget(self.auto_prefs_btn)
         express_layout.addLayout(preset_row)
 
         self.auto_clean_target_cb = QCheckBox("Auto-clean target voice noise before swapping")
@@ -204,6 +211,7 @@ class SetupPanel(QWidget):
         self.open_output_btn.clicked.connect(self.openOutputDirRequested)
         self.auto_process_btn.clicked.connect(self.autoProcessRequested)
         self.perf_btn.clicked.connect(self.openPerformanceDialogRequested)
+        self.auto_prefs_btn.clicked.connect(self.openAutomationDialogRequested)
         self.quality_combo.currentIndexChanged.connect(self._emit_quality_preset)
 
     def _emit_quality_preset(self) -> None:
