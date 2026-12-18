@@ -38,6 +38,7 @@ dependencies = [
     "yamlargparse>=1.31.1",
     "gdown>=5.2.0",
     "tqdm>=4.67.0",
+    "torchinfo>=1.8.0",
     "descript-audiotools>=0.7.2",
 ]
 
