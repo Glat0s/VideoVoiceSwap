@@ -16,6 +16,13 @@ import torchaudio
 import yaml
 
 from videovoiceswap.config import AppConfig
+from videovoiceswap.models.acceleration import (
+    InferenceBackend,
+    OnnxSessionWrapper,
+    configure_torch_acceleration,
+    get_autocast_dtype,
+    maybe_compile_module,
+)
 from videovoiceswap.models.manager import LogCallback, ProgressCallback, get_best_device
 from videovoiceswap.models.rt60 import measure_rt60_from_rir, select_active_speech_window
 
@@ -167,7 +174,8 @@ class Speech2RIRRunner:
         self.device = device or get_best_device()
         self.window_s = window_s
         self.batch_size = max(1, batch_size)
-        self.model: Speech2RIRInference | None = None
+        self.model: nn.Module | None = None
+        self._onnx: OnnxSessionWrapper | None = None
         self.target_sr: int = 16000
         self._resamplers: dict[int, torchaudio.transforms.Resample] = {}
 
@@ -202,12 +210,15 @@ class Speech2RIRRunner:
             if progress_callback:
                 progress_callback(15, "Downloading Speech2RIR checkpoint...")
             ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-            gdown.download(id=self.config.s2r_gdrive_id, output=str(ckpt_path), quiet=False)
+            gdown.download(id=self.config.s2r_gdrive_id, output=str(ckpt_path), quiet=True)
             if not ckpt_path.exists():
                 raise RuntimeError("Speech2RIR checkpoint download failed.")
 
         if progress_callback:
             progress_callback(50, "Loading Speech2RIR model weights...")
+
+        perf = self.config.performance
+        configure_torch_acceleration(perf)
 
         with self.config.s2r_config_path.open("r", encoding="utf-8") as fh:
             exp_cfg = yaml.safe_load(fh)
@@ -219,7 +230,19 @@ class Speech2RIRRunner:
         gen_state = ckpt["model"]["generator"] if "model" in ckpt else ckpt
         model.load_from_full_checkpoint(gen_state)
         model.eval().to(self.device)
-        self.model = model
+
+        self._onnx = None
+        if perf.backend in (InferenceBackend.ONNX_CUDA, InferenceBackend.ONNX_TENSORRT):
+            win_samples = int(round(self.window_s * self.target_sr))
+            self._onnx = OnnxSessionWrapper.from_torch_model(
+                model,
+                torch.randn(1, 1, win_samples),
+                self.config.onnx_cache_dir / f"speech2rir_{win_samples}.onnx",
+                use_tensorrt=perf.backend == InferenceBackend.ONNX_TENSORRT,
+                trt_cache_dir=self.config.onnx_cache_dir / "trt_cache",
+            )
+
+        self.model = maybe_compile_module(model, perf, name="Speech2RIR")
 
         if progress_callback:
             progress_callback(100, "Speech2RIR model loaded.")
@@ -233,6 +256,7 @@ class Speech2RIRRunner:
             except Exception:
                 pass
             self.model = None
+        self._onnx = None
         self._resamplers.clear()
 
     def _get_resampler(self, orig_sr: int) -> torchaudio.transforms.Resample:
@@ -274,18 +298,21 @@ class Speech2RIRRunner:
             prepared.append(t)
 
         results: list[EstimatedRirResult] = []
+        perf = self.config.performance
         use_amp = self.device.type == "cuda"
-        amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+        amp_dtype = get_autocast_dtype(self.device, perf)
 
         total = len(prepared)
         for start_idx in range(0, total, self.batch_size):
             batch_tensors = prepared[start_idx : start_idx + self.batch_size]
             batch = torch.stack(batch_tensors, dim=0).unsqueeze(1)  # (B, 1, T)
 
-            with torch.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=use_amp):
-                pred = self.model(batch)
-
-            pred_np = pred.float().cpu().numpy()
+            if self._onnx is not None:
+                pred_np = self._onnx.run(batch.float().cpu().numpy())
+            else:
+                with torch.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=use_amp):
+                    pred = self.model(batch)
+                pred_np = pred.float().cpu().numpy()
             for item in pred_np:
                 rir = postprocess_rir(item, self.target_sr)
                 rt60 = measure_rt60_from_rir(rir, self.target_sr)

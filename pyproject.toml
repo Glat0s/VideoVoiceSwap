@@ -43,6 +43,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+accel = [
+    "onnx>=1.17.0",
+    "onnxruntime-gpu>=1.21.0",
+    "ninja>=1.11.1",
+]
 dev = [
     "pytest>=8.3.0",
     "pytest-cov>=6.0.0",

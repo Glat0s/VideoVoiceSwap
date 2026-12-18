@@ -9,7 +9,6 @@ from scipy.io.wavfile import read
 import scipy
 import librosa
 import wave
-from pydub import AudioSegment
 
 MAX_WAV_VALUE = 32768.0
 
@@ -70,6 +69,7 @@ def read_audio_segment(file_path, start_ms, end_ms):
     """
     #start_time = time.time()
     try:
+        from pydub import AudioSegment
         # Load the audio file
         audio = AudioSegment.from_wav(file_path)
         # Extract the segment

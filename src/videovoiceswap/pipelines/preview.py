@@ -1,15 +1,20 @@
-"""Full-track and per-segment RIR/FX preview rendering pipelines."""
+"""Full-track and per-segment RIR/FX preview rendering pipelines (multi-core Pedalboard)."""
 
 from __future__ import annotations
 
 import threading
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-from videovoiceswap.audio.effects import apply_segment_effects, convolve_with_rir
+from videovoiceswap.audio.effects import (
+    apply_master_limiter,
+    apply_segment_effects,
+    convolve_with_rir,
+)
 from videovoiceswap.audio.io import load_audio, save_audio
 from videovoiceswap.audio.stitching import stitch_segments_into_base
 from videovoiceswap.audio.waveform import WaveformEnvelope, compute_waveform_envelope
@@ -40,7 +45,7 @@ def run_full_preview_pipeline(
     progress_callback: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
 ) -> PreviewResult:
-    """Render full-track preview with either Global Speech2RIR or all per-segment RIR/FX."""
+    """Render full-track preview with either Global Speech2RIR or parallel per-segment RIR/FX."""
 
     def _progress(val: int, desc: str) -> None:
         if progress_callback:
@@ -71,23 +76,44 @@ def run_full_preview_pipeline(
         ]
     elif rir_markers:
         total = len(rir_markers)
-        replacements: list[tuple[float, float, np.ndarray]] = []
-        for idx, marker in enumerate(rir_markers):
-            if cancel_event and cancel_event.is_set():
-                raise InterruptedError("Preview generation cancelled.")
-            _progress(15 + int(70 * idx / total), f"Previewing RIR segment {idx + 1}/{total}...")
+        tasks: list[tuple[RirMarker, np.ndarray]] = []
+        for marker in rir_markers:
             s_idx = max(0, int(round(marker.start_s * sr)))
             e_idx = min(base_audio.shape[0], int(round(marker.end_s * sr)))
             seg = base_audio[s_idx:e_idx]
-            if seg.size == 0:
-                continue
-            processed = apply_segment_effects(seg, sr, marker)
-            replacements.append((marker.start_s, marker.end_s, processed))
+            if seg.size > 0:
+                tasks.append((marker, seg))
+
+        def _render_one(item: tuple[RirMarker, np.ndarray]) -> tuple[float, float, np.ndarray]:
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("Preview generation cancelled.")
+            m, seg = item
+            return (m.start_s, m.end_s, apply_segment_effects(seg, sr, m))
+
+        workers = max(1, min(config.performance.cpu_threads, len(tasks)))
+        replacements: list[tuple[float, float, np.ndarray]] = []
+        if workers > 1 and len(tasks) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for idx, res in enumerate(pool.map(_render_one, tasks)):
+                    replacements.append(res)
+                    _progress(
+                        15 + int(70 * (idx + 1) / max(1, total)),
+                        f"Previewing RIR segment {idx + 1}/{total}...",
+                    )
+        else:
+            for idx, task in enumerate(tasks):
+                replacements.append(_render_one(task))
+                _progress(
+                    15 + int(70 * (idx + 1) / max(1, total)),
+                    f"Previewing RIR segment {idx + 1}/{total}...",
+                )
+
         rendered = stitch_segments_into_base(base_audio, sr, replacements, crossfade_ms=15.0)
         active_markers = list(rir_markers)
     else:
         rendered = base_audio
 
+    rendered = apply_master_limiter(rendered, sr, ceiling_db=-1.0)
     out_path = config.tmp_dir / "final_mix_preview.wav"
     save_audio(out_path, rendered, sr)
     _progress(92, "Computing preview waveform...")
@@ -117,6 +143,6 @@ def render_segment_preview(
         offset_s=marker.start_s,
         duration_s=marker.duration_s,
     )
-    processed = apply_segment_effects(seg_audio, sr, marker)
+    processed = apply_master_limiter(apply_segment_effects(seg_audio, sr, marker), sr)
     out_path = config.tmp_dir / f"preview_segment_{segment_index}.wav"
     return save_audio(out_path, processed, sr)

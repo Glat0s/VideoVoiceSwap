@@ -56,8 +56,12 @@ def separate_background_track(
 
         if progress_callback:
             progress_callback(45, "Demucs: Separating background stems...")
-        with torch.inference_mode():
-            sources = apply_model(model, wav_norm, split=True)[0]  # (num_sources, C, T)
+        use_amp = device.type == "cuda"
+        amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+        with torch.inference_mode(), torch.autocast(
+            device_type=device.type, dtype=amp_dtype, enabled=use_amp
+        ):
+            sources = apply_model(model, wav_norm, split=True, progress=False)[0].float()  # (num_sources, C, T)
 
         bg = torch.zeros_like(sources[0])
         for idx, name in enumerate(model.sources):

@@ -1,4 +1,4 @@
-"""Main application window coordinating modular tabs, pipelines, playback, and state."""
+"""Main application window coordinating studio UI tabs, one-click auto pipeline, and hardware."""
 
 from __future__ import annotations
 
@@ -7,11 +7,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QSettings
-from PySide6.QtGui import QAction, QCloseEvent, QKeySequence, QShortcut
+from PySide6.QtCore import QSettings, QTimer, QUrl
+from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QFileDialog,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -34,14 +33,23 @@ from videovoiceswap.audio.io import (
 from videovoiceswap.audio.waveform import WaveformEnvelope, compute_waveform_envelope
 from videovoiceswap.config import AppConfig
 from videovoiceswap.domain.markers import RirMarker, RirMode, SimulatedRirParams, VoiceMarker
-from videovoiceswap.domain.params import EnvironmentPreset
+from videovoiceswap.domain.params import EnvironmentPreset, PerformanceConfig, QualityPreset
 from videovoiceswap.domain.project import ProjectState
+from videovoiceswap.models.acceleration import (
+    configure_torch_acceleration,
+    detect_hardware_capabilities,
+    get_vram_usage_gb,
+)
 from videovoiceswap.models.clearvoice import ClearVoiceRunner
 from videovoiceswap.models.diarization import PYANNOTE_AVAILABLE, run_speaker_diarization
 from videovoiceswap.models.manager import ModelManager
 from videovoiceswap.models.rt60 import estimate_rt60_blind_file
 from videovoiceswap.models.scenedetect import SCENEDETECT_AVAILABLE, detect_scene_cuts
 from videovoiceswap.models.speech2rir import Speech2RIRRunner
+from videovoiceswap.pipelines.auto_pipeline import (
+    AutoPipelineResult,
+    run_one_click_auto_pipeline,
+)
 from videovoiceswap.pipelines.auto_rir import run_auto_rir_pipeline, run_global_s2r_pipeline
 from videovoiceswap.pipelines.export import run_final_export_pipeline
 from videovoiceswap.pipelines.preview import (
@@ -51,7 +59,9 @@ from videovoiceswap.pipelines.preview import (
 )
 from videovoiceswap.pipelines.voice_swap import VoiceSwapResult, run_voice_swap_pipeline
 from videovoiceswap.ui.audio_player import AudioPlayerController
+from videovoiceswap.ui.dialogs.performance_dialog import PerformanceDialog
 from videovoiceswap.ui.tabs import FinalMixTab, RirTab, SetupPanel, SwapTab
+from videovoiceswap.ui.theme import DARK_STUDIO_QSS, format_timecode
 from videovoiceswap.ui.worker import TaskWorker
 
 logger = logging.getLogger(__name__)
@@ -74,9 +84,14 @@ def _extract_source_audio_task(
     extract_audio_from_video(video_path, out_wav)
 
     if progress_callback:
-        progress_callback(70, "Computing waveform envelope...")
+        progress_callback(68, "Computing waveform envelope...")
     audio, sr = load_audio(out_wav, mono=True)
     envelope = compute_waveform_envelope(audio, sr)
+
+    if progress_callback:
+        progress_callback(85, "Estimating source room RT60...")
+    est_rt60 = estimate_rt60_blind_file(str(out_wav))
+
     if progress_callback:
         progress_callback(100, "Source audio ready.")
     return {
@@ -85,6 +100,7 @@ def _extract_source_audio_task(
         "duration_s": envelope.duration_s,
         "fps": info.fps,
         "envelope": envelope,
+        "estimated_rt60": est_rt60,
     }
 
 
@@ -102,7 +118,7 @@ def _clean_target_audio_task(
 
 
 class MainWindow(QMainWindow):
-    """Thin PySide6 main window orchestrating modular tabs and background pipelines."""
+    """Production PySide6 studio window coordinating modular tabs, automation, and GPU."""
 
     def __init__(self, config: AppConfig | None = None) -> None:
         super().__init__()
@@ -111,8 +127,9 @@ class MainWindow(QMainWindow):
         self.model_manager = ModelManager(self.config)
         self.settings = QSettings("VideoVoiceSwap", "VideoVoiceSwap")
 
-        self.setWindowTitle("VideoVoiceSwap v0.2")
-        self.resize(1520, 920)
+        self.setWindowTitle("VideoVoiceSwap Studio v0.3")
+        self.resize(1540, 940)
+        self.setStyleSheet(DARK_STUDIO_QSS)
 
         # Session state
         self.input_video_path: Path | None = None
@@ -122,6 +139,8 @@ class MainWindow(QMainWindow):
         self.source_audio_sr: int = 0
         self.source_audio_duration_s: float = 0.0
         self.swapped_audio_path: Path | None = None
+        self.final_preview_audio_path: Path | None = None
+        self.last_exported_video_path: Path | None = None
         self.estimated_global_rir_path: Path | None = None
         self.estimated_source_rt60: float | None = None
         self.diarization_results: dict[str, list[tuple[float, float]]] = {}
@@ -134,13 +153,25 @@ class MainWindow(QMainWindow):
         self._clearvoice_available = ClearVoiceRunner.is_available(self.config)
         self._worker: TaskWorker | None = None
         self._retired_workers: list[TaskWorker] = []
+        self._task_start_ts: float = 0.0
+        self._last_progress_desc: str = ""
+
+        self._restore_preferences_early()
+        configure_torch_acceleration(self.config.performance)
 
         self._build_menu()
         self._build_ui()
         self._setup_playback()
         self._connect_signals()
         self._setup_shortcuts()
-        self._restore_preferences()
+        self._setup_timers()
+        self._restore_preferences_ui()
+        self._refresh_workflow_badges()
+
+    def _restore_preferences_early(self) -> None:
+        raw_perf = self.settings.value("performance_config", None)
+        if isinstance(raw_perf, dict):
+            self.config.performance = PerformanceConfig.from_dict(raw_perf)
 
     def _build_menu(self) -> None:
         file_menu = self.menuBar().addMenu("&File")
@@ -159,16 +190,36 @@ class MainWindow(QMainWindow):
         quit_act.triggered.connect(self.close)
         file_menu.addAction(quit_act)
 
+        settings_menu = self.menuBar().addMenu("&Settings")
+        perf_act = QAction("Performance & Hardware Acceleration...", self)
+        perf_act.triggered.connect(self.open_performance_dialog)
+        settings_menu.addAction(perf_act)
+
+        vram_act = QAction("Free GPU VRAM", self)
+        vram_act.triggered.connect(self.free_gpu_vram)
+        settings_menu.addAction(vram_act)
+
+        help_menu = self.menuBar().addMenu("&Help")
+        shortcuts_act = QAction("Keyboard Shortcuts & Tips", self)
+        shortcuts_act.triggered.connect(self._show_shortcuts_dialog)
+        help_menu.addAction(shortcuts_act)
+
     def _build_ui(self) -> None:
         central = QWidget(self)
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
+        layout.setContentsMargins(10, 8, 10, 6)
+        layout.setSpacing(8)
 
-        self.setup_panel = SetupPanel(initial_hf_token=self.config.hf_token, parent=self)
+        self.setup_panel = SetupPanel(parent=self)
         layout.addWidget(self.setup_panel)
 
         self.step_tabs = QTabWidget()
-        self.swap_tab = SwapTab(pyannote_available=PYANNOTE_AVAILABLE, parent=self)
+        self.swap_tab = SwapTab(
+            pyannote_available=PYANNOTE_AVAILABLE,
+            initial_hf_token=self.config.hf_token,
+            parent=self,
+        )
         self.rir_tab = RirTab(
             s2r_available=self._s2r_available,
             scenedetect_available=SCENEDETECT_AVAILABLE,
@@ -177,39 +228,52 @@ class MainWindow(QMainWindow):
         self.final_mix_tab = FinalMixTab(parent=self)
 
         self.step_tabs.addTab(self.swap_tab, "1. Source & Voice Swap")
-        self.step_tabs.addTab(self.rir_tab, "2. Acoustics / RIR")
+        self.step_tabs.addTab(self.rir_tab, "2. Room Acoustics / RIR")
         self.step_tabs.addTab(self.final_mix_tab, "3. Final Mix & Export")
         layout.addWidget(self.step_tabs, 1)
 
-        # Bottom status, progress, cancel & output path
-        status_group = QGroupBox("Status & Progress")
-        status_layout = QVBoxLayout(status_group)
+        # Compact Bottom Activity Bar + Collapsible Log Drawer
+        bottom_bar = QHBoxLayout()
+        bottom_bar.setSpacing(8)
 
-        prog_row = QHBoxLayout()
         self.progress_bar = QProgressBar()
+        self.progress_bar.setFormat("Idle")
+        self.progress_bar.setValue(0)
+        bottom_bar.addWidget(self.progress_bar, 2)
+
         self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.setProperty("variant", "danger")
         self.cancel_btn.setEnabled(False)
-        self.cancel_btn.setStyleSheet(
-            "QPushButton:enabled { background-color: #C62828; color: white; }"
-        )
-        prog_row.addWidget(self.progress_bar, 1)
-        prog_row.addWidget(self.cancel_btn)
-        status_layout.addLayout(prog_row)
+        self.cancel_btn.setToolTip("Stop the currently running background task safely.")
+        bottom_bar.addWidget(self.cancel_btn)
+
+        self.output_path_edit = QLineEdit()
+        self.output_path_edit.setReadOnly(True)
+        self.output_path_edit.setPlaceholderText("Latest output path will appear here...")
+        self.output_path_edit.setToolTip("Path to the most recently generated audio or MP4 file.")
+        bottom_bar.addWidget(self.output_path_edit, 2)
+
+        self.toggle_log_btn = QPushButton("Show Log")
+        self.toggle_log_btn.setCheckable(True)
+        self.toggle_log_btn.setToolTip("Expand or collapse the detailed processing activity log.")
+        bottom_bar.addWidget(self.toggle_log_btn)
+        layout.addLayout(bottom_bar)
 
         self.log_box = QTextEdit()
         self.log_box.setReadOnly(True)
-        self.log_box.setFixedHeight(88)
-        status_layout.addWidget(self.log_box)
+        self.log_box.setFixedHeight(110)
+        self.log_box.setVisible(False)
+        layout.addWidget(self.log_box)
 
-        out_row = QHBoxLayout()
-        out_row.addWidget(QLabel("Latest Output:"))
-        self.output_path_edit = QLineEdit()
-        self.output_path_edit.setReadOnly(True)
-        self.output_path_edit.setPlaceholderText("Processed outputs will appear here.")
-        out_row.addWidget(self.output_path_edit, 1)
-        status_layout.addLayout(out_row)
-
-        layout.addWidget(status_group)
+        # Permanent GPU & VRAM Badge in Status Bar
+        caps = detect_hardware_capabilities()
+        self._gpu_label_prefix = (
+            f"{caps.gpu_name} · CUDA {caps.cuda_version}" if caps.cuda_available else "CPU Mode"
+        )
+        self.hw_badge = QLabel(self._gpu_label_prefix)
+        self.hw_badge.setProperty("role", "badge")
+        self.hw_badge.setToolTip("Active compute device and live GPU VRAM consumption.")
+        self.statusBar().addPermanentWidget(self.hw_badge)
 
     def _setup_playback(self) -> None:
         self.player = AudioPlayerController(self)
@@ -218,14 +282,47 @@ class MainWindow(QMainWindow):
         self.player.register_track("final_mix", self.final_mix_tab.waveform)
         self.player.statusMessage.connect(self.log_status)
 
+    def _setup_timers(self) -> None:
+        self._elapsed_timer = QTimer(self)
+        self._elapsed_timer.setInterval(500)
+        self._elapsed_timer.timeout.connect(self._tick_elapsed)
+
+        self._vram_timer = QTimer(self)
+        self._vram_timer.setInterval(4000)
+        self._vram_timer.timeout.connect(self._refresh_vram_badge)
+        self._vram_timer.start()
+        self._refresh_vram_badge()
+
+    def _refresh_vram_badge(self) -> None:
+        vram = get_vram_usage_gb()
+        backend = self.config.performance.backend.value.replace("_", " ").upper()
+        if vram is not None:
+            used, total = vram
+            self.hw_badge.setText(
+                f"{self._gpu_label_prefix} · {backend} · VRAM {used:.1f}/{total:.0f} GB"
+            )
+        else:
+            self.hw_badge.setText(f"CPU Mode · {backend}")
+
+    def _tick_elapsed(self) -> None:
+        if self._worker is None or not self._worker.isRunning():
+            return
+        elapsed = time.monotonic() - self._task_start_ts
+        val = self.progress_bar.value()
+        pct = f"{val}% · " if self.progress_bar.maximum() > 0 else ""
+        self.progress_bar.setFormat(f"{self._last_progress_desc} ({pct}{format_timecode(elapsed)})")
+
     def _connect_signals(self) -> None:
         # Setup panel
         self.setup_panel.selectVideoRequested.connect(self.select_video_file)
         self.setup_panel.selectTargetAudioRequested.connect(self.select_target_audio_file)
+        self.setup_panel.playTargetAudioRequested.connect(self.play_target_audio)
         self.setup_panel.cleanTargetAudioRequested.connect(self.run_clean_target_audio)
         self.setup_panel.selectOutputDirRequested.connect(self.select_output_dir)
-        self.setup_panel.calculateRt60Requested.connect(self.run_rt60_estimation)
-        self.setup_panel.environmentChanged.connect(self._on_environment_changed)
+        self.setup_panel.openOutputDirRequested.connect(self.open_output_dir)
+        self.setup_panel.qualityPresetChanged.connect(self._on_quality_preset_changed)
+        self.setup_panel.autoProcessRequested.connect(self.run_one_click_auto)
+        self.setup_panel.openPerformanceDialogRequested.connect(self.open_performance_dialog)
 
         # Step 1: Swap Tab
         self.swap_tab.playRequested.connect(lambda: self.player.play_track("source"))
@@ -236,6 +333,7 @@ class MainWindow(QMainWindow):
         self.swap_tab.markFullAudioRequested.connect(self.mark_full_source_audio)
         self.swap_tab.removeMarkersRequested.connect(self.remove_source_markers)
         self.swap_tab.clearMarkersRequested.connect(self.clear_source_markers)
+        self.swap_tab.markerDoubleClicked.connect(self._jump_to_voice_marker)
         self.swap_tab.detectSpeakersRequested.connect(self.run_speaker_diarization)
         self.swap_tab.applySpeakerRequested.connect(self.apply_speaker_markers)
         self.swap_tab.swapVoiceRequested.connect(self.run_voice_swap)
@@ -246,12 +344,15 @@ class MainWindow(QMainWindow):
         self.rir_tab.stopRequested.connect(self.player.stop)
         self.rir_tab.abSourceRequested.connect(lambda: self.player.switch_ab("source"))
         self.rir_tab.seekRequested.connect(lambda t: self.player.seek("swapped", t))
+        self.rir_tab.environmentChanged.connect(self._on_environment_changed)
+        self.rir_tab.calculateRt60Requested.connect(self.run_rt60_estimation)
         self.rir_tab.globalS2rToggled.connect(self._on_global_s2r_toggled)
         self.rir_tab.detectSceneCutsRequested.connect(self.run_scene_detection)
         self.rir_tab.autoGenerateRirRequested.connect(self.run_auto_rir)
         self.rir_tab.addManualRirMarkerRequested.connect(self.add_manual_rir_marker)
         self.rir_tab.removeRirMarkersRequested.connect(self.remove_rir_markers)
         self.rir_tab.clearRirMarkersRequested.connect(self.clear_rir_markers)
+        self.rir_tab.markerDoubleClicked.connect(self._jump_to_rir_marker)
         self.rir_tab.generatePreviewRequested.connect(self.run_full_preview)
 
         # Step 3: Final Mix Tab
@@ -265,13 +366,16 @@ class MainWindow(QMainWindow):
         self.final_mix_tab.finalExportRequested.connect(self.run_final_export)
 
         self.cancel_btn.clicked.connect(self.cancel_active_task)
+        self.toggle_log_btn.toggled.connect(self._toggle_log_drawer)
+
+    def _toggle_log_drawer(self, checked: bool) -> None:
+        self.log_box.setVisible(checked)
+        self.toggle_log_btn.setText("Hide Log" if checked else "Show Log")
 
     def _setup_shortcuts(self) -> None:
-        play_sc = QShortcut(QKeySequence("Space"), self)
-        play_sc.activated.connect(self._shortcut_toggle_play)
-
-        add_m_sc = QShortcut(QKeySequence("M"), self)
-        add_m_sc.activated.connect(self._shortcut_add_marker)
+        QShortcut(QKeySequence("Space"), self).activated.connect(self._shortcut_toggle_play)
+        QShortcut(QKeySequence("M"), self).activated.connect(self._shortcut_add_marker)
+        QShortcut(QKeySequence("Delete"), self).activated.connect(self._shortcut_delete_markers)
 
     def _shortcut_toggle_play(self) -> None:
         tab_tracks = {0: "source", 1: "swapped", 2: "final_mix"}
@@ -283,21 +387,81 @@ class MainWindow(QMainWindow):
         elif self.step_tabs.currentIndex() == 1:
             self.add_manual_rir_marker()
 
-    def _restore_preferences(self) -> None:
+    def _shortcut_delete_markers(self) -> None:
+        if self.step_tabs.currentIndex() == 0:
+            self.swap_tab._emit_remove_selected()
+        elif self.step_tabs.currentIndex() == 1:
+            self.rir_tab._emit_remove_selected()
+
+    def _restore_preferences_ui(self) -> None:
         saved_out = self.settings.value("output_dir", "")
         if isinstance(saved_out, str) and saved_out:
             p = Path(saved_out)
             if p.exists():
                 self.output_dir_path = p
                 self.setup_panel.output_dir_edit.setText(str(p))
+                self.setup_panel.open_output_btn.setEnabled(True)
 
-    # --- Logging & Worker Lifecycle ---
+    def _refresh_workflow_badges(self) -> None:
+        has_files = (
+            self.source_audio_path is not None
+            and self.target_voice_path is not None
+            and self.output_dir_path is not None
+        )
+        self.setup_panel.auto_process_btn.setEnabled(
+            has_files and (self._worker is None or not self._worker.isRunning())
+        )
+        self.setup_panel.update_workflow_state(
+            has_files=has_files,
+            has_swapped=self.swapped_audio_path is not None,
+            has_preview=self.final_preview_audio_path is not None,
+            has_exported=self.last_exported_video_path is not None,
+        )
+
+    def _on_quality_preset_changed(self, preset: QualityPreset) -> None:
+        self.swap_tab.set_vc_params(preset.to_vc_params())
+        self.log_status(f"Applied quality preset: {preset.value}")
+
+    def _show_shortcuts_dialog(self) -> None:
+        QMessageBox.information(
+            self,
+            "Keyboard Shortcuts & Workflow Tips",
+            "<b>Keyboard Shortcuts:</b><br>"
+            "• <b>Space</b>: Play / Pause active waveform<br>"
+            "• <b>M</b>: Add marker from current selection<br>"
+            "• <b>Delete</b>: Remove selected marker(s)<br>"
+            "• <b>Ctrl+S / Ctrl+O</b>: Save / Load Project (.vvs.json)<br><br>"
+            "<b>Waveform Mouse Controls:</b><br>"
+            "• <b>Click</b>: Seek cursor · <b>Drag</b>: Select region · <b>Right-click</b>: Clear selection<br>"
+            "• <b>Mouse Wheel</b>: Zoom · <b>Shift+Drag</b>: Pan horizontally<br>"
+            "• <b>Double-click</b> any marker in a list to jump & play it!",
+        )
+
+    def open_performance_dialog(self) -> None:
+        dlg = PerformanceDialog(self.config.performance, parent=self)
+        dlg.clearVramRequested.connect(self.free_gpu_vram)
+        if dlg.exec():
+            self.config.performance = dlg.get_config()
+            configure_torch_acceleration(self.config.performance)
+            self.settings.setValue("performance_config", self.config.performance.to_dict())
+            self._refresh_vram_badge()
+            self.log_status(
+                f"Performance updated: {self.config.performance.backend.display_name} "
+                f"(Batched CFG={self.config.performance.enable_batched_cfg})"
+            )
+
+    def free_gpu_vram(self) -> None:
+        self.model_manager.unload_all()
+        self._refresh_vram_badge()
+        self.log_status("Unloaded cached models and freed GPU VRAM.")
+
+    # --- Logging & Safe QThread Lifecycle ---
 
     def log_status(self, message: str, is_error: bool = False) -> None:
         ts = time.strftime("%H:%M:%S")
         prefix = "ERROR" if is_error else "INFO"
         self.log_box.append(f"[{ts}] {prefix}: {message}")
-        self.statusBar().showMessage(message, 6000)
+        self.statusBar().showMessage(message, 8000)
 
     def _set_busy(self, busy: bool) -> None:
         self.cancel_btn.setEnabled(busy)
@@ -308,7 +472,10 @@ class MainWindow(QMainWindow):
         self.rir_tab.detect_scenes_btn.setEnabled((not busy) and SCENEDETECT_AVAILABLE)
         self.final_mix_tab.export_btn.setEnabled(not busy)
         if not busy:
+            self._elapsed_timer.stop()
             self._update_rir_controls_enabled()
+            self._refresh_workflow_badges()
+            self._refresh_vram_badge()
 
     def _start_worker(
         self,
@@ -322,10 +489,14 @@ class MainWindow(QMainWindow):
             self.log_status("Another background task is already running.", True)
             return False
 
+        self._task_start_ts = time.monotonic()
+        self._last_progress_desc = "Starting..."
         self._set_busy(True)
         self.progress_bar.setRange(0, 0 if indeterminate else 100)
         if not indeterminate:
             self.progress_bar.setValue(0)
+        self.progress_bar.setFormat("Starting...")
+        self._elapsed_timer.start()
 
         worker = TaskWorker(func, *args, **kwargs)
         worker.progress.connect(self._on_worker_progress)
@@ -339,7 +510,6 @@ class MainWindow(QMainWindow):
         return True
 
     def _retire_worker(self, worker: TaskWorker) -> None:
-        """Detach active worker while preserving a strong reference until QThread.finished."""
         if self._worker is worker:
             self._worker = None
         if worker not in self._retired_workers:
@@ -347,7 +517,6 @@ class MainWindow(QMainWindow):
         worker.wait(5000)
 
     def _cleanup_worker(self, worker: TaskWorker) -> None:
-        """Safely release QThread after Qt confirms the OS thread has exited."""
         if self._worker is worker:
             self._worker = None
         if worker in self._retired_workers:
@@ -358,12 +527,17 @@ class MainWindow(QMainWindow):
         if self.progress_bar.maximum() == 0:
             self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(value)
+        self._last_progress_desc = desc
+        elapsed = time.monotonic() - self._task_start_ts
+        self.progress_bar.setFormat(f"{desc} ({value}% · {format_timecode(elapsed)})")
         self.statusBar().showMessage(f"{desc} ({value}%)")
 
     def _finish_worker(self, worker: TaskWorker, callback: Any, result: Any) -> None:
         self._retire_worker(worker)
+        elapsed = time.monotonic() - self._task_start_ts
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100)
+        self.progress_bar.setFormat(f"Done ({format_timecode(elapsed)})")
         self._set_busy(False)
         callback(result)
 
@@ -371,14 +545,18 @@ class MainWindow(QMainWindow):
         self._retire_worker(worker)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
+        self.progress_bar.setFormat("Failed")
         self._set_busy(False)
         self.log_status(f"Task failed: {err}", True)
+        if not self.log_box.isVisible():
+            self.toggle_log_btn.setChecked(True)
         QMessageBox.critical(self, "Processing Error", err)
 
     def _on_worker_cancelled(self, worker: TaskWorker) -> None:
         self._retire_worker(worker)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
+        self.progress_bar.setFormat("Cancelled")
         self._set_busy(False)
         self.log_status("Operation cancelled.", False)
 
@@ -388,7 +566,7 @@ class MainWindow(QMainWindow):
             self.cancel_btn.setEnabled(False)
             self.log_status("Cancellation requested — stopping after current step...")
 
-    # --- File Selection ---
+    # --- File Selection & Quick Actions ---
 
     def select_video_file(self) -> None:
         path_str, _ = QFileDialog.getOpenFileName(
@@ -411,19 +589,36 @@ class MainWindow(QMainWindow):
         self.source_audio_sr = int(data["sr"])
         self.source_audio_duration_s = float(data["duration_s"])
         env: WaveformEnvelope = data["envelope"]
+        fps = data.get("fps")
+        est_rt60 = data.get("estimated_rt60")
 
-        self.setup_panel.set_video_fps(data.get("fps"))
+        self.rir_tab.set_video_fps(fps)
         self.swap_tab.waveform.load_envelope(env)
         self.player.set_track_path("source", self.source_audio_path)
 
-        # Reset downstream state cleanly
-        self.voice_markers.clear()
+        fps_txt = f"{fps:.2f} fps" if fps else "FPS N/A"
+        assert self.input_video_path is not None
+        self.setup_panel.video_edit.setText(
+            f"{self.input_video_path.name}  ({format_timecode(self.source_audio_duration_s)} · {fps_txt})"
+        )
+
+        # Auto-mark full audio by default so users can swap immediately without friction!
+        self.voice_markers = [
+            VoiceMarker(start_s=0.0, end_s=self.source_audio_duration_s, label="Full Audio (Auto)")
+        ]
         self.swap_tab.refresh_markers(self.voice_markers)
+
+        self.estimated_source_rt60 = est_rt60
+        self.rir_tab.rt60_display_edit.setText(f"{est_rt60:.3f}" if est_rt60 is not None else "N/A")
+
+        # Reset downstream state cleanly
         self.diarization_results.clear()
         self.swap_tab.speaker_combo.clear()
         self.scene_cuts_s.clear()
         self.rir_tab.use_scene_cuts_cb.setEnabled(False)
         self.swapped_audio_path = None
+        self.final_preview_audio_path = None
+        self.last_exported_video_path = None
         self.rir_tab.waveform.load_envelope(None)
         self.final_mix_tab.waveform.load_envelope(None)
         self.rir_markers.clear()
@@ -432,9 +627,12 @@ class MainWindow(QMainWindow):
         self.final_mix_tab.set_markers(self.final_mix_markers)
         self.estimated_global_rir_path = None
         self._update_rir_controls_enabled()
+        self._refresh_workflow_badges()
 
+        rt_str = f", RT60≈{est_rt60:.2f}s" if est_rt60 is not None else ""
         self.log_status(
-            f"Source audio ready ({self.source_audio_duration_s:.2f}s @ {self.source_audio_sr}Hz)."
+            f"Source ready ({format_timecode(self.source_audio_duration_s)} @ {self.source_audio_sr}Hz{rt_str}). "
+            "Full audio auto-marked."
         )
 
     def select_target_audio_file(self) -> None:
@@ -458,8 +656,15 @@ class MainWindow(QMainWindow):
             self.target_voice_path = picked
 
         self.setup_panel.target_edit.setText(self.target_voice_path.name)
+        self.setup_panel.play_target_btn.setEnabled(True)
         self.setup_panel.clean_target_btn.setEnabled(self._clearvoice_available)
+        self._refresh_workflow_badges()
         self.log_status(f"Target voice selected: {self.target_voice_path.name}")
+
+    def play_target_audio(self) -> None:
+        if self.target_voice_path and self.target_voice_path.exists():
+            self.player.play_temp_file(self.target_voice_path)
+            self.log_status(f"Previewing target voice: {self.target_voice_path.name}")
 
     def select_output_dir(self) -> None:
         start = str(self.output_dir_path) if self.output_dir_path else str(Path.cwd())
@@ -469,8 +674,14 @@ class MainWindow(QMainWindow):
         self.output_dir_path = Path(chosen)
         self.output_dir_path.mkdir(parents=True, exist_ok=True)
         self.setup_panel.output_dir_edit.setText(str(self.output_dir_path))
+        self.setup_panel.open_output_btn.setEnabled(True)
         self.settings.setValue("output_dir", str(self.output_dir_path))
+        self._refresh_workflow_badges()
         self.log_status(f"Output directory set: {self.output_dir_path}")
+
+    def open_output_dir(self) -> None:
+        if self.output_dir_path and self.output_dir_path.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.output_dir_path)))
 
     def run_clean_target_audio(self) -> None:
         if not self.target_voice_path or not self.target_voice_path.exists():
@@ -487,7 +698,76 @@ class MainWindow(QMainWindow):
         self.setup_panel.target_edit.setText(f"{cleaned_path.name} (Cleaned)")
         self.log_status(f"Target voice enhanced: {cleaned_path.name}")
 
+    # --- One-Click Automated Best-Quality Pipeline ---
+
+    def run_one_click_auto(self) -> None:
+        if not self.input_video_path or not self.source_audio_path:
+            QMessageBox.warning(self, "Missing Video", "Select a source video first.")
+            return
+        if not self.target_voice_path or not self.target_voice_path.exists():
+            QMessageBox.warning(self, "Missing Target Voice", "Select a target voice file first.")
+            return
+        if not self.output_dir_path:
+            QMessageBox.warning(self, "Missing Output Folder", "Choose an output folder first.")
+            return
+        try:
+            room_dim = self.rir_tab.parse_room_dim()
+        except ValueError:
+            room_dim = self.rir_tab.current_environment().default_room_dim
+
+        self.log_status(
+            "Starting One-Click Auto Pipeline (Clean → Swap → Acoustics → Demucs → Export)..."
+        )
+        self._start_worker(
+            run_one_click_auto_pipeline,
+            config=self.config,
+            model_manager=self.model_manager,
+            input_video_path=self.input_video_path,
+            source_audio_path=self.source_audio_path,
+            source_duration_s=self.source_audio_duration_s,
+            target_voice_path=self.target_voice_path,
+            output_dir=self.output_dir_path,
+            voice_markers=list(self.voice_markers),
+            vc_params=self.swap_tab.get_vc_params(),
+            environment=self.rir_tab.current_environment(),
+            default_room_dim=room_dim,
+            scene_detect_params=self.rir_tab.get_scene_detect_params(),
+            demucs_params=self.final_mix_tab.get_demucs_params(),
+            auto_clean_target=self.setup_panel.auto_clean_target_cb.isChecked(),
+            on_success=self._on_auto_pipeline_done,
+        )
+
+    def _on_auto_pipeline_done(self, res: AutoPipelineResult) -> None:
+        self.target_voice_path = res.cleaned_target_path
+        self.swapped_audio_path = res.swap_result.swapped_audio_path
+        self.rir_tab.waveform.load_envelope(res.swap_result.envelope)
+        self.player.set_track_path("swapped", self.swapped_audio_path)
+
+        self.scene_cuts_s = res.scene_cuts_s
+        self.rir_markers = list(res.rir_markers)
+        self.rir_tab.refresh_markers(self.rir_markers)
+
+        self.final_preview_audio_path = res.preview_result.preview_audio_path
+        self.final_mix_tab.waveform.load_envelope(res.preview_result.envelope)
+        self.player.set_track_path("final_mix", self.final_preview_audio_path)
+        self.final_mix_markers = list(res.preview_result.active_markers)
+        self.final_mix_tab.set_markers(self.final_mix_markers)
+
+        self.last_exported_video_path = res.final_video_path
+        self.output_path_edit.setText(str(res.final_video_path))
+        self.step_tabs.setCurrentIndex(2)
+        self._update_rir_controls_enabled()
+        self._refresh_workflow_badges()
+        self.log_status(f"One-Click Auto Export complete: {res.final_video_path}")
+
     # --- Step 1: Source Markers, Diarization & Voice Swap ---
+
+    def _jump_to_voice_marker(self, row: int) -> None:
+        if 0 <= row < len(self.voice_markers):
+            m = self.voice_markers[row]
+            self.swap_tab.waveform.set_selection(m.start_s, m.end_s)
+            self.player.seek("source", m.start_s)
+            self.player.play_track("source")
 
     def add_source_marker_from_selection(self) -> None:
         if not self.source_audio_path:
@@ -495,6 +775,9 @@ class MainWindow(QMainWindow):
         start_s, end_s = self.swap_tab.waveform.get_current_selection()
         if start_s is None or end_s is None:
             return
+        # If only the auto full-audio marker exists, replace it when user draws their first manual marker
+        if len(self.voice_markers) == 1 and self.voice_markers[0].label == "Full Audio (Auto)":
+            self.voice_markers.clear()
         self._add_voice_marker(VoiceMarker(start_s=start_s, end_s=end_s, label="Manual"))
         self.swap_tab.waveform.clear_selection()
 
@@ -533,12 +816,12 @@ class MainWindow(QMainWindow):
         if not self.source_audio_path:
             QMessageBox.warning(self, "No Audio", "Select a source video first.")
             return
-        token = self.setup_panel.hf_token_edit.text().strip()
+        token = self.swap_tab.hf_token_edit.text().strip()
         if not token:
             QMessageBox.warning(
                 self,
                 "Hugging Face Token",
-                "Enter your Hugging Face token in Global Config or .env.",
+                "Enter your Hugging Face token in Auto Speakers or `.env`.",
             )
             return
         self._start_worker(
@@ -556,10 +839,13 @@ class MainWindow(QMainWindow):
         self.log_status(f"Speaker diarization complete: found {len(segments)} speaker(s).")
 
     def apply_speaker_markers(self, speaker_id: str) -> None:
+        if len(self.voice_markers) == 1 and self.voice_markers[0].label == "Full Audio (Auto)":
+            self.voice_markers.clear()
         for start_s, end_s in self.diarization_results.get(speaker_id, []):
             self._add_voice_marker(
                 VoiceMarker(start_s=start_s, end_s=end_s, label=f"Speaker: {speaker_id}")
             )
+        self.swap_tab.sub_tabs.setCurrentIndex(0)
         self.log_status(f"Applied markers for {speaker_id}.")
 
     def run_voice_swap(self) -> None:
@@ -570,13 +856,13 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Missing Target", "Please select a target voice file first.")
             return
         if not self.voice_markers:
-            QMessageBox.warning(
-                self, "No Markers", "Add at least one marker (or click Mark Full Audio)."
-            )
-            return
+            self.mark_full_source_audio()
 
-        vc_params = self.setup_panel.get_vc_params()
-        self.log_status("Starting Seed-VC voice conversion...")
+        vc_params = self.swap_tab.get_vc_params()
+        self.log_status(
+            f"Starting Seed-VC ({vc_params.diffusion_steps} steps, "
+            f"F0={'44kHz' if vc_params.f0_condition else '22kHz'})..."
+        )
         self._start_worker(
             run_voice_swap_pipeline,
             config=self.config,
@@ -596,10 +882,18 @@ class MainWindow(QMainWindow):
         self.rir_markers.clear()
         self.rir_tab.refresh_markers(self.rir_markers)
         self._update_rir_controls_enabled()
+        self._refresh_workflow_badges()
         self.step_tabs.setCurrentIndex(1)
         self.log_status(f"Voice swap finished: {self.swapped_audio_path.name}")
 
     # --- Step 2: RT60, Scene Detection, Speech2RIR & Manual RIR ---
+
+    def _jump_to_rir_marker(self, row: int) -> None:
+        if 0 <= row < len(self.rir_markers):
+            m = self.rir_markers[row]
+            self.rir_tab.waveform.set_selection(m.start_s, m.end_s)
+            self.player.seek("swapped", m.start_s)
+            self.player.play_track("swapped")
 
     def run_rt60_estimation(self) -> None:
         if not self.source_audio_path:
@@ -614,10 +908,10 @@ class MainWindow(QMainWindow):
     def _on_rt60_done(self, rt60: float | None) -> None:
         self.estimated_source_rt60 = rt60
         if rt60 is not None:
-            self.setup_panel.rt60_display_edit.setText(f"{rt60:.3f}")
+            self.rir_tab.rt60_display_edit.setText(f"{rt60:.3f}")
             self.log_status(f"Estimated source RT60: {rt60:.3f}s")
         else:
-            self.setup_panel.rt60_display_edit.setText("N/A")
+            self.rir_tab.rt60_display_edit.setText("N/A")
             self.log_status("Could not reliably estimate source RT60.", True)
 
     def _on_environment_changed(self, preset: EnvironmentPreset) -> None:
@@ -626,7 +920,7 @@ class MainWindow(QMainWindow):
         self._update_rir_controls_enabled()
 
     def _update_rir_controls_enabled(self) -> None:
-        is_outside = self.setup_panel.current_environment() == EnvironmentPreset.OUTSIDE
+        is_outside = self.rir_tab.current_environment() == EnvironmentPreset.OUTSIDE
         s2r_ok = self._s2r_available and not is_outside
         global_s2r = self.rir_tab.use_global_s2r_cb.isChecked() and s2r_ok
 
@@ -662,14 +956,14 @@ class MainWindow(QMainWindow):
         self.estimated_global_rir_path = rir_path
         if est_rt60 is not None:
             self.estimated_source_rt60 = est_rt60
-            self.setup_panel.rt60_display_edit.setText(f"{est_rt60:.3f}")
+            self.rir_tab.rt60_display_edit.setText(f"{est_rt60:.3f}")
         self.log_status(f"Global Speech2RIR ready: {rir_path.name}")
 
     def run_scene_detection(self) -> None:
         if not self.input_video_path:
             QMessageBox.warning(self, "No Video", "Load a video first.")
             return
-        params = self.setup_panel.get_scene_detect_params()
+        params = self.rir_tab.get_scene_detect_params()
         self._start_worker(
             detect_scene_cuts,
             self.input_video_path,
@@ -689,7 +983,7 @@ class MainWindow(QMainWindow):
         if not self.source_audio_path or not self.swapped_audio_path:
             return
         try:
-            room_dim = self.setup_panel.parse_room_dim()
+            room_dim = self.rir_tab.parse_room_dim()
         except ValueError as exc:
             QMessageBox.warning(self, "Invalid Room Dimensions", str(exc))
             return
@@ -720,7 +1014,7 @@ class MainWindow(QMainWindow):
         if start_s is None or end_s is None:
             return
         try:
-            room_dim = self.setup_panel.parse_room_dim()
+            room_dim = self.rir_tab.parse_room_dim()
         except ValueError as exc:
             QMessageBox.warning(self, "Invalid Room Dimensions", str(exc))
             return
@@ -777,11 +1071,13 @@ class MainWindow(QMainWindow):
         )
 
     def _on_full_preview_done(self, result: PreviewResult) -> None:
+        self.final_preview_audio_path = result.preview_audio_path
         self.final_mix_tab.waveform.load_envelope(result.envelope)
         self.player.set_track_path("final_mix", result.preview_audio_path)
         self.final_mix_markers = result.active_markers
         self.final_mix_tab.set_markers(self.final_mix_markers)
         self.step_tabs.setCurrentIndex(2)
+        self._refresh_workflow_badges()
         self.log_status("Final mix preview ready.")
 
     def preview_single_segment(self, row: int) -> None:
@@ -805,7 +1101,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Missing Inputs", "Complete Voice Swap before exporting.")
             return
         if not self.output_dir_path:
-            QMessageBox.warning(self, "Missing Output Dir", "Select an output directory first.")
+            QMessageBox.warning(self, "Missing Output Folder", "Select an output folder first.")
             return
 
         markers_to_use = self.final_mix_markers if self.final_mix_markers else self.rir_markers
@@ -828,7 +1124,9 @@ class MainWindow(QMainWindow):
         )
 
     def _on_final_export_done(self, final_video_path: Path) -> None:
+        self.last_exported_video_path = final_video_path
         self.output_path_edit.setText(str(final_video_path))
+        self._refresh_workflow_badges()
         self.log_status(f"Final video exported: {final_video_path}")
 
     # --- Project Save / Load ---
@@ -840,14 +1138,14 @@ class MainWindow(QMainWindow):
         if not path_str:
             return
         try:
-            room_dim = self.setup_panel.parse_room_dim()
+            room_dim = self.rir_tab.parse_room_dim()
         except ValueError:
             room_dim = [6.0, 4.0, 2.8]
         state = ProjectState(
             input_video_path=str(self.input_video_path) if self.input_video_path else None,
             target_voice_path=str(self.target_voice_path) if self.target_voice_path else None,
             output_dir_path=str(self.output_dir_path) if self.output_dir_path else None,
-            environment=self.setup_panel.current_environment(),
+            environment=self.rir_tab.current_environment(),
             default_room_dim=room_dim,
             estimated_source_rt60=self.estimated_source_rt60,
             use_global_speech2rir=self.rir_tab.use_global_s2r_cb.isChecked(),
@@ -855,9 +1153,10 @@ class MainWindow(QMainWindow):
             auto_rir_segment_duration_s=self.rir_tab.get_auto_segment_duration(),
             use_scene_cuts_for_auto_rir=self.rir_tab.use_scene_cuts_cb.isChecked(),
             scene_cuts_s=list(self.scene_cuts_s),
-            vc_params=self.setup_panel.get_vc_params(),
-            scene_detect_params=self.setup_panel.get_scene_detect_params(),
+            vc_params=self.swap_tab.get_vc_params(),
+            scene_detect_params=self.rir_tab.get_scene_detect_params(),
             demucs_params=self.final_mix_tab.get_demucs_params(),
+            performance=self.config.performance,
             voice_markers=list(self.voice_markers),
             rir_markers=list(self.final_mix_markers or self.rir_markers),
         )
@@ -871,8 +1170,10 @@ class MainWindow(QMainWindow):
         if not path_str:
             return
         state = ProjectState.load(Path(path_str))
-        self.setup_panel.set_vc_params(state.vc_params)
+        self.swap_tab.set_vc_params(state.vc_params)
         self.final_mix_tab.set_demucs_params(state.demucs_params)
+        self.config.performance = state.performance
+        configure_torch_acceleration(self.config.performance)
         self.voice_markers = state.voice_markers
         self.rir_markers = state.rir_markers
         self.final_mix_markers = list(state.rir_markers)
@@ -881,15 +1182,21 @@ class MainWindow(QMainWindow):
         if state.output_dir_path:
             self.output_dir_path = Path(state.output_dir_path)
             self.setup_panel.output_dir_edit.setText(state.output_dir_path)
+            self.setup_panel.open_output_btn.setEnabled(self.output_dir_path.exists())
         self.swap_tab.refresh_markers(self.voice_markers)
         self.rir_tab.refresh_markers(self.rir_markers)
         self.final_mix_tab.set_markers(self.final_mix_markers)
+        self._refresh_workflow_badges()
         self.log_status(f"Project loaded: {Path(path_str).name}")
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._elapsed_timer.stop()
+        self._vram_timer.stop()
         if self._worker is not None and self._worker.isRunning():
             self._worker.cancel()
             self._worker.wait(3000)
+        for w in list(self._retired_workers):
+            w.wait(2000)
         self.player.stop()
         self.model_manager.unload_all()
         self.config.cleanup_tmp()

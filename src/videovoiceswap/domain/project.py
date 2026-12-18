@@ -11,6 +11,7 @@ from videovoiceswap.domain.markers import RirMarker, VoiceMarker
 from videovoiceswap.domain.params import (
     DemucsParams,
     EnvironmentPreset,
+    PerformanceConfig,
     SceneDetectParams,
     VCParams,
 )
@@ -27,13 +28,14 @@ class ProjectState:
     default_room_dim: list[float] = field(default_factory=lambda: [6.0, 4.0, 2.8])
     estimated_source_rt60: float | None = None
     use_global_speech2rir: bool = False
-    global_s2r_wet_mix_pct: int = 30
+    global_s2r_wet_mix_pct: int = 35
     auto_rir_segment_duration_s: float = 20.0
     use_scene_cuts_for_auto_rir: bool = False
     scene_cuts_s: list[float] = field(default_factory=list)
     vc_params: VCParams = field(default_factory=VCParams)
     scene_detect_params: SceneDetectParams = field(default_factory=SceneDetectParams)
     demucs_params: DemucsParams = field(default_factory=DemucsParams)
+    performance: PerformanceConfig = field(default_factory=PerformanceConfig)
     voice_markers: list[VoiceMarker] = field(default_factory=list)
     rir_markers: list[RirMarker] = field(default_factory=list)
 
@@ -54,6 +56,7 @@ class ProjectState:
             "vc_params": self.vc_params.to_dict(),
             "scene_detect_params": self.scene_detect_params.to_dict(),
             "demucs_params": self.demucs_params.to_dict(),
+            "performance": self.performance.to_dict(),
             "voice_markers": [m.to_dict() for m in self.voice_markers],
             "rir_markers": [m.to_dict() for m in self.rir_markers],
         }
@@ -84,6 +87,7 @@ class ProjectState:
             vc_params=VCParams.from_dict(data.get("vc_params", {})),
             scene_detect_params=SceneDetectParams.from_dict(data.get("scene_detect_params", {})),
             demucs_params=DemucsParams.from_dict(data.get("demucs_params", {})),
+            performance=PerformanceConfig.from_dict(data.get("performance", {})),
             voice_markers=[VoiceMarker.from_dict(m) for m in data.get("voice_markers", [])],
             rir_markers=[RirMarker.from_dict(m) for m in data.get("rir_markers", [])],
         )

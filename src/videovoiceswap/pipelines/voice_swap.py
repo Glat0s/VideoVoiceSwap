@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
+from videovoiceswap.audio.effects import match_rms_loudness
 from videovoiceswap.audio.io import load_audio, resample_audio, save_audio
 from videovoiceswap.audio.stitching import match_length, stitch_segments_into_base
 from videovoiceswap.audio.waveform import WaveformEnvelope, compute_waveform_envelope
@@ -194,6 +195,8 @@ def run_voice_swap_pipeline(
                 else np.zeros(seg_audio.shape[0], dtype=np.float32)
             )
             full_seg = match_length(full_seg, seg_audio.shape[0])
+            if params.match_source_loudness:
+                full_seg = match_rms_loudness(full_seg, seg_audio)
             replacements.append((marker.start_s, marker.end_s, full_seg))
 
         _progress(90, "Stitching converted segments with crossfades...")

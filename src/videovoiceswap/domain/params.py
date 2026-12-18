@@ -24,18 +24,64 @@ class EnvironmentPreset(StrEnum):
         return list(mapping[self])
 
 
+class QualityPreset(StrEnum):
+    """One-click voice conversion quality presets."""
+
+    HIGH_QUALITY = "High Quality (Recommended)"
+    STUDIO_SINGING = "Studio / Singing (44.1 kHz F0)"
+    FAST_PREVIEW = "Fast Preview"
+
+    def to_vc_params(self) -> VCParams:
+        if self == QualityPreset.STUDIO_SINGING:
+            return VCParams(
+                diffusion_steps=45,
+                length_adjust=1.0,
+                inference_cfg_rate=0.70,
+                f0_condition=True,
+                auto_f0_adjust=True,
+                pitch_shift=0,
+                reduce_source_echo=True,
+                source_echo_rt60_threshold=0.65,
+                match_source_loudness=True,
+            )
+        if self == QualityPreset.FAST_PREVIEW:
+            return VCParams(
+                diffusion_steps=18,
+                length_adjust=1.0,
+                inference_cfg_rate=0.65,
+                f0_condition=False,
+                auto_f0_adjust=True,
+                pitch_shift=0,
+                reduce_source_echo=False,
+                source_echo_rt60_threshold=0.70,
+                match_source_loudness=True,
+            )
+        return VCParams(
+            diffusion_steps=35,
+            length_adjust=1.0,
+            inference_cfg_rate=0.70,
+            f0_condition=False,
+            auto_f0_adjust=True,
+            pitch_shift=0,
+            reduce_source_echo=True,
+            source_echo_rt60_threshold=0.65,
+            match_source_loudness=True,
+        )
+
+
 @dataclass(slots=True)
 class VCParams:
     """Parameters for Seed-VC zero-shot voice conversion."""
 
-    diffusion_steps: int = 25
+    diffusion_steps: int = 35
     length_adjust: float = 1.0
-    inference_cfg_rate: float = 0.7
+    inference_cfg_rate: float = 0.70
     f0_condition: bool = False
     auto_f0_adjust: bool = True
     pitch_shift: int = 0
-    reduce_source_echo: bool = False
-    source_echo_rt60_threshold: float = 0.7
+    reduce_source_echo: bool = True
+    source_echo_rt60_threshold: float = 0.65
+    match_source_loudness: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -43,14 +89,15 @@ class VCParams:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> VCParams:
         return cls(
-            diffusion_steps=int(data.get("diffusion_steps", 25)),
+            diffusion_steps=int(data.get("diffusion_steps", 35)),
             length_adjust=float(data.get("length_adjust", 1.0)),
-            inference_cfg_rate=float(data.get("inference_cfg_rate", 0.7)),
+            inference_cfg_rate=float(data.get("inference_cfg_rate", 0.70)),
             f0_condition=bool(data.get("f0_condition", False)),
             auto_f0_adjust=bool(data.get("auto_f0_adjust", True)),
             pitch_shift=int(data.get("pitch_shift", 0)),
-            reduce_source_echo=bool(data.get("reduce_source_echo", False)),
-            source_echo_rt60_threshold=float(data.get("source_echo_rt60_threshold", 0.7)),
+            reduce_source_echo=bool(data.get("reduce_source_echo", True)),
+            source_echo_rt60_threshold=float(data.get("source_echo_rt60_threshold", 0.65)),
+            match_source_loudness=bool(data.get("match_source_loudness", True)),
         )
 
 
@@ -82,8 +129,8 @@ class SceneDetectParams:
 class DemucsParams:
     """Parameters for Demucs original background preservation."""
 
-    enabled: bool = False
-    background_volume_ratio: float = 0.6  # 0.0..1.0 weight for original background
+    enabled: bool = True
+    background_volume_ratio: float = 0.45  # 45% original ambience + 55% swapped vocals
     model_name: str = "htdemucs"
 
     def to_dict(self) -> dict[str, Any]:
@@ -92,7 +139,67 @@ class DemucsParams:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> DemucsParams:
         return cls(
-            enabled=bool(data.get("enabled", False)),
-            background_volume_ratio=float(data.get("background_volume_ratio", 0.6)),
+            enabled=bool(data.get("enabled", True)),
+            background_volume_ratio=float(data.get("background_volume_ratio", 0.45)),
             model_name=str(data.get("model_name", "htdemucs")),
+        )
+
+
+class InferenceBackend(StrEnum):
+    """Selectable inference acceleration backend."""
+
+    PYTORCH_FAST = "pytorch_fast"
+    TORCH_COMPILE = "torch_compile"
+    ONNX_CUDA = "onnx_cuda"
+    ONNX_TENSORRT = "onnx_tensorrt"
+
+    @property
+    def display_name(self) -> str:
+        labels = {
+            InferenceBackend.PYTORCH_FAST: "PyTorch Fast (BF16 / TF32 / FlashAttention)",
+            InferenceBackend.TORCH_COMPILE: "PyTorch + torch.compile (Inductor)",
+            InferenceBackend.ONNX_CUDA: "ONNX Runtime (CUDA EP)",
+            InferenceBackend.ONNX_TENSORRT: "ONNX Runtime (TensorRT + CUDA EP)",
+        }
+        return labels[self]
+
+
+@dataclass(slots=True)
+class PerformanceConfig:
+    """User-configurable hardware & inference acceleration settings."""
+
+    backend: InferenceBackend = InferenceBackend.PYTORCH_FAST
+    enable_tf32: bool = True
+    enable_cudnn_benchmark: bool = True
+    enable_bf16: bool = True
+    enable_batched_cfg: bool = True
+    enable_bigvgan_cuda_kernel: bool = False
+    cpu_threads: int = 4
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "backend": self.backend.value,
+            "enable_tf32": self.enable_tf32,
+            "enable_cudnn_benchmark": self.enable_cudnn_benchmark,
+            "enable_bf16": self.enable_bf16,
+            "enable_batched_cfg": self.enable_batched_cfg,
+            "enable_bigvgan_cuda_kernel": self.enable_bigvgan_cuda_kernel,
+            "cpu_threads": self.cpu_threads,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PerformanceConfig:
+        raw_backend = data.get("backend", InferenceBackend.PYTORCH_FAST.value)
+        try:
+            backend = InferenceBackend(raw_backend)
+        except ValueError:
+            backend = InferenceBackend.PYTORCH_FAST
+        return cls(
+            backend=backend,
+            enable_tf32=bool(data.get("enable_tf32", True)),
+            enable_cudnn_benchmark=bool(data.get("enable_cudnn_benchmark", True)),
+            enable_bf16=bool(data.get("enable_bf16", True)),
+            enable_batched_cfg=bool(data.get("enable_batched_cfg", True)),
+            enable_bigvgan_cuda_kernel=bool(data.get("enable_bigvgan_cuda_kernel", False)),
+            cpu_threads=max(1, int(data.get("cpu_threads", 4))),
         )

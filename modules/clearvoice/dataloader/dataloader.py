@@ -11,7 +11,7 @@ import torch.utils.data as data
 import os 
 import sys
 sys.path.append(os.path.dirname(__file__))
-from pydub import AudioSegment
+import soundfile as sf
 from .misc import read_and_config_file, get_file_extension
 import librosa
 import random
@@ -70,43 +70,16 @@ def read_audio(file_path):
         return None
         
 def audioread(path, sampling_rate, use_norm):
-    """
-    Reads an audio file from the specified path, normalizes the audio,
-    resamples it to the desired sampling rate (if necessary), and ensures it is single-channel.
-
-    Parameters:
-    path (str): The file path of the audio file to be read.
-    sampling_rate (int): The target sampling rate for the audio.
-    use_norm (bool): The flag for specifying whether using input audio normalization
-
-    Returns:
-    numpy.ndarray: The processed audio data, normalized, resampled (if necessary),
-                   and converted to mono (if the input audio has multiple channels).
-    """
-    
-    # Read audio data and its sample rate from the file.
+    """Reads an audio file via soundfile, normalizes, and resamples without pydub."""
     audio_info = {}
     ext = get_file_extension(path).replace('.', '')
-    audio_info['ext']=ext
-    data = read_audio(path)
-   
-    audio_info['sample_rate'] = data.frame_rate
-    audio_info['channels'] = data.channels
-    audio_info['sample_width'] = data.sample_width
+    audio_info['ext'] = ext
+    data_2d, sr = sf.read(str(path), dtype='float32', always_2d=True)
+    audio_info['sample_rate'] = int(sr)
+    audio_info['channels'] = int(data_2d.shape[1])
+    audio_info['sample_width'] = 2
 
-    data_array = np.array(data.get_array_of_samples())
-    if max(data_array) > MAX_WAV_VALUE_16B:
-        audio_np = data_array / MAX_WAV_VALUE_32B
-    else:
-        audio_np = data_array / MAX_WAV_VALUE_16B
-
-    audios = []
-    # Check if the audio is stereo
-    if audio_info['channels'] == 2:
-        audios.append(audio_np[::2])  # Even indices (left channel)
-        audios.append(audio_np[1::2])  # Odd indices (right channel)
-    else:
-        audios.append(audio_np)
+    audios = [data_2d[:, ch] for ch in range(min(2, data_2d.shape[1]))]
     
     # Normalize the audio data.
     audios_normed = []

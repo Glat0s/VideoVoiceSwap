@@ -88,3 +88,43 @@ def test_task_worker_failure_retires_cleanly(qtbot: Any, monkeypatch: pytest.Mon
         pass
     assert win._worker is None
     win.close()
+
+
+def test_final_mix_apply_fx_to_all_and_reset(qtbot: Any) -> None:
+    tab = FinalMixTab()
+    qtbot.addWidget(tab)
+
+    m1 = RirMarker(start_s=0.0, end_s=2.0, mode=RirMode.SPEECH2RIR, s2r_rir_path="a.wav")
+    m2 = RirMarker(start_s=2.0, end_s=4.0, mode=RirMode.SPEECH2RIR, s2r_rir_path="b.wav")
+    tab.set_markers([m1, m2])
+
+    tab.wet_slider.setValue(60)
+    tab.hp_cb.setChecked(True)
+    tab._apply_fx_to_all()
+
+    assert m1.effects.rir_wet_mix == pytest.approx(0.60)
+    assert m2.effects.rir_wet_mix == pytest.approx(0.60)
+    assert m2.effects.highpass_enabled is True
+
+    tab._reset_selected_fx()
+    assert m1.effects.rir_wet_mix == pytest.approx(0.35)
+    assert m1.effects.highpass_enabled is False
+
+
+def test_performance_dialog_and_quality_preset_wiring(qtbot: Any) -> None:
+    from videovoiceswap.config import AppConfig
+    from videovoiceswap.domain import PerformanceConfig, QualityPreset
+    from videovoiceswap.ui.dialogs.performance_dialog import PerformanceDialog
+    from videovoiceswap.ui.main_window import MainWindow
+
+    dlg = PerformanceDialog(PerformanceConfig())
+    qtbot.addWidget(dlg)
+    assert dlg.get_config().enable_batched_cfg is True
+
+    win = MainWindow(config=AppConfig())
+    qtbot.addWidget(win)
+    studio_idx = win.setup_panel.quality_combo.findData(QualityPreset.STUDIO_SINGING.value)
+    win.setup_panel.quality_combo.setCurrentIndex(studio_idx)
+    assert win.swap_tab.get_vc_params().f0_condition is True
+    assert win.swap_tab.get_vc_params().diffusion_steps == 45
+    win.close()

@@ -12,6 +12,7 @@ htmlcov/
 .venv/
 venv/
 env/
+uv.lock
 
 # Build & packaging
 build/

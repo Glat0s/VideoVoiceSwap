@@ -387,7 +387,7 @@ class BigVGAN(
 
     def remove_weight_norm(self):
         try:
-            print("Removing weight norm...")
+            pass
             for l in self.ups:
                 for l_i in l:
                     remove_weight_norm(l_i)
@@ -431,7 +431,6 @@ class BigVGAN(
 
         # Download and load hyperparameters (h) used by BigVGAN
         if os.path.isdir(model_id):
-            print("Loading config.json from local directory")
             config_file = os.path.join(model_id, "config.json")
         else:
             config_file = hf_hub_download(
@@ -460,10 +459,8 @@ class BigVGAN(
 
         # Download and load pretrained generator weight
         if os.path.isdir(model_id):
-            print("Loading weights from local directory")
             model_file = os.path.join(model_id, "bigvgan_generator.pt")
         else:
-            print(f"Loading weights from {model_id}")
             model_file = hf_hub_download(
                 repo_id=model_id,
                 filename="bigvgan_generator.pt",

@@ -20,6 +20,13 @@ from videovoiceswap.audio.io import load_audio
 from videovoiceswap.audio.stitching import crossfade_arrays
 from videovoiceswap.config import AppConfig
 from videovoiceswap.domain.params import VCParams
+from videovoiceswap.models.acceleration import (
+    InferenceBackend,
+    OnnxSessionWrapper,
+    configure_torch_acceleration,
+    get_autocast_dtype,
+    maybe_compile_module,
+)
 from videovoiceswap.models.manager import ProgressCallback, get_best_device
 
 logger = logging.getLogger(__name__)
@@ -164,13 +171,20 @@ class SeedVCRunner:
         f0_condition: bool,
         progress_callback: ProgressCallback | None = None,
     ) -> None:
-        if self.bundle is not None and self.bundle.get("f0_condition_state") == f0_condition:
+        perf = self.config.performance
+        if (
+            self.bundle is not None
+            and self.bundle.get("f0_condition_state") == f0_condition
+            and self.bundle.get("backend_state") == perf.backend
+        ):
             if progress_callback:
                 progress_callback(100, "Seed-VC models already loaded.")
             return
 
         if self.bundle is not None:
             self.unload()
+
+        configure_torch_acceleration(perf)
 
         root_str = str(self.config.app_root)
         if root_str not in sys.path:
@@ -204,7 +218,9 @@ class SeedVCRunner:
         )
         for key in model:
             model[key].eval().to(self.device)
-        model.cfm.estimator.setup_caches(max_batch_size=1, max_seq_length=8192)
+        # Allocate caches for batch_size=2 to support batched CFG in a single GPU pass
+        model.cfm.estimator.setup_caches(max_batch_size=2, max_seq_length=8192)
+        model.cfm.estimator = maybe_compile_module(model.cfm.estimator, perf, name="SeedVC-DiT")
 
         if progress_callback:
             progress_callback(30, "Loading CAMPPlus speaker encoder...")
@@ -215,11 +231,21 @@ class SeedVCRunner:
 
         if progress_callback:
             progress_callback(50, "Loading BigVGAN vocoder...")
-        bigvgan_22k = bigvgan.BigVGAN.from_pretrained(
-            "nvidia/bigvgan_v2_22khz_80band_256x", use_cuda_kernel=False
+        bigvgan_22k = self._load_bigvgan(
+            bigvgan, "nvidia/bigvgan_v2_22khz_80band_256x", perf.enable_bigvgan_cuda_kernel
         )
-        bigvgan_22k.remove_weight_norm()
-        bigvgan_22k = bigvgan_22k.eval().to(self.device)
+        bigvgan_22k = maybe_compile_module(bigvgan_22k, perf, name="BigVGAN-22k")
+
+        bigvgan_22k_onnx: OnnxSessionWrapper | None = None
+        if perf.backend in (InferenceBackend.ONNX_CUDA, InferenceBackend.ONNX_TENSORRT):
+            bigvgan_22k_onnx = OnnxSessionWrapper.from_torch_model(
+                bigvgan_22k,
+                torch.randn(1, 80, 64),
+                self.config.onnx_cache_dir / "bigvgan_22k.onnx",
+                use_tensorrt=perf.backend == InferenceBackend.ONNX_TENSORRT,
+                trt_cache_dir=self.config.onnx_cache_dir / "trt_cache",
+                dynamic_axes={"input": {0: "batch", 2: "frames"}, "output": {0: "batch", 2: "samples"}},
+            )
 
         if progress_callback:
             progress_callback(70, "Loading Whisper speech tokenizer...")
@@ -228,8 +254,13 @@ class SeedVCRunner:
             if hasattr(model_params.speech_tokenizer, "whisper_name")
             else "openai/whisper-small"
         )
-        whisper_dtype = torch.float16 if self.device.type == "cuda" else torch.float32
-        whisper_model = WhisperModel.from_pretrained(whisper_name, torch_dtype=whisper_dtype)
+        whisper_dtype = get_autocast_dtype(self.device, perf)
+        try:
+            whisper_model = WhisperModel.from_pretrained(
+                whisper_name, torch_dtype=whisper_dtype, attn_implementation="sdpa"
+            )
+        except Exception:
+            whisper_model = WhisperModel.from_pretrained(whisper_name, torch_dtype=whisper_dtype)
         if hasattr(whisper_model, "decoder"):
             del whisper_model.decoder
         whisper_model = whisper_model.eval().to(self.device)
@@ -253,6 +284,7 @@ class SeedVCRunner:
         rmvpe = None
         to_mel_f0 = None
         bigvgan_44k = None
+        bigvgan_44k_onnx: OnnxSessionWrapper | None = None
         sr_f0 = sr
         hop_f0 = hop_length
 
@@ -282,10 +314,13 @@ class SeedVCRunner:
             )
             for key in model_f0:
                 model_f0[key].eval().to(self.device)
-            model_f0.cfm.estimator.setup_caches(max_batch_size=1, max_seq_length=8192)
+            model_f0.cfm.estimator.setup_caches(max_batch_size=2, max_seq_length=8192)
+            model_f0.cfm.estimator = maybe_compile_module(
+                model_f0.cfm.estimator, perf, name="SeedVC-DiT-F0"
+            )
 
             rmvpe_ckpt, _ = _download_hf("lj1995/VoiceConversionWebUI", "rmvpe.pt", cache_dir)
-            rmvpe = RMVPE(rmvpe_ckpt, is_half=False, device=self.device)
+            rmvpe = RMVPE(rmvpe_ckpt, is_half=(self.device.type == "cuda"), device=self.device)
 
             mel_args_f0 = {
                 "n_fft": cfg_f0["preprocess_params"]["spect_params"]["n_fft"],
@@ -301,11 +336,20 @@ class SeedVCRunner:
             def to_mel_f0(x: torch.Tensor) -> torch.Tensor:
                 return mel_spectrogram(x, **mel_args_f0)
 
-            bigvgan_44k = bigvgan.BigVGAN.from_pretrained(
-                "nvidia/bigvgan_v2_44khz_128band_512x", use_cuda_kernel=False
+            bigvgan_44k = self._load_bigvgan(
+                bigvgan, "nvidia/bigvgan_v2_44khz_128band_512x", perf.enable_bigvgan_cuda_kernel
             )
-            bigvgan_44k.remove_weight_norm()
-            bigvgan_44k = bigvgan_44k.eval().to(self.device)
+            bigvgan_44k = maybe_compile_module(bigvgan_44k, perf, name="BigVGAN-44k")
+
+            if perf.backend in (InferenceBackend.ONNX_CUDA, InferenceBackend.ONNX_TENSORRT):
+                bigvgan_44k_onnx = OnnxSessionWrapper.from_torch_model(
+                    bigvgan_44k,
+                    torch.randn(1, 128, 64),
+                    self.config.onnx_cache_dir / "bigvgan_44k.onnx",
+                    use_tensorrt=perf.backend == InferenceBackend.ONNX_TENSORRT,
+                    trt_cache_dir=self.config.onnx_cache_dir / "trt_cache",
+                    dynamic_axes={"input": {0: "batch", 2: "frames"}, "output": {0: "batch", 2: "samples"}},
+                )
 
         self.bundle = {
             "device": self.device,
@@ -314,6 +358,8 @@ class SeedVCRunner:
             "campplus_model": campplus,
             "bigvgan_model": bigvgan_22k,
             "bigvgan_44k_model": bigvgan_44k,
+            "bigvgan_22k_onnx": bigvgan_22k_onnx,
+            "bigvgan_44k_onnx": bigvgan_44k_onnx,
             "whisper_model": whisper_model,
             "whisper_feature_extractor": whisper_fe,
             "rmvpe": rmvpe,
@@ -322,10 +368,27 @@ class SeedVCRunner:
             "sr": sr_f0 if f0_condition else sr,
             "hop_length": hop_f0 if f0_condition else hop_length,
             "f0_condition_state": f0_condition,
+            "backend_state": perf.backend,
         }
         self._target_cache = None
         if progress_callback:
             progress_callback(100, "Seed-VC models ready.")
+
+    def _load_bigvgan(self, bigvgan_mod: Any, repo_id: str, try_cuda_kernel: bool) -> Any:
+        use_kernel = try_cuda_kernel and self.device.type == "cuda"
+        if use_kernel:
+            try:
+                m = bigvgan_mod.BigVGAN.from_pretrained(repo_id, use_cuda_kernel=True)
+                m.remove_weight_norm()
+                logger.info("Loaded %s with fused CUDA kernel.", repo_id)
+                return m.eval().to(self.device)
+            except Exception as exc:
+                logger.warning(
+                    "BigVGAN fused CUDA kernel build failed (%s); falling back to PyTorch.", exc
+                )
+        m = bigvgan_mod.BigVGAN.from_pretrained(repo_id, use_cuda_kernel=False)
+        m.remove_weight_norm()
+        return m.eval().to(self.device)
 
     def unload(self) -> None:
         self._target_cache = None
@@ -491,7 +554,14 @@ class SeedVCRunner:
         processed_frames = 0
         chunks_out: list[np.ndarray] = []
         prev_overlap: np.ndarray | None = None
-        amp_dtype = torch.float16 if self.device.type == "cuda" else torch.float32
+        perf = self.config.performance
+        amp_dtype = get_autocast_dtype(self.device, perf)
+        use_amp = self.device.type == "cuda"
+        bigvgan_onnx: OnnxSessionWrapper | None = (
+            self.bundle.get("bigvgan_44k_onnx")
+            if params.f0_condition
+            else self.bundle.get("bigvgan_22k_onnx")
+        )
 
         chunk_idx = 0
         while processed_frames < total_frames:
@@ -503,7 +573,21 @@ class SeedVCRunner:
             is_last = (processed_frames + max_source_window) >= total_frames
             cat_cond = torch.cat([target_cache.prompt_condition, chunk_cond], dim=1)
 
-            with torch.autocast(device_type=self.device.type, dtype=amp_dtype):
+            def _on_step(
+                step: int,
+                total_steps: int,
+                *,
+                _c: int = chunk_idx,
+                _nc: int = num_chunks,
+            ) -> None:
+                if progress_callback:
+                    chunk_frac = ((_c - 1) + (step / max(1, total_steps))) / _nc
+                    progress_callback(
+                        int(chunk_frac * 95),
+                        f"DiT chunk {_c}/{_nc} · step {step}/{total_steps}",
+                    )
+
+            with torch.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=use_amp):
                 vc_mel = inference_module.cfm.inference(
                     cat_cond,
                     torch.LongTensor([cat_cond.size(1)]).to(target_cache.mel2.device),
@@ -512,14 +596,21 @@ class SeedVCRunner:
                     None,
                     params.diffusion_steps,
                     inference_cfg_rate=params.inference_cfg_rate,
+                    batched_cfg=perf.enable_batched_cfg,
+                    step_callback=_on_step,
+                    cancel_event=cancel_event,
                 )
                 vc_mel = vc_mel[:, :, target_cache.mel2.size(-1) :]
 
-            vc_wave = bigvgan_fn(vc_mel.float())[0][0].cpu().numpy()
+            if bigvgan_onnx is not None:
+                vc_wave = bigvgan_onnx.run(vc_mel.float().cpu().numpy())[0, 0]
+            else:
+                with torch.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=use_amp):
+                    vc_wave = bigvgan_fn(vc_mel.float())[0][0].float().cpu().numpy()
 
             if progress_callback:
                 pct = int((chunk_idx / num_chunks) * 100)
-                progress_callback(pct, f"VC DiT chunk {chunk_idx}/{num_chunks}")
+                progress_callback(pct, f"VC chunk {chunk_idx}/{num_chunks} complete")
 
             if not chunks_out:
                 if is_last or overlap_wave == 0:
