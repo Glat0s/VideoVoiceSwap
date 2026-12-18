@@ -244,7 +244,8 @@ class SpeechModel:
                 os.makedirs(output_wave_dir)
         
         num_samples = len(data_reader)  # Get the total number of samples to process
-        print(f'Running {self.name} ...')  # Display the model being used
+        if self.print:
+            print(f'Running {self.name} ...')
 
         if self.args.task == 'target_speaker_extraction':
             from utils.video_process import process_tse
@@ -253,7 +254,7 @@ class SpeechModel:
         else:
             # Disable gradient calculation for better efficiency during inference
             with torch.no_grad():
-                for idx in tqdm(range(num_samples)):  # Loop over all audio samples
+                for idx in range(num_samples):  # Loop over all audio samples
                     self.data = {}
                     # Read the audio, waveform ID, and audio length from the data reader
                     input_audio, wav_id, input_len, scalars, audio_info = data_reader[idx]

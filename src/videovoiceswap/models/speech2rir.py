@@ -210,7 +210,7 @@ class Speech2RIRRunner:
             if progress_callback:
                 progress_callback(15, "Downloading Speech2RIR checkpoint...")
             ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-            gdown.download(id=self.config.s2r_gdrive_id, output=str(ckpt_path), quiet=False)
+            gdown.download(id=self.config.s2r_gdrive_id, output=str(ckpt_path), quiet=True)
             if not ckpt_path.exists():
                 raise RuntimeError("Speech2RIR checkpoint download failed.")
 

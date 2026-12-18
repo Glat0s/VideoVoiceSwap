@@ -2,21 +2,20 @@
 
 from __future__ import annotations
 
-import logging
 import sys
 
-from PySide6.QtWidgets import QApplication
-
-from videovoiceswap.config import AppConfig
-from videovoiceswap.ui.main_window import MainWindow
-from videovoiceswap.ui.theme import DARK_STUDIO_QSS
+from videovoiceswap.logging_config import configure_clean_logging
 
 
 def main() -> int:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
+    configure_clean_logging()
+
+    from PySide6.QtWidgets import QApplication
+
+    from videovoiceswap.config import AppConfig
+    from videovoiceswap.ui.main_window import MainWindow
+    from videovoiceswap.ui.theme import DARK_STUDIO_QSS
+
     config = AppConfig()
     config.ensure_dirs()
 

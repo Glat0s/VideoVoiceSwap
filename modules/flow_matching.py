@@ -6,8 +6,6 @@ import torch.nn.functional as F
 from modules.diffusion_transformer import DiT
 from modules.commons import sequence_mask
 
-from tqdm import tqdm
-
 class BASECFM(torch.nn.Module, ABC):
     def __init__(
         self,
