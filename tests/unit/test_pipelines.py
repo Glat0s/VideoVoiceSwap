@@ -88,7 +88,7 @@ def test_voice_swap_pipeline_end_to_end_and_cancel(
         source_audio_path=src_path,
         target_voice_path=tgt_path,
         markers=[VoiceMarker(0.5, 1.5, "Manual")],
-        params=VCParams(),
+        params=VCParams(reduce_source_echo=False),
         vc_runner=_FakeSeedVCRunner(),  # type: ignore[arg-type]
     )
     assert res.swapped_audio_path.exists()
@@ -108,7 +108,7 @@ def test_voice_swap_pipeline_end_to_end_and_cancel(
             source_audio_path=src_path,
             target_voice_path=tgt_path,
             markers=[VoiceMarker(0.5, 1.5, "Manual")],
-            params=VCParams(),
+            params=VCParams(reduce_source_echo=False),
             vc_runner=_FakeSeedVCRunner(),  # type: ignore[arg-type]
             cancel_event=cancel,
         )

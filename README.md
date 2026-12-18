@@ -6,14 +6,15 @@ Zero-shot video voice conversion with room acoustics (RIR) matching, speaker dia
 
 ## Features
 
-- **[Seed-VC](https://github.com/Plachtaa/seed-vc) Zero-Shot Voice Conversion:** Speech & singing voice conversion with target-speaker feature caching across segments.
-- **[Speech2RIR](https://github.com/anton-jeran/Speech2RIR) (Optimized):** Stripped inference-only architecture, 2-second active-speech windowing, GPU-batched BF16/FP16 inference, and instant Schroeder RT60 computation from estimated RIRs.
-- **[BlindRT60](https://github.com/nuniz/blind_rt60) (Optimized):** 16 kHz downsampling + active-speech windowing for fast reverberation estimation.
-- **[PySceneDetect](https://github.com/Breakthrough/PySceneDetect):** Automatic scene cut detection for per-scene RIR markers.
-- **[ClearVoice](https://github.com/modelscope/ClearerVoice-Studio):** `MossFormer2_SE_48K` speech enhancement for cleaning target voices and reducing source echo.
-- **[pyannote.audio 3.1](https://huggingface.co/pyannote/speaker-diarization-3.1):** Automatic speaker diarization (reads `HF_TOKEN` from `.env` or UI).
-- **[Demucs](https://github.com/facebookresearch/demucs):** Separate and blend the original video background with the converted voice.
-- **Pedalboard Final Mix & Preview:** Per-segment RIR mode selector (`Speech2RIR` / `Simulated` / `Dry`), wet/dry mix, High-Pass filter, Low/High Shelf EQ, Compressor, Volume/Gain, zoomable waveform, A/B track switching, and `.vvs.json` project save/load.
+- **Studio Dark UI & One-Click Auto Pipeline:** Guided step-by-step workflow (`Load Files → Voice Swap → Match Acoustics → Export`), rich hover tooltips on every control, live timecodes, zoomable/pannable waveforms, A/B track comparison, and a **One-Click Auto Swap, Match Acoustics & Export** mode with curated best-quality defaults.
+- **[Seed-VC](https://github.com/Plachtaa/seed-vc) (4.6× Faster on CUDA 13.2):** Zero-shot speech & singing voice conversion with **Batched CFG**, **FlashAttention-2 SDPA**, **BF16/TF32**, **target-speaker feature caching**, and **automatic per-segment RMS loudness matching**.
+- **[Speech2RIR](https://github.com/anton-jeran/Speech2RIR) (Optimized):** Stripped inference-only architecture, 2-second active-speech windowing, GPU-batched BF16/FP16 inference, optional ONNX Runtime / TensorRT EP acceleration, and instant `<1 ms` Schroeder RT60 computation.
+- **[BlindRT60](https://github.com/nuniz/blind_rt60) (Optimized):** 16 kHz downsampling + active-speech windowing (auto-computed on video load).
+- **[PySceneDetect](https://github.com/Breakthrough/PySceneDetect):** Automatic scene cut detection for per-scene room acoustic matching.
+- **[ClearVoice](https://github.com/modelscope/ClearerVoice-Studio):** `MossFormer2_SE_48K` speech enhancement for auto-cleaning target reference voices and reducing heavy source echo.
+- **[pyannote.audio 3.1](https://huggingface.co/pyannote/speaker-diarization-3.1):** Automatic speaker diarization (reads `HF_TOKEN` from `.env` or UI; includes `torchaudio >= 2.9` compatibility shim).
+- **[Demucs](https://github.com/facebookresearch/demucs) + Broadcast Mastering:** Preserves original video music & ambience by default (`45%` balanced mix), paired with multi-core Pedalboard EQ/Compressor/RIR rendering, `-1 dBFS` true-peak limiting, and 256k AAC FFmpeg muxing.
+- **Hardware & Inference Engine Dialog (`Settings → Performance & Hardware`):** Live GPU/VRAM monitor, selectable PyTorch Fast (BF16/TF32/FlashAttention), `torch.compile`, ONNX Runtime (CUDA / TensorRT EP), and dynamic-arch BigVGAN custom CUDA kernel.
 
 ## Requirements
 
@@ -29,6 +30,9 @@ Zero-shot video voice conversion with room acoustics (RIR) matching, speaker dia
 git clone https://github.com/Glat0s/VideoVoiceSwap.git
 cd VideoVoiceSwap
 uv sync --extra dev
+
+# Optional: install ONNX Runtime GPU & Ninja (for ONNX/TensorRT EP and BigVGAN CUDA kernel)
+uv sync --extra accel --extra dev
 ```
 
 Run the app:

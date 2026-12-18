@@ -1,5 +1,9 @@
 """End-to-end processing pipelines (framework-independent and cancellable)."""
 
+from videovoiceswap.pipelines.auto_pipeline import (
+    AutoPipelineResult,
+    run_one_click_auto_pipeline,
+)
 from videovoiceswap.pipelines.auto_rir import (
     build_segment_bounds,
     run_auto_rir_pipeline,
@@ -14,6 +18,7 @@ from videovoiceswap.pipelines.preview import (
 from videovoiceswap.pipelines.voice_swap import VoiceSwapResult, run_voice_swap_pipeline
 
 __all__ = [
+    "AutoPipelineResult",
     "PreviewResult",
     "VoiceSwapResult",
     "build_segment_bounds",
@@ -22,5 +27,6 @@ __all__ = [
     "run_final_export_pipeline",
     "run_full_preview_pipeline",
     "run_global_s2r_pipeline",
+    "run_one_click_auto_pipeline",
     "run_voice_swap_pipeline",
 ]

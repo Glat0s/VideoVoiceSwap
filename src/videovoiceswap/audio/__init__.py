@@ -1,8 +1,10 @@
 """Pure audio/video I/O, stitching, DSP effects, and waveform envelope utilities."""
 
 from videovoiceswap.audio.effects import (
+    apply_master_limiter,
     apply_segment_effects,
     convolve_with_rir,
+    match_rms_loudness,
     simulate_shoebox_rir,
 )
 from videovoiceswap.audio.io import (
@@ -27,6 +29,7 @@ from videovoiceswap.audio.waveform import WaveformEnvelope, compute_waveform_env
 __all__ = [
     "VideoInfo",
     "WaveformEnvelope",
+    "apply_master_limiter",
     "apply_segment_effects",
     "compute_waveform_envelope",
     "convolve_with_rir",
@@ -35,6 +38,7 @@ __all__ = [
     "extract_audio_from_video",
     "load_audio",
     "match_length",
+    "match_rms_loudness",
     "mix_audio_arrays",
     "mix_audio_files",
     "mux_audio_into_video",

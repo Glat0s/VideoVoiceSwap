@@ -8,11 +8,13 @@ import numpy as np
 import pytest
 
 from videovoiceswap.audio import (
+    apply_master_limiter,
     apply_segment_effects,
     compute_waveform_envelope,
     convolve_with_rir,
     crossfade_arrays,
     load_audio,
+    match_rms_loudness,
     mix_audio_arrays,
     resample_audio,
     save_audio,
@@ -120,3 +122,17 @@ def test_waveform_envelope_bounds(sine_audio_16k: tuple[np.ndarray, int]) -> Non
     assert env.duration_s == pytest.approx(2.0)
     assert float(env.maxs.max()) == pytest.approx(1.0, abs=1e-4)
     assert float(env.mins.min()) == pytest.approx(-1.0, abs=1e-4)
+
+
+def test_rms_loudness_matching_and_master_limiter(sine_audio_16k: tuple[np.ndarray, int]) -> None:
+    ref, sr = sine_audio_16k
+    quiet = ref * 0.25
+    matched = match_rms_loudness(quiet, ref)
+    ref_rms = float(np.sqrt(np.mean(ref**2)))
+    matched_rms = float(np.sqrt(np.mean(matched**2)))
+    assert matched_rms == pytest.approx(ref_rms, rel=0.05)
+
+    # Hot signal > 1.0 gets tamed cleanly below ~0 dBFS by the master limiter
+    hot = ref * 4.0
+    limited = apply_master_limiter(hot, sr, ceiling_db=-1.0)
+    assert float(np.max(np.abs(limited))) < 1.05

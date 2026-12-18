@@ -87,7 +87,7 @@ def mux_audio_into_video(
     video_path: Path | str,
     audio_path: Path | str,
     output_video_path: Path | str,
-    audio_bitrate: str = "192k",
+    audio_bitrate: str = "256k",
 ) -> Path:
     """Mux a processed audio track back into the original video stream without re-encoding video."""
     out = Path(output_video_path)

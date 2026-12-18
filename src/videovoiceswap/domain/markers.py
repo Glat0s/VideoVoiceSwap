@@ -75,13 +75,13 @@ class SegmentEffects:
     gain_enabled: bool = False
     gain_db: float = 0.0
     highpass_enabled: bool = False
-    highpass_hz: float = 80.0
+    highpass_hz: float = 75.0
     compressor_enabled: bool = False
     compressor_threshold_db: float = -18.0
     compressor_ratio: float = 3.0
     low_shelf_db: float = 0.0
     high_shelf_db: float = 0.0
-    rir_wet_mix: float = 1.0  # 0.0 (dry) .. 1.0 (fully wet)
+    rir_wet_mix: float = 0.35  # 0.0 (dry) .. 1.0 (fully wet); 35% sounds natural for speech
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -93,13 +93,13 @@ class SegmentEffects:
             gain_enabled=bool(data.get("gain_enabled", False)),
             gain_db=float(data.get("gain_db", 0.0)),
             highpass_enabled=bool(data.get("highpass_enabled", False)),
-            highpass_hz=float(data.get("highpass_hz", 80.0)),
+            highpass_hz=float(data.get("highpass_hz", 75.0)),
             compressor_enabled=bool(data.get("compressor_enabled", False)),
             compressor_threshold_db=float(data.get("compressor_threshold_db", -18.0)),
             compressor_ratio=float(data.get("compressor_ratio", 3.0)),
             low_shelf_db=float(data.get("low_shelf_db", 0.0)),
             high_shelf_db=float(data.get("high_shelf_db", 0.0)),
-            rir_wet_mix=float(data.get("rir_wet_mix", 1.0)),
+            rir_wet_mix=float(data.get("rir_wet_mix", 0.35)),
         )
 
 

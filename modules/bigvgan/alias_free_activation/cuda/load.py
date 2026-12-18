@@ -15,12 +15,16 @@ os.environ["TORCH_CUDA_ARCH_LIST"] = ""
 
 
 def load():
-    # Check if cuda 11 is installed for compute capability 8.0
+    import torch
+
+    # Dynamically target the active GPU architecture (CUDA 13 dropped Volta sm_70)
     cc_flag = []
-    _, bare_metal_major, _ = _get_cuda_bare_metal_version(cpp_extension.CUDA_HOME)
-    if int(bare_metal_major) >= 11:
-        cc_flag.append("-gencode")
-        cc_flag.append("arch=compute_80,code=sm_80")
+    if torch.cuda.is_available():
+        major, minor = torch.cuda.get_device_capability(0)
+        arch = f"{major}{minor}"
+        cc_flag.extend(["-gencode", f"arch=compute_{arch},code=sm_{arch}"])
+    else:
+        cc_flag.extend(["-gencode", "arch=compute_80,code=sm_80"])
 
     # Build path
     srcpath = pathlib.Path(__file__).parent.absolute()
@@ -38,13 +42,11 @@ def load():
             ],
             extra_cuda_cflags=[
                 "-O3",
-                "-gencode",
-                "arch=compute_70,code=sm_70",
                 "--use_fast_math",
             ]
             + extra_cuda_flags
             + cc_flag,
-            verbose=True,
+            verbose=False,
         )
 
     extra_cuda_flags = [

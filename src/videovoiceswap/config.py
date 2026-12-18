@@ -11,6 +11,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from videovoiceswap.domain.params import PerformanceConfig
+
 logger = logging.getLogger(__name__)
 
 
@@ -38,6 +40,7 @@ class AppConfig:
     s2r_checkpoint_filename: str = "checkpoint-1040000steps.pkl"
     s2r_gdrive_id: str = "1CcF1c9i76-MVPJ-PGoBwvaVtOUBPD57y"
     s2r_config_filename: str = "config_speech2rir.yml"
+    performance: PerformanceConfig = field(default_factory=PerformanceConfig)
 
     def __post_init__(self) -> None:
         load_dotenv(self.app_root / ".env", override=False)
@@ -61,6 +64,10 @@ class AppConfig:
     @property
     def s2r_checkpoint_path(self) -> Path:
         return self.s2r_dir / self.s2r_checkpoint_filename
+
+    @property
+    def onnx_cache_dir(self) -> Path:
+        return self.checkpoints_dir / "onnx"
 
     def cleanup_tmp(self) -> None:
         """Remove the session temporary directory safely."""

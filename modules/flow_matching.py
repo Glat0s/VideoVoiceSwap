@@ -28,75 +28,105 @@ class BASECFM(torch.nn.Module, ABC):
             self.zero_prompt_speech_token = False
 
     @torch.inference_mode()
-    def inference(self, mu, x_lens, prompt, style, f0, n_timesteps, temperature=1.0, inference_cfg_rate=0.5):
-        """Forward diffusion
-
-        Args:
-            mu (torch.Tensor): output of encoder
-                shape: (batch_size, n_feats, mel_timesteps)
-            mask (torch.Tensor): output_mask
-                shape: (batch_size, 1, mel_timesteps)
-            n_timesteps (int): number of diffusion steps
-            temperature (float, optional): temperature for scaling noise. Defaults to 1.0.
-            spks (torch.Tensor, optional): speaker ids. Defaults to None.
-                shape: (batch_size, spk_emb_dim)
-            cond: Not used but kept for future purposes
-
-        Returns:
-            sample: generated mel-spectrogram
-                shape: (batch_size, n_feats, mel_timesteps)
-        """
+    def inference(
+        self,
+        mu,
+        x_lens,
+        prompt,
+        style,
+        f0,
+        n_timesteps,
+        temperature=1.0,
+        inference_cfg_rate=0.5,
+        batched_cfg=True,
+        step_callback=None,
+        cancel_event=None,
+    ):
+        """Forward diffusion with optional batched CFG, step progress, and cancellation."""
         B, T = mu.size(0), mu.size(1)
         z = torch.randn([B, self.in_channels, T], device=mu.device) * temperature
         t_span = torch.linspace(0, 1, n_timesteps + 1, device=mu.device)
-        return self.solve_euler(z, x_lens, prompt, mu, style, f0, t_span, inference_cfg_rate)
+        return self.solve_euler(
+            z,
+            x_lens,
+            prompt,
+            mu,
+            style,
+            f0,
+            t_span,
+            inference_cfg_rate,
+            batched_cfg=batched_cfg,
+            step_callback=step_callback,
+            cancel_event=cancel_event,
+        )
 
-    def solve_euler(self, x, x_lens, prompt, mu, style, f0, t_span, inference_cfg_rate=0.5):
-        """
-        Fixed euler solver for ODEs.
-        Args:
-            x (torch.Tensor): random noise
-            t_span (torch.Tensor): n_timesteps interpolated
-                shape: (n_timesteps + 1,)
-            mu (torch.Tensor): output of encoder
-                shape: (batch_size, n_feats, mel_timesteps)
-            mask (torch.Tensor): output_mask
-                shape: (batch_size, 1, mel_timesteps)
-            spks (torch.Tensor, optional): speaker ids. Defaults to None.
-                shape: (batch_size, spk_emb_dim)
-            cond: Not used but kept for future purposes
-        """
-        t, _, dt = t_span[0], t_span[-1], t_span[1] - t_span[0]
+    def solve_euler(
+        self,
+        x,
+        x_lens,
+        prompt,
+        mu,
+        style,
+        f0,
+        t_span,
+        inference_cfg_rate=0.5,
+        batched_cfg=True,
+        step_callback=None,
+        cancel_event=None,
+    ):
+        """Fixed Euler ODE solver with batched CFG (B=2) and zero-allocation inner loop."""
+        t, dt = t_span[0], t_span[1] - t_span[0]
+        total_steps = len(t_span) - 1
 
-        # I am storing this because I can later plot it by putting a debugger here and saving it to a file
-        # Or in future might add like a return_all_steps flag
-        sol = []
-        # apply prompt
         prompt_len = prompt.size(-1)
         prompt_x = torch.zeros_like(x)
         prompt_x[..., :prompt_len] = prompt[..., :prompt_len]
         x[..., :prompt_len] = 0
         if self.zero_prompt_speech_token:
             mu[..., :prompt_len] = 0
-        for step in tqdm(range(1, len(t_span))):
-            dphi_dt = self.estimator(x, prompt_x, x_lens, t.unsqueeze(0), style, mu, f0)
-            # Classifier-Free Guidance inference introduced in VoiceBox
-            if inference_cfg_rate > 0:
-                cfg_dphi_dt = self.estimator(
-                    x, torch.zeros_like(prompt_x), x_lens, t.unsqueeze(0),
-                    torch.zeros_like(style),
-                    torch.zeros_like(mu), None
-                )
-                dphi_dt = ((1.0 + inference_cfg_rate) * dphi_dt -
-                           inference_cfg_rate * cfg_dphi_dt)
+
+        use_cfg = inference_cfg_rate > 0
+        use_batched_cfg = use_cfg and batched_cfg and (f0 is None)
+
+        if use_batched_cfg:
+            prompt_cat = torch.cat([prompt_x, torch.zeros_like(prompt_x)], dim=0)
+            x_lens_cat = torch.cat([x_lens, x_lens], dim=0)
+            style_cat = torch.cat([style, torch.zeros_like(style)], dim=0)
+            mu_cat = torch.cat([mu, torch.zeros_like(mu)], dim=0)
+        elif use_cfg:
+            zeros_prompt = torch.zeros_like(prompt_x)
+            zeros_style = torch.zeros_like(style)
+            zeros_mu = torch.zeros_like(mu)
+
+        for step in range(1, len(t_span)):
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Diffusion cancelled by user.")
+
+            if use_batched_cfg:
+                x_in = torch.cat([x, x], dim=0)
+                t_in = t.unsqueeze(0).expand(x_in.size(0))
+                out_cat = self.estimator(x_in, prompt_cat, x_lens_cat, t_in, style_cat, mu_cat, None)
+                dphi_dt, cfg_dphi_dt = out_cat.chunk(2, dim=0)
+                dphi_dt = (1.0 + inference_cfg_rate) * dphi_dt - inference_cfg_rate * cfg_dphi_dt
+            else:
+                t_in = t.unsqueeze(0)
+                dphi_dt = self.estimator(x, prompt_x, x_lens, t_in, style, mu, f0)
+                if use_cfg:
+                    cfg_dphi_dt = self.estimator(
+                        x, zeros_prompt, x_lens, t_in, zeros_style, zeros_mu, None
+                    )
+                    dphi_dt = (1.0 + inference_cfg_rate) * dphi_dt - inference_cfg_rate * cfg_dphi_dt
+
             x = x + dt * dphi_dt
             t = t + dt
-            sol.append(x)
-            if step < len(t_span) - 1:
+            if step < total_steps:
                 dt = t_span[step + 1] - t
             x[:, :, :prompt_len] = 0
 
-        return sol[-1]
+            if step_callback is not None:
+                step_callback(step, total_steps)
+
+        return x
 
     def forward(self, x1, x_lens, prompt_lens, mu, style, f0=None):
         """Computes diffusion loss

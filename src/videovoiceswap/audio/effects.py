@@ -13,6 +13,7 @@ from pedalboard import (
     Gain,
     HighpassFilter,
     HighShelfFilter,
+    Limiter,
     LowShelfFilter,
     Pedalboard,
     Plugin,
@@ -106,6 +107,53 @@ def convolve_with_rir(
     wet_sig = convolved[:min_len]
     mixed = (1.0 - wet) * dry + wet * wet_sig
     return mixed.astype(np.float32, copy=False)
+
+
+def match_rms_loudness(
+    processed: np.ndarray,
+    reference: np.ndarray,
+    *,
+    max_gain_db: float = 12.0,
+) -> np.ndarray:
+    """Match RMS loudness of `processed` to `reference` for seamless dialogue transitions."""
+    proc = np.asarray(processed, dtype=np.float32)
+    ref = np.asarray(reference, dtype=np.float32)
+    if proc.size == 0 or ref.size == 0:
+        return proc
+
+    # Measure active RMS (ignore pure silence frames below -50 dBFS)
+    ref_active = ref[np.abs(ref) > 3e-3]
+    proc_active = proc[np.abs(proc) > 3e-3]
+    if ref_active.size < 64 or proc_active.size < 64:
+        return proc
+
+    ref_rms = float(np.sqrt(np.mean(ref_active**2)))
+    proc_rms = float(np.sqrt(np.mean(proc_active**2)))
+    if proc_rms < 1e-6 or ref_rms < 1e-6:
+        return proc
+
+    max_ratio = float(10.0 ** (max_gain_db / 20.0))
+    ratio = float(np.clip(ref_rms / proc_rms, 1.0 / max_ratio, max_ratio))
+    scaled = proc * ratio
+    peak = float(np.max(np.abs(scaled)))
+    if peak > 0.98:
+        scaled = scaled * (0.98 / peak)
+    return scaled.astype(np.float32, copy=False)
+
+
+def apply_master_limiter(
+    audio: np.ndarray,
+    sr: int,
+    *,
+    ceiling_db: float = -1.0,
+) -> np.ndarray:
+    """Apply a transparent broadcast true-peak limiter to prevent clipping on export."""
+    if audio.size == 0:
+        return audio.astype(np.float32, copy=False)
+    pb_in, was_2d = _to_pedalboard_layout(audio)
+    board = Pedalboard([Limiter(threshold_db=float(ceiling_db), release_ms=60.0)])
+    limited = _from_pedalboard_layout(board(pb_in, sample_rate=sr), was_2d)
+    return limited.astype(np.float32, copy=False)
 
 
 def apply_segment_effects(

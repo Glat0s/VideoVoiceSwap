@@ -1,10 +1,10 @@
-"""High-performance QPixmap-cached, zoomable WaveformWidget."""
+"""High-performance QPixmap-cached, zoomable WaveformWidget with hover timecode & markers."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -19,6 +19,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget
 
 from videovoiceswap.audio.waveform import WaveformEnvelope
+from videovoiceswap.ui.theme import format_timecode
 
 
 @dataclass(slots=True)
@@ -30,21 +31,30 @@ class VisualMarker:
 
 
 class WaveformWidget(QWidget):
-    """Interactive audio waveform with cached QPixmap rendering, zoom/pan, and markers."""
+    """Interactive audio waveform with cached QPixmap rendering, zoom/pan, hover line, and markers."""
 
     clickedPosition = Signal(float)
     selectionFinalized = Signal(float, float)
+    selectionChanged = Signal(object, object)  # (start_s | None, end_s | None)
     markerClicked = Signal(float, float)
+    hoverPositionChanged = Signal(float)  # -1.0 when mouse leaves
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setMinimumHeight(96)
+        self.setMinimumHeight(112)
         self.setMouseTracking(True)
+        self.setToolTip(
+            "Waveform Controls:\n"
+            "• Click: Seek playback cursor\n"
+            "• Click & Drag: Select a time range\n"
+            "• Right-click: Clear selection\n"
+            "• Mouse Wheel: Zoom in / out around cursor\n"
+            "• Shift + Drag (or Middle-Drag): Pan horizontally"
+        )
 
         self._envelope: WaveformEnvelope | None = None
         self.duration_sec: float = 0.0
 
-        # Viewport in seconds for zoom & pan
         self._view_start_s: float = 0.0
         self._view_end_s: float = 0.0
 
@@ -59,16 +69,19 @@ class WaveformWidget(QWidget):
         self._pan_anchor_x: float = 0.0
         self._pan_anchor_view_start: float = 0.0
         self._cursor_handle_px: float = 10.0
+        self._hover_time_s: float | None = None
 
         self._markers: list[VisualMarker] = []
         self._waveform_pixmap: QPixmap | None = None
         self._pixmap_dirty: bool = True
 
-        self._bg_color = QColor(24, 26, 32)
-        self._ruler_color = QColor(150, 158, 175)
-        self._wave_pen = QPen(QColor(66, 165, 245, 220), 1.0)
-        self._cursor_pen = QPen(QColor(239, 83, 80), 2.0)
-        self._selection_brush = QBrush(QColor(66, 165, 245, 65))
+        self._bg_color = QColor(17, 20, 28)
+        self._ruler_bg = QColor(24, 29, 40)
+        self._ruler_color = QColor(156, 168, 192)
+        self._wave_pen = QPen(QColor(79, 172, 254, 230), 1.0)
+        self._cursor_pen = QPen(QColor(248, 113, 113), 2.0)
+        self._hover_pen = QPen(QColor(255, 255, 255, 70), 1.0, Qt.PenStyle.DashLine)
+        self._selection_brush = QBrush(QColor(59, 130, 246, 70))
 
     def load_envelope(self, envelope: WaveformEnvelope | None) -> None:
         self._envelope = envelope
@@ -81,9 +94,36 @@ class WaveformWidget(QWidget):
         self.selection_end_sec = None
         self._is_selecting = False
         self._is_dragging_cursor = False
+        self._hover_time_s = None
         self._markers.clear()
         self._invalidate_cache()
+        self.selectionChanged.emit(None, None)
         self.update()
+
+    def zoom_by(self, factor: float, anchor_time_s: float | None = None) -> None:
+        if self.duration_sec <= 0:
+            return
+        old_span = self._view_end_s - self._view_start_s
+        if old_span <= 0:
+            return
+        center = (
+            anchor_time_s if anchor_time_s is not None else (self._view_start_s + old_span / 2.0)
+        )
+        new_span = max(min(self.duration_sec, old_span * factor), min(self.duration_sec, 0.5))
+        ratio = (center - self._view_start_s) / old_span
+        new_start = max(0.0, center - ratio * new_span)
+        new_end = min(self.duration_sec, new_start + new_span)
+        new_start = max(0.0, new_end - new_span)
+        self._view_start_s = new_start
+        self._view_end_s = new_end
+        self._invalidate_cache()
+        self.update()
+
+    def zoom_in(self) -> None:
+        self.zoom_by(0.65)
+
+    def zoom_out(self) -> None:
+        self.zoom_by(1.5)
 
     def reset_zoom(self) -> None:
         self._view_start_s = 0.0
@@ -104,12 +144,15 @@ class WaveformWidget(QWidget):
     def set_selection(self, start_s: float, end_s: float) -> None:
         self.selection_start_sec = max(0.0, min(start_s, self.duration_sec))
         self.selection_end_sec = max(0.0, min(end_s, self.duration_sec))
+        s, e = self.get_current_selection()
+        self.selectionChanged.emit(s, e)
         self.update()
 
     def clear_selection(self) -> None:
         self.selection_start_sec = None
         self.selection_end_sec = None
         self._is_selecting = False
+        self.selectionChanged.emit(None, None)
         self.update()
 
     def get_current_selection(self) -> tuple[float | None, float | None]:
@@ -173,29 +216,30 @@ class WaveformWidget(QWidget):
         pix.fill(self._bg_color)
         painter = QPainter(pix)
 
-        ruler_h = 16
+        ruler_h = 20
+        painter.fillRect(0, 0, w, ruler_h, self._ruler_bg)
+        painter.setPen(QPen(QColor(44, 52, 70), 1))
+        painter.drawLine(0, ruler_h, w, ruler_h)
+
         wave_top = ruler_h
         wave_h = max(1, h - ruler_h)
         mid_y = wave_top + wave_h / 2.0
         amp_scale = wave_h / 2.2
 
-        # Center baseline
-        painter.setPen(QPen(QColor(55, 60, 72), 1))
+        painter.setPen(QPen(QColor(45, 53, 68), 1))
         painter.drawLine(0, int(mid_y), w, int(mid_y))
 
         if self._envelope is not None and self._envelope.num_bins > 0 and self.duration_sec > 0:
             span = self._view_end_s - self._view_start_s
-            # Time ruler ticks
             painter.setPen(QPen(self._ruler_color, 1))
-            num_ticks = max(2, min(10, w // 90))
+            num_ticks = max(2, min(12, w // 95))
             for i in range(num_ticks + 1):
                 t = self._view_start_s + (i / num_ticks) * span
                 x = int((i / num_ticks) * w)
-                painter.drawLine(x, 0, x, 5)
+                painter.drawLine(x, 0, x, 6)
                 if i < num_ticks:
-                    painter.drawText(x + 3, 12, f"{t:.1f}s")
+                    painter.drawText(x + 4, 14, format_timecode(t))
 
-            # Draw waveform from precomputed min/max bins
             env = self._envelope
             n_bins = env.num_bins
             start_bin = max(0, int((self._view_start_s / self.duration_sec) * n_bins))
@@ -210,18 +254,22 @@ class WaveformWidget(QWidget):
 
             for px in range(w):
                 b0 = int((px / w) * visible_bins)
-                b1 = max(b0 + 1, int(((px + 1) / w) * visible_bins))
-                b1 = min(b1, visible_bins)
+                b1 = min(visible_bins, max(b0 + 1, int(((px + 1) / w) * visible_bins)))
                 if b0 >= visible_bins:
                     break
                 lo = float(mins[b0:b1].min())
                 hi = float(maxs[b0:b1].max())
-                y_lo = mid_y - lo * amp_scale
-                y_hi = mid_y - hi * amp_scale
-                painter.drawLine(QPointF(px, y_lo), QPointF(px, y_hi))
+                painter.drawLine(
+                    QPointF(px, mid_y - lo * amp_scale),
+                    QPointF(px, mid_y - hi * amp_scale),
+                )
         else:
             painter.setPen(self._ruler_color)
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No audio loaded")
+            painter.drawText(
+                QRectF(0, ruler_h, w, wave_h),
+                Qt.AlignmentFlag.AlignCenter,
+                "Load an input video above to inspect the audio waveform",
+            )
 
         painter.end()
         self._waveform_pixmap = pix
@@ -245,22 +293,37 @@ class WaveformWidget(QWidget):
             return
 
         h = self.height()
+        ruler_h = 20
+
         # 1. Visual markers
         for m in self._markers:
             x0 = self._time_to_x(m.start_s)
             x1 = self._time_to_x(m.end_s)
             if x1 < 0 or x0 > self.width():
                 continue
-            painter.fillRect(QRectF(x0, 16, max(1.0, x1 - x0), h - 16), QBrush(m.color))
+            rect = QRectF(x0, ruler_h, max(2.0, x1 - x0), h - ruler_h)
+            painter.fillRect(rect, QBrush(m.color))
+            if m.label and (x1 - x0) > 48:
+                painter.setPen(QColor(240, 245, 255, 200))
+                painter.drawText(int(x0) + 4, ruler_h + 14, m.label[:24])
 
         # 2. Active drag selection
         sel_start, sel_end = self.get_current_selection()
         if sel_start is not None and sel_end is not None:
             sx0 = self._time_to_x(sel_start)
             sx1 = self._time_to_x(sel_end)
-            painter.fillRect(QRectF(sx0, 16, max(1.0, sx1 - sx0), h - 16), self._selection_brush)
+            painter.fillRect(
+                QRectF(sx0, ruler_h, max(1.0, sx1 - sx0), h - ruler_h), self._selection_brush
+            )
 
-        # 3. Playback cursor
+        # 3. Hover guide line + floating time pill
+        if self._hover_time_s is not None:
+            hx = self._time_to_x(self._hover_time_s)
+            if 0 <= hx <= self.width():
+                painter.setPen(self._hover_pen)
+                painter.drawLine(QPointF(hx, ruler_h), QPointF(hx, h))
+
+        # 4. Playback cursor
         if self.show_playback_cursor:
             cx = self._time_to_x(self.playback_cursor_pos_sec)
             if 0 <= cx <= self.width():
@@ -269,30 +332,27 @@ class WaveformWidget(QWidget):
 
         painter.end()
 
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hover_time_s = None
+        self.hoverPositionChanged.emit(-1.0)
+        self.update()
+        super().leaveEvent(event)
+
     def wheelEvent(self, event: QWheelEvent) -> None:
-        """Zoom horizontally around the mouse cursor."""
         if self.duration_sec <= 0:
             return
         delta = event.angleDelta().y()
         if delta == 0:
             return
         factor = 0.8 if delta > 0 else 1.25
-        cursor_t = self._x_to_time(event.position().x())
-        old_span = self._view_end_s - self._view_start_s
-        new_span = max(min(self.duration_sec, old_span * factor), min(self.duration_sec, 0.5))
-
-        ratio = (cursor_t - self._view_start_s) / old_span if old_span > 0 else 0.5
-        new_start = max(0.0, cursor_t - ratio * new_span)
-        new_end = min(self.duration_sec, new_start + new_span)
-        new_start = max(0.0, new_end - new_span)
-
-        self._view_start_s = new_start
-        self._view_end_s = new_end
-        self._invalidate_cache()
-        self.update()
+        self.zoom_by(factor, anchor_time_s=self._x_to_time(event.position().x()))
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if self.duration_sec <= 0:
+            return
+
+        if event.button() == Qt.MouseButton.RightButton:
+            self.clear_selection()
             return
 
         x = event.position().x()
@@ -330,6 +390,10 @@ class WaveformWidget(QWidget):
         if self.duration_sec <= 0:
             return
         x = event.position().x()
+        t = self._x_to_time(x)
+        self._hover_time_s = t
+        self.hoverPositionChanged.emit(t)
+
         if self._is_panning and self.width() > 0:
             span = self._view_end_s - self._view_start_s
             dt = -((x - self._pan_anchor_x) / self.width()) * span
@@ -337,14 +401,14 @@ class WaveformWidget(QWidget):
             self._view_start_s = new_start
             self._view_end_s = new_start + span
             self._invalidate_cache()
-            self.update()
         elif self._is_dragging_cursor:
-            t = self._x_to_time(x)
             self.set_playback_cursor(t)
             self.clickedPosition.emit(t)
         elif self._is_selecting:
-            self.selection_end_sec = self._x_to_time(x)
-            self.update()
+            self.selection_end_sec = t
+            s, e = self.get_current_selection()
+            self.selectionChanged.emit(s, e)
+        self.update()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if self._is_panning:
@@ -361,6 +425,7 @@ class WaveformWidget(QWidget):
                 self._is_selecting = False
                 self.selection_end_sec = t
                 start, end = self.get_current_selection()
+                self.selectionChanged.emit(start, end)
                 if start is not None and end is not None:
                     self.selectionFinalized.emit(start, end)
                 self.update()

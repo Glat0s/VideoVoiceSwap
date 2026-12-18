@@ -10,6 +10,9 @@ from videovoiceswap.domain.markers import (
 from videovoiceswap.domain.params import (
     DemucsParams,
     EnvironmentPreset,
+    InferenceBackend,
+    PerformanceConfig,
+    QualityPreset,
     SceneDetectParams,
     VCParams,
 )
@@ -18,7 +21,10 @@ from videovoiceswap.domain.project import ProjectState
 __all__ = [
     "DemucsParams",
     "EnvironmentPreset",
+    "InferenceBackend",
+    "PerformanceConfig",
     "ProjectState",
+    "QualityPreset",
     "RirMarker",
     "RirMode",
     "SceneDetectParams",

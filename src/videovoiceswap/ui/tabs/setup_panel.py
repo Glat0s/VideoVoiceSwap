@@ -1,9 +1,8 @@
-"""Top setup & configuration panel (files, global config, VC params, scene detection)."""
+"""Top project bar, quality presets, one-click auto export, and live workflow stepper."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QDoubleValidator
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -13,316 +12,258 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
-    QScrollArea,
-    QSlider,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from videovoiceswap.domain.params import EnvironmentPreset, SceneDetectParams, VCParams
+from videovoiceswap.domain.params import QualityPreset
 
 
 class SetupPanel(QWidget):
-    """Top row containing Input Files on the left and tabbed configuration on the right."""
+    """Clean top workspace header: Project Files + Quality Preset + One-Click Auto Pipeline."""
 
     selectVideoRequested = Signal()
     selectTargetAudioRequested = Signal()
+    playTargetAudioRequested = Signal()
     cleanTargetAudioRequested = Signal()
     selectOutputDirRequested = Signal()
-    calculateRt60Requested = Signal()
-    environmentChanged = Signal(EnvironmentPreset)
+    openOutputDirRequested = Signal()
+    qualityPresetChanged = Signal(QualityPreset)
+    autoProcessRequested = Signal()
+    openPerformanceDialogRequested = Signal()
 
-    def __init__(self, initial_hf_token: str = "", parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setMinimumHeight(215)
-        self._video_fps: float | None = None
-        self._build_ui(initial_hf_token)
+        self._build_ui()
         self._connect_signals()
 
-    def _build_ui(self, initial_hf_token: str) -> None:
-        root = QHBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(6)
 
-        # --- Left: Input Files ---
+        top_row = QHBoxLayout()
+        top_row.setSpacing(10)
+
+        # --- Left Card: Project Files ---
         files_group = QGroupBox("Project Files")
-        files_layout = QVBoxLayout(files_group)
+        files_grid = QGridLayout(files_group)
+        files_grid.setVerticalSpacing(6)
+        files_grid.setHorizontalSpacing(6)
 
-        vid_row = QHBoxLayout()
+        lbl_vid = QLabel("Source Video:")
+        lbl_vid.setToolTip("The input video (.mp4, .mkv, .mov, .avi) whose voice you want to swap.")
         self.video_edit = QLineEdit()
         self.video_edit.setReadOnly(True)
-        self.video_edit.setPlaceholderText("No input video selected")
-        self.video_btn = QPushButton("Select Video")
-        vid_row.addWidget(self.video_edit, 1)
-        vid_row.addWidget(self.video_btn)
-        files_layout.addLayout(vid_row)
+        self.video_edit.setPlaceholderText("Select an input video to begin...")
+        self.video_edit.setToolTip("Currently loaded source video.")
+        self.video_btn = QPushButton("Browse Video...")
+        self.video_btn.setToolTip(
+            "Select the source video file. Audio will be extracted via FFmpeg and full audio auto-marked."
+        )
+        files_grid.addWidget(lbl_vid, 0, 0)
+        files_grid.addWidget(self.video_edit, 0, 1, 1, 2)
+        files_grid.addWidget(self.video_btn, 0, 3)
 
-        tgt_row = QHBoxLayout()
+        lbl_tgt = QLabel("Target Voice:")
+        lbl_tgt.setToolTip(
+            "A clean 5-25 second reference voice clip (.wav, .mp3, .flac, .m4a) of the target speaker."
+        )
         self.target_edit = QLineEdit()
         self.target_edit.setReadOnly(True)
-        self.target_edit.setPlaceholderText("No target voice audio selected")
-        self.target_btn = QPushButton("Select Target Audio")
-        self.clean_target_btn = QPushButton("Clean Target")
+        self.target_edit.setPlaceholderText("Select a 5-25s clean reference voice clip...")
+        self.target_edit.setToolTip(
+            "Reference voice used for zero-shot conversion. Cleaner clips give better timbre similarity."
+        )
+        self.target_btn = QPushButton("Browse Voice...")
+        self.target_btn.setToolTip(
+            "Choose the target voice audio file. Non-WAV files (MP3/M4A/FLAC) are converted automatically."
+        )
+        self.play_target_btn = QPushButton("Listen")
+        self.play_target_btn.setEnabled(False)
+        self.play_target_btn.setToolTip("Preview the currently selected target reference voice.")
+        self.clean_target_btn = QPushButton("Clean Noise")
         self.clean_target_btn.setEnabled(False)
         self.clean_target_btn.setToolTip(
-            "Apply ClearVoice speech enhancement (MossFormer2_SE_48K) to the target voice."
+            "Run ClearVoice (MossFormer2 48kHz) speech enhancement to strip background noise/reverb "
+            "from the target reference voice for cleaner conversion."
         )
-        tgt_row.addWidget(self.target_edit, 1)
-        tgt_row.addWidget(self.target_btn)
-        tgt_row.addWidget(self.clean_target_btn)
-        files_layout.addLayout(tgt_row)
+        files_grid.addWidget(lbl_tgt, 1, 0)
+        files_grid.addWidget(self.target_edit, 1, 1)
+        files_grid.addWidget(self.play_target_btn, 1, 2)
+        tgt_btns = QHBoxLayout()
+        tgt_btns.setSpacing(4)
+        tgt_btns.addWidget(self.target_btn)
+        tgt_btns.addWidget(self.clean_target_btn)
+        files_grid.addLayout(tgt_btns, 1, 3)
 
-        out_row = QHBoxLayout()
+        lbl_out = QLabel("Output Folder:")
+        lbl_out.setToolTip("Folder where the exported MP4 video will be saved.")
         self.output_dir_edit = QLineEdit()
         self.output_dir_edit.setReadOnly(True)
-        self.output_dir_edit.setPlaceholderText("No output directory selected")
-        self.output_dir_btn = QPushButton("Select Output Dir")
-        out_row.addWidget(self.output_dir_edit, 1)
-        out_row.addWidget(self.output_dir_btn)
-        files_layout.addLayout(out_row)
+        self.output_dir_edit.setPlaceholderText("Select an output folder for exported videos...")
+        self.output_dir_btn = QPushButton("Choose Folder...")
+        self.output_dir_btn.setToolTip("Select the destination folder for exported MP4 videos.")
+        self.open_output_btn = QPushButton("Open")
+        self.open_output_btn.setEnabled(False)
+        self.open_output_btn.setToolTip("Open the output folder in your system file explorer.")
+        files_grid.addWidget(lbl_out, 2, 0)
+        files_grid.addWidget(self.output_dir_edit, 2, 1, 1, 2)
+        out_btns = QHBoxLayout()
+        out_btns.setSpacing(4)
+        out_btns.addWidget(self.output_dir_btn)
+        out_btns.addWidget(self.open_output_btn)
+        files_grid.addLayout(out_btns, 2, 3)
+        files_grid.setColumnStretch(1, 1)
 
-        root.addWidget(files_group, 1)
+        top_row.addWidget(files_group, 3)
 
-        # --- Right: Tabbed Settings ---
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setMinimumWidth(360)
+        # --- Right Card: Quality Preset & One-Click Auto Pipeline ---
+        express_group = QGroupBox("Smart Quality & Express Export")
+        express_layout = QVBoxLayout(express_group)
+        express_layout.setSpacing(8)
 
-        self.tabs = QTabWidget()
-
-        # Tab 0: Global Config (no longer hidden inside a collapsed checkbox!)
-        global_tab = QWidget()
-        global_grid = QGridLayout(global_tab)
-
-        global_grid.addWidget(QLabel("Environment Preset:"), 0, 0)
-        self.environment_combo = QComboBox()
-        for preset in EnvironmentPreset:
-            self.environment_combo.addItem(preset.value, preset)
-        global_grid.addWidget(self.environment_combo, 0, 1)
-
-        global_grid.addWidget(QLabel("Room Dim (X,Y,Z m):"), 0, 2)
-        self.room_dim_edit = QLineEdit("6.0,4.0,2.8")
-        global_grid.addWidget(self.room_dim_edit, 0, 3)
-
-        self.calc_rt60_btn = QPushButton("Estimate Source RT60 (Fast)")
-        global_grid.addWidget(self.calc_rt60_btn, 1, 0, 1, 2)
-
-        global_grid.addWidget(QLabel("Estimated RT60 (s):"), 1, 2)
-        self.rt60_display_edit = QLineEdit()
-        self.rt60_display_edit.setReadOnly(True)
-        self.rt60_display_edit.setPlaceholderText("N/A")
-        global_grid.addWidget(self.rt60_display_edit, 1, 3)
-
-        global_grid.addWidget(QLabel("HF Token (Diarization):"), 2, 0)
-        self.hf_token_edit = QLineEdit(initial_hf_token)
-        self.hf_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.hf_token_edit.setPlaceholderText("Loaded from .env HF_TOKEN or paste token here")
-        global_grid.addWidget(self.hf_token_edit, 2, 1, 1, 3)
-
-        self.tabs.addTab(global_tab, "Global Config")
-
-        # Tab 1: Voice Conversion Params
-        vc_tab = QWidget()
-        vc_layout = QVBoxLayout(vc_tab)
-        vc_grid = QGridLayout()
-
-        vc_grid.addWidget(QLabel("Diffusion Steps:"), 0, 0)
-        self.diffusion_slider = QSlider(Qt.Orientation.Horizontal)
-        self.diffusion_slider.setRange(10, 100)
-        self.diffusion_slider.setValue(25)
-        self.diffusion_label = QLabel("25")
-        vc_grid.addWidget(self.diffusion_slider, 0, 1)
-        vc_grid.addWidget(self.diffusion_label, 0, 2)
-
-        vc_grid.addWidget(QLabel("Length Adjust:"), 1, 0)
-        self.length_slider = QSlider(Qt.Orientation.Horizontal)
-        self.length_slider.setRange(50, 150)
-        self.length_slider.setValue(100)
-        self.length_label = QLabel("1.00")
-        vc_grid.addWidget(self.length_slider, 1, 1)
-        vc_grid.addWidget(self.length_label, 1, 2)
-
-        vc_grid.addWidget(QLabel("CFG Rate:"), 2, 0)
-        self.cfg_slider = QSlider(Qt.Orientation.Horizontal)
-        self.cfg_slider.setRange(10, 200)
-        self.cfg_slider.setValue(70)
-        self.cfg_label = QLabel("0.70")
-        vc_grid.addWidget(self.cfg_slider, 2, 1)
-        vc_grid.addWidget(self.cfg_label, 2, 2)
-
-        vc_grid.addWidget(QLabel("Pitch Shift (st):"), 3, 0)
-        self.pitch_slider = QSlider(Qt.Orientation.Horizontal)
-        self.pitch_slider.setRange(-12, 12)
-        self.pitch_slider.setValue(0)
-        self.pitch_label = QLabel("0")
-        vc_grid.addWidget(self.pitch_slider, 3, 1)
-        vc_grid.addWidget(self.pitch_label, 3, 2)
-
-        vc_layout.addLayout(vc_grid)
-
-        f0_row = QHBoxLayout()
-        self.f0_checkbox = QCheckBox("F0 Conditioned (Singing / 44kHz)")
-        self.auto_f0_checkbox = QCheckBox("Auto Adjust F0")
-        self.auto_f0_checkbox.setChecked(True)
-        f0_row.addWidget(self.f0_checkbox)
-        f0_row.addWidget(self.auto_f0_checkbox)
-        vc_layout.addLayout(f0_row)
-
-        self.tabs.addTab(vc_tab, "Voice Conversion")
-
-        # Tab 2: Source Pre-process
-        pre_tab = QWidget()
-        pre_layout = QVBoxLayout(pre_tab)
-        self.reduce_echo_checkbox = QCheckBox(
-            "Reduce Source Echo (ClearVoice SE before Voice Conversion)"
+        preset_row = QHBoxLayout()
+        preset_lbl = QLabel("Quality Preset:")
+        preset_lbl.setToolTip("Applies curated best-quality defaults for Seed-VC voice conversion.")
+        self.quality_combo = QComboBox()
+        for preset in QualityPreset:
+            self.quality_combo.addItem(preset.value, preset.value)
+        self.quality_combo.setToolTip(
+            "• High Quality (Recommended): 35 diffusion steps, auto echo cleanup, auto loudness matching.\n"
+            "• Studio / Singing (44.1 kHz F0): 45 steps with RMVPE pitch tracking and 44.1 kHz BigVGAN.\n"
+            "• Fast Preview: 18 steps for rapid drafts."
         )
-        pre_layout.addWidget(self.reduce_echo_checkbox)
-        thr_row = QHBoxLayout()
-        thr_row.addWidget(QLabel("RT60 Threshold (s):"))
-        self.echo_rt60_threshold_edit = QLineEdit("0.7")
-        thr_row.addWidget(self.echo_rt60_threshold_edit)
-        pre_layout.addLayout(thr_row)
-        pre_layout.addStretch(1)
-        self.tabs.addTab(pre_tab, "Source Pre-process")
-
-        # Tab 3: Scene Detection
-        sd_tab = QWidget()
-        sd_grid = QGridLayout(sd_tab)
-        sd_grid.addWidget(QLabel("Detector:"), 0, 0)
-        self.sd_detector_combo = QComboBox()
-        self.sd_detector_combo.addItems(
-            [
-                "ContentDetector (Default)",
-                "HashDetector (Faster)",
-                "AdaptiveDetector",
-                "HistogramDetector (Faster)",
-            ]
+        self.perf_btn = QPushButton("GPU / Engine...")
+        self.perf_btn.setToolTip(
+            "Configure hardware acceleration: PyTorch BF16/TF32/FlashAttention, torch.compile, "
+            "ONNX Runtime (CUDA/TensorRT EP), BigVGAN CUDA kernel, and VRAM management."
         )
-        sd_grid.addWidget(self.sd_detector_combo, 0, 1, 1, 2)
+        preset_row.addWidget(preset_lbl)
+        preset_row.addWidget(self.quality_combo, 1)
+        preset_row.addWidget(self.perf_btn)
+        express_layout.addLayout(preset_row)
 
-        self.sd_auto_downscale_cb = QCheckBox("Auto Downscale (Recommended)")
-        self.sd_auto_downscale_cb.setChecked(True)
-        sd_grid.addWidget(self.sd_auto_downscale_cb, 1, 0, 1, 2)
+        self.auto_clean_target_cb = QCheckBox("Auto-clean target voice noise before swapping")
+        self.auto_clean_target_cb.setChecked(True)
+        self.auto_clean_target_cb.setToolTip(
+            "Automatically runs ClearVoice speech enhancement on your target reference voice during "
+            "One-Click Auto Process so background noise in the reference clip does not bleed into output."
+        )
+        express_layout.addWidget(self.auto_clean_target_cb)
 
-        self.sd_manual_downscale_edit = QLineEdit("1")
-        sd_grid.addWidget(self.sd_manual_downscale_edit, 1, 2)
+        self.auto_process_btn = QPushButton("One-Click Auto Swap, Match Acoustics & Export")
+        self.auto_process_btn.setProperty("variant", "express")
+        self.auto_process_btn.setToolTip(
+            "Automatically executes the full best-quality pipeline in one click:\n"
+            "1. Cleans target voice (if checked)\n"
+            "2. Converts marked sections (or full video) with Seed-VC + loudness matching\n"
+            "3. Detects scene changes & matches room acoustics with Speech2RIR\n"
+            "4. Preserves original background music/ambience with Demucs\n"
+            "5. Exports a broadcast-limited 256k AAC MP4 (and populates all tabs for fine-tuning)"
+        )
+        express_layout.addWidget(self.auto_process_btn)
 
-        sd_grid.addWidget(QLabel("Check 1 frame / (s):"), 2, 0)
-        self.sd_interval_edit = QLineEdit("0.5")
-        val = QDoubleValidator(0.01, 3600.0, 2)
-        val.setNotation(QDoubleValidator.Notation.StandardNotation)
-        self.sd_interval_edit.setValidator(val)
-        sd_grid.addWidget(self.sd_interval_edit, 2, 1)
-        self.sd_frame_skip_label = QLabel("Skip: 0 frames")
-        sd_grid.addWidget(self.sd_frame_skip_label, 2, 2)
+        top_row.addWidget(express_group, 2)
+        outer.addLayout(top_row)
 
-        sd_grid.addWidget(QLabel("Content Threshold:"), 3, 0)
-        self.sd_threshold_edit = QLineEdit("27.0")
-        sd_grid.addWidget(self.sd_threshold_edit, 3, 1, 1, 2)
-        self.tabs.addTab(sd_tab, "Scene Detection")
+        # --- Workflow Progress Stepper + Contextual Next-Step Hint ---
+        stepper_row = QHBoxLayout()
+        stepper_row.setSpacing(6)
+        self.step1_pill = QLabel("1. Load Files")
+        self.step2_pill = QLabel("2. Voice Swap")
+        self.step3_pill = QLabel("3. Match Acoustics")
+        self.step4_pill = QLabel("4. Export Video")
+        for pill in (self.step1_pill, self.step2_pill, self.step3_pill, self.step4_pill):
+            pill.setProperty("role", "step_pending")
 
-        scroll.setWidget(self.tabs)
-        root.addWidget(scroll, 2)
+        self.next_hint_label = QLabel(
+            "Start by selecting a Source Video, a clean Target Voice clip, and an Output Folder."
+        )
+        self.next_hint_label.setProperty("role", "hint")
+
+        stepper_row.addWidget(self.step1_pill)
+        stepper_row.addWidget(QLabel("→"))
+        stepper_row.addWidget(self.step2_pill)
+        stepper_row.addWidget(QLabel("→"))
+        stepper_row.addWidget(self.step3_pill)
+        stepper_row.addWidget(QLabel("→"))
+        stepper_row.addWidget(self.step4_pill)
+        stepper_row.addSpacing(10)
+        stepper_row.addWidget(self.next_hint_label, 1)
+        outer.addLayout(stepper_row)
 
     def _connect_signals(self) -> None:
         self.video_btn.clicked.connect(self.selectVideoRequested)
         self.target_btn.clicked.connect(self.selectTargetAudioRequested)
+        self.play_target_btn.clicked.connect(self.playTargetAudioRequested)
         self.clean_target_btn.clicked.connect(self.cleanTargetAudioRequested)
         self.output_dir_btn.clicked.connect(self.selectOutputDirRequested)
-        self.calc_rt60_btn.clicked.connect(self.calculateRt60Requested)
+        self.open_output_btn.clicked.connect(self.openOutputDirRequested)
+        self.auto_process_btn.clicked.connect(self.autoProcessRequested)
+        self.perf_btn.clicked.connect(self.openPerformanceDialogRequested)
+        self.quality_combo.currentIndexChanged.connect(self._emit_quality_preset)
 
-        self.diffusion_slider.valueChanged.connect(lambda v: self.diffusion_label.setText(str(v)))
-        self.length_slider.valueChanged.connect(
-            lambda v: self.length_label.setText(f"{v / 100.0:.2f}")
-        )
-        self.cfg_slider.valueChanged.connect(lambda v: self.cfg_label.setText(f"{v / 100.0:.2f}"))
-        self.pitch_slider.valueChanged.connect(lambda v: self.pitch_label.setText(str(v)))
-        self.sd_interval_edit.textChanged.connect(self._recalc_frame_skip)
-        self.environment_combo.currentIndexChanged.connect(self._on_env_changed)
+    def _emit_quality_preset(self) -> None:
+        raw = self.quality_combo.currentData()
+        try:
+            preset = QualityPreset(raw)
+        except ValueError:
+            preset = QualityPreset.HIGH_QUALITY
+        self.qualityPresetChanged.emit(preset)
 
-    def _on_env_changed(self) -> None:
-        preset = self.current_environment()
-        dims = preset.default_room_dim
-        self.room_dim_edit.setText(",".join(f"{d:g}" for d in dims))
-        self.environmentChanged.emit(preset)
+    def current_quality_preset(self) -> QualityPreset:
+        raw = self.quality_combo.currentData()
+        try:
+            return QualityPreset(raw)
+        except ValueError:
+            return QualityPreset.HIGH_QUALITY
 
-    def set_video_fps(self, fps: float | None) -> None:
-        self._video_fps = fps
-        self._recalc_frame_skip()
+    def update_workflow_state(
+        self,
+        *,
+        has_files: bool,
+        has_swapped: bool,
+        has_preview: bool,
+        has_exported: bool,
+    ) -> None:
+        """Update stepper pills and contextual next-step hint."""
+        states = [
+            (self.step1_pill, "1. Load Files", has_files, not has_files),
+            (self.step2_pill, "2. Voice Swap", has_swapped, has_files and not has_swapped),
+            (self.step3_pill, "3. Match Acoustics", has_preview, has_swapped and not has_preview),
+            (self.step4_pill, "4. Export Video", has_exported, has_preview and not has_exported),
+        ]
+        for pill, base_text, done, active in states:
+            if done:
+                pill.setText(f"✓ {base_text}")
+                pill.setProperty("role", "step_done")
+            elif active:
+                pill.setText(f"● {base_text}")
+                pill.setProperty("role", "step_active")
+            else:
+                pill.setText(base_text)
+                pill.setProperty("role", "step_pending")
+            pill.style().unpolish(pill)
+            pill.style().polish(pill)
 
-    def _recalc_frame_skip(self) -> None:
-        skip = self.calculated_frame_skip()
-        if self._video_fps is None or self._video_fps <= 0:
-            self.sd_frame_skip_label.setText("Skip: N/A (no FPS)")
+        if not has_files:
+            self.next_hint_label.setText(
+                "Next: Select a Source Video, a clean Target Voice (5-25s), and an Output Folder."
+            )
+        elif not has_swapped:
+            self.next_hint_label.setText(
+                "Ready! Click 'One-Click Auto Swap, Match Acoustics & Export' above, or refine markers in Step 1."
+            )
+        elif not has_preview:
+            self.next_hint_label.setText(
+                "Voice swapped! In Step 2, click 'Auto Match Room Acoustics' then 'Render Final Mix Preview'."
+            )
+        elif not has_exported:
+            self.next_hint_label.setText(
+                "Preview ready! Audition A/B in Step 3, tweak per-segment EQ/RIR if needed, and click Export."
+            )
         else:
-            self.sd_frame_skip_label.setText(f"Skip: {skip} frames")
-
-    def calculated_frame_skip(self) -> int:
-        if self._video_fps is None or self._video_fps <= 0:
-            return 0
-        try:
-            sec = float(self.sd_interval_edit.text().strip())
-            if sec <= 0:
-                return 0
-            return max(0, round(self._video_fps * sec) - 1)
-        except ValueError:
-            return 0
-
-    def current_environment(self) -> EnvironmentPreset:
-        data = self.environment_combo.currentData()
-        if data is None:
-            return EnvironmentPreset.LIVING_ROOM
-        try:
-            return EnvironmentPreset(data)
-        except ValueError:
-            return EnvironmentPreset.LIVING_ROOM
-
-    def parse_room_dim(self) -> list[float]:
-        dims = [float(x.strip()) for x in self.room_dim_edit.text().split(",")]
-        if len(dims) != 3 or not all(d > 0 for d in dims):
-            raise ValueError("Room dimensions must be three positive comma-separated numbers.")
-        return dims
-
-    def get_vc_params(self) -> VCParams:
-        try:
-            thr = float(self.echo_rt60_threshold_edit.text())
-        except ValueError:
-            thr = 0.7
-        return VCParams(
-            diffusion_steps=self.diffusion_slider.value(),
-            length_adjust=self.length_slider.value() / 100.0,
-            inference_cfg_rate=self.cfg_slider.value() / 100.0,
-            f0_condition=self.f0_checkbox.isChecked(),
-            auto_f0_adjust=self.auto_f0_checkbox.isChecked(),
-            pitch_shift=self.pitch_slider.value(),
-            reduce_source_echo=self.reduce_echo_checkbox.isChecked(),
-            source_echo_rt60_threshold=thr,
-        )
-
-    def set_vc_params(self, params: VCParams) -> None:
-        self.diffusion_slider.setValue(params.diffusion_steps)
-        self.length_slider.setValue(int(round(params.length_adjust * 100)))
-        self.cfg_slider.setValue(int(round(params.inference_cfg_rate * 100)))
-        self.pitch_slider.setValue(params.pitch_shift)
-        self.f0_checkbox.setChecked(params.f0_condition)
-        self.auto_f0_checkbox.setChecked(params.auto_f0_adjust)
-        self.reduce_echo_checkbox.setChecked(params.reduce_source_echo)
-        self.echo_rt60_threshold_edit.setText(str(params.source_echo_rt60_threshold))
-
-    def get_scene_detect_params(self) -> SceneDetectParams:
-        detector = self.sd_detector_combo.currentText().split(" ")[0]
-        try:
-            manual_ds = max(1, int(self.sd_manual_downscale_edit.text()))
-        except ValueError:
-            manual_ds = 1
-        try:
-            threshold = float(self.sd_threshold_edit.text())
-        except ValueError:
-            threshold = 27.0
-        return SceneDetectParams(
-            detector_name=detector,
-            content_threshold=threshold,
-            use_auto_downscale=self.sd_auto_downscale_cb.isChecked(),
-            manual_downscale_factor=manual_ds,
-            frame_skip=self.calculated_frame_skip(),
-        )
+            self.next_hint_label.setText(
+                "Video exported! Click 'Open' next to Output Folder to watch, or tweak segments & re-export."
+            )
