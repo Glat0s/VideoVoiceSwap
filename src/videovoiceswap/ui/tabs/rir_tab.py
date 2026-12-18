@@ -17,7 +17,9 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QScrollArea,
     QSlider,
+    QSplitter,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -63,10 +65,11 @@ class RirTab(QWidget):
 
     def _build_ui(self) -> None:
         root = QHBoxLayout(self)
-        root.setSpacing(10)
+        root.setContentsMargins(6, 6, 6, 6)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        root.addWidget(splitter)
 
         # --- Left: Swapped Audio Waveform + A/B Source Comparison ---
-        left = QVBoxLayout()
         wf_group = QGroupBox("Swapped Audio Timeline (Pre-Acoustics)")
         wf_layout = QVBoxLayout(wf_group)
 
@@ -107,8 +110,7 @@ class RirTab(QWidget):
         ctrl.addWidget(self.reset_zoom_btn)
         wf_layout.addLayout(ctrl)
 
-        left.addWidget(wf_group, 1)
-        root.addLayout(left, 3)
+        splitter.addWidget(wf_group)
 
         # --- Right: Environment + Speech2RIR / Scene / Manual Controls ---
         right_group = QGroupBox("Step 2: Room Acoustics & RIR")
@@ -222,6 +224,7 @@ class RirTab(QWidget):
 
         seg_layout.addWidget(QLabel("RIR Markers (double-click to jump):"))
         self.rir_list = QListWidget()
+        self.rir_list.setMinimumHeight(80)
         self.rir_list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self.rir_list.setToolTip("Acoustic markers applied to each section. Double-click to seek.")
         seg_layout.addWidget(self.rir_list, 1)
@@ -321,7 +324,15 @@ class RirTab(QWidget):
             "Renders all RIR acoustics in parallel across CPU cores and opens Step 3 (Final Mix & Export)."
         )
         right_layout.addWidget(self.apply_preview_btn)
-        root.addWidget(right_group, 2)
+        right_scroll = QScrollArea()
+        right_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setWidget(right_group)
+        splitter.addWidget(right_scroll)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(6)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
 
     def _connect_signals(self) -> None:
         self.play_btn.clicked.connect(self.playRequested)

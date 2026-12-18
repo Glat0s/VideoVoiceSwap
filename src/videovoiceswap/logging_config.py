@@ -23,6 +23,11 @@ _NOISY_LOGGERS: tuple[str, ...] = (
     "pytorch_lightning",
     "lightning",
     "torch.utils.flop_counter",
+    "onnxscript",
+    "onnx_ir",
+    "torch.onnx",
+    "torch._dynamo",
+    "torch.fx",
 )
 
 

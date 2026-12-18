@@ -605,8 +605,9 @@ class SeedVCRunner:
             if bigvgan_onnx is not None:
                 vc_wave = bigvgan_onnx.run(vc_mel.float().cpu().numpy())[0, 0]
             else:
-                with torch.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=use_amp):
-                    vc_wave = bigvgan_fn(vc_mel.float())[0][0].float().cpu().numpy()
+                # Run BigVGAN vocoder in FP32 (+TF32) for maximum fidelity and compatibility
+                # with both PyTorch Conv1d and fused anti-aliased CUDA kernels.
+                vc_wave = bigvgan_fn(vc_mel.float())[0][0].float().cpu().numpy()
 
             if progress_callback:
                 pct = int((chunk_idx / num_chunks) * 100)

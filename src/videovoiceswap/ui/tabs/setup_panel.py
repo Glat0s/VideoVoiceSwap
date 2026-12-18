@@ -48,7 +48,8 @@ class SetupPanel(QWidget):
         # --- Left Card: Project Files ---
         files_group = QGroupBox("Project Files")
         files_grid = QGridLayout(files_group)
-        files_grid.setVerticalSpacing(6)
+        files_grid.setContentsMargins(6, 4, 6, 4)
+        files_grid.setVerticalSpacing(4)
         files_grid.setHorizontalSpacing(6)
 
         lbl_vid = QLabel("Source Video:")
@@ -121,7 +122,8 @@ class SetupPanel(QWidget):
         # --- Right Card: Quality Preset & One-Click Auto Pipeline ---
         express_group = QGroupBox("Smart Quality & Express Export")
         express_layout = QVBoxLayout(express_group)
-        express_layout.setSpacing(8)
+        express_layout.setContentsMargins(6, 4, 6, 4)
+        express_layout.setSpacing(5)
 
         preset_row = QHBoxLayout()
         preset_lbl = QLabel("Quality Preset:")
