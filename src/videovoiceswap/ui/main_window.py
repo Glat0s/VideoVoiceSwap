@@ -8,7 +8,14 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QSettings, QTimer, QUrl
-from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtGui import (
+    QAction,
+    QCloseEvent,
+    QDesktopServices,
+    QGuiApplication,
+    QKeySequence,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
@@ -128,7 +135,8 @@ class MainWindow(QMainWindow):
         self.settings = QSettings("VideoVoiceSwap", "VideoVoiceSwap")
 
         self.setWindowTitle("VideoVoiceSwap Studio v0.3")
-        self.resize(1540, 940)
+        self.setMinimumSize(900, 560)
+        self._apply_initial_geometry()
         self.setStyleSheet(DARK_STUDIO_QSS)
 
         # Session state
@@ -167,6 +175,21 @@ class MainWindow(QMainWindow):
         self._setup_timers()
         self._restore_preferences_ui()
         self._refresh_workflow_badges()
+
+    def _apply_initial_geometry(self) -> None:
+        """Fit initial window size cleanly within the active display (1080p & HiDPI safe)."""
+        target_w, target_h = 1360, 780
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            target_w = min(target_w, max(900, avail.width() - 48))
+            target_h = min(target_h, max(560, avail.height() - 48))
+            self.resize(target_w, target_h)
+            x = avail.x() + max(0, (avail.width() - target_w) // 2)
+            y = avail.y() + max(0, (avail.height() - target_h) // 2)
+            self.move(x, y)
+        else:
+            self.resize(target_w, target_h)
 
     def _restore_preferences_early(self) -> None:
         raw_perf = self.settings.value("performance_config", None)
@@ -261,7 +284,7 @@ class MainWindow(QMainWindow):
 
         self.log_box = QTextEdit()
         self.log_box.setReadOnly(True)
-        self.log_box.setFixedHeight(110)
+        self.log_box.setMaximumHeight(96)
         self.log_box.setVisible(False)
         layout.addWidget(self.log_box)
 

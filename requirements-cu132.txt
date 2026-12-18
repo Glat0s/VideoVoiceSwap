@@ -36,5 +36,6 @@ gdown>=5.2.0
 tqdm>=4.67.0
 torchinfo>=1.8.0
 onnx>=1.17.0
+onnxscript>=0.2.0
 onnxruntime-gpu>=1.21.0
 ninja>=1.11.1

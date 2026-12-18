@@ -19,7 +19,9 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QScrollArea,
     QSlider,
+    QSplitter,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -53,10 +55,11 @@ class FinalMixTab(QWidget):
 
     def _build_ui(self) -> None:
         root = QHBoxLayout(self)
-        root.setSpacing(10)
+        root.setContentsMargins(6, 6, 6, 6)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        root.addWidget(splitter)
 
         # --- Left: Final Mix Preview Waveform ---
-        left = QVBoxLayout()
         wf_group = QGroupBox("Final Mix Preview Timeline")
         wf_layout = QVBoxLayout(wf_group)
 
@@ -102,8 +105,7 @@ class FinalMixTab(QWidget):
         ctrl.addWidget(self.reset_zoom_btn)
         wf_layout.addLayout(ctrl)
 
-        left.addWidget(wf_group, 1)
-        root.addLayout(left, 3)
+        splitter.addWidget(wf_group)
 
         # --- Right: Per-Segment FX Rack, Demucs & Export ---
         right_group = QGroupBox("Step 3: Segment Polish, Background Mix & Export")
@@ -125,6 +127,7 @@ class FinalMixTab(QWidget):
         right_layout.addLayout(seg_hdr)
 
         self.segment_list = QListWidget()
+        self.segment_list.setMinimumHeight(80)
         self.segment_list.setToolTip(
             "Select a segment to edit its acoustics/effects, or double-click to audition."
         )
@@ -277,7 +280,15 @@ class FinalMixTab(QWidget):
             "peak limiting (-1 dB), and muxes losslessly with the original video stream via FFmpeg."
         )
         right_layout.addWidget(self.export_btn)
-        root.addWidget(right_group, 2)
+        right_scroll = QScrollArea()
+        right_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setWidget(right_group)
+        splitter.addWidget(right_scroll)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(6)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
 
     def _connect_signals(self) -> None:
         self.play_btn.clicked.connect(self.playRequested)

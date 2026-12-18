@@ -41,7 +41,7 @@ class WaveformWidget(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setMinimumHeight(112)
+        self.setMinimumHeight(80)
         self.setMouseTracking(True)
         self.setToolTip(
             "Waveform Controls:\n"

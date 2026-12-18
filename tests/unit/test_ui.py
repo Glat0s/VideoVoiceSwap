@@ -123,6 +123,8 @@ def test_performance_dialog_and_quality_preset_wiring(qtbot: Any) -> None:
 
     win = MainWindow(config=AppConfig())
     qtbot.addWidget(win)
+    # Must fit comfortably on 1920x1080 even at 150% DPI scaling (~720 logical px)
+    assert win.minimumSizeHint().height() <= 680
     studio_idx = win.setup_panel.quality_combo.findData(QualityPreset.STUDIO_SINGING.value)
     win.setup_panel.quality_combo.setCurrentIndex(studio_idx)
     assert win.swap_tab.get_vc_params().f0_condition is True

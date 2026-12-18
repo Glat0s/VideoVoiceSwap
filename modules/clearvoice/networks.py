@@ -107,7 +107,8 @@ class SpeechModel:
         from huggingface_hub import snapshot_download
         if not os.path.exists(checkpoint_dir):
             os.makedirs(checkpoint_dir)
-        print(f'downloading checkpoint for {model_name}')
+        if self.print:
+            print(f'downloading checkpoint for {model_name}')
         try:
             snapshot_download(repo_id=f'alibabasglab/{model_name}', local_dir=checkpoint_dir)
             return True

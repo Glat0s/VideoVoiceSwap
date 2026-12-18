@@ -51,9 +51,9 @@ QMenu::item:selected {
 QGroupBox {
     background-color: #1B1F2A;
     border: 1px solid #2B3142;
-    border-radius: 8px;
-    margin-top: 10px;
-    padding: 12px 10px 10px 10px;
+    border-radius: 7px;
+    margin-top: 8px;
+    padding: 8px 8px 6px 8px;
     font-weight: 600;
     color: #C8D3E6;
 }
@@ -151,8 +151,8 @@ QComboBox QAbstractItemView {
 QPushButton {
     background-color: #262C3C;
     border: 1px solid #374057;
-    border-radius: 6px;
-    padding: 6px 12px;
+    border-radius: 5px;
+    padding: 4px 10px;
     color: #E8EDF7;
     font-weight: 500;
 }
@@ -174,7 +174,7 @@ QPushButton[variant="primary"] {
     border: 1px solid #3B82F6;
     color: #FFFFFF;
     font-weight: 600;
-    padding: 8px 14px;
+    padding: 6px 12px;
 }
 QPushButton[variant="primary"]:hover {
     background-color: #1D4ED8;
@@ -190,7 +190,7 @@ QPushButton[variant="express"] {
     border: 1px solid #14B8A6;
     color: #FFFFFF;
     font-weight: 700;
-    padding: 9px 16px;
+    padding: 6px 14px;
     font-size: 13px;
 }
 QPushButton[variant="express"]:hover {
@@ -207,7 +207,7 @@ QPushButton[variant="success"] {
     border: 1px solid #22C55E;
     color: #FFFFFF;
     font-weight: 700;
-    padding: 9px 14px;
+    padding: 6px 12px;
 }
 QPushButton[variant="success"]:hover {
     background-color: #15803D;
@@ -337,6 +337,22 @@ QToolTip {
     border-radius: 5px;
     padding: 6px 8px;
     font-size: 12px;
+}
+
+QScrollArea {
+    border: none;
+    background: transparent;
+}
+QScrollArea > QWidget > QWidget {
+    background: transparent;
+}
+QSplitter::handle {
+    background-color: #252B3B;
+    border-radius: 2px;
+    margin: 4px 1px;
+}
+QSplitter::handle:hover {
+    background-color: #3B82F6;
 }
 
 QStatusBar {

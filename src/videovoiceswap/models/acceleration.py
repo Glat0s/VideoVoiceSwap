@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes.util
 import importlib.util
 import logging
 from dataclasses import dataclass
@@ -158,6 +159,19 @@ def maybe_compile_module(
         return module
 
 
+def _is_tensorrt_runtime_available() -> bool:
+    """Return True if TensorRT native libraries (nvinfer) or Python packages are present."""
+    if (
+        importlib.util.find_spec("tensorrt") is not None
+        or importlib.util.find_spec("tensorrt_libs") is not None
+    ):
+        return True
+    return (
+        ctypes.util.find_library("nvinfer_10") is not None
+        or ctypes.util.find_library("nvinfer") is not None
+    )
+
+
 class OnnxSessionWrapper:
     """Optional ONNX Runtime (TensorRT / CUDA EP) inference wrapper with cached export."""
 
@@ -190,8 +204,8 @@ class OnnxSessionWrapper:
 
         onnx_path.parent.mkdir(parents=True, exist_ok=True)
         if not onnx_path.exists():
+            was_device = next(model.parameters()).device
             try:
-                was_device = next(model.parameters()).device
                 model_cpu = model.to("cpu").eval()
                 with torch.inference_mode():
                     torch.onnx.export(
@@ -202,29 +216,44 @@ class OnnxSessionWrapper:
                         output_names=["output"],
                         dynamic_axes=dynamic_axes or {"input": {0: "batch"}, "output": {0: "batch"}},
                         opset_version=18,
+                        verbose=False,
                     )
-                model.to(was_device)
             except Exception as exc:
                 logger.warning("ONNX export failed for %s: %s", onnx_path.name, exc)
                 onnx_path.unlink(missing_ok=True)
                 return None
+            finally:
+                model.to(was_device)
+
+        if hasattr(ort, "preload_dlls"):
+            try:
+                ort.preload_dlls()
+            except Exception:
+                pass
 
         available = ort.get_available_providers()
         providers: list[Any] = []
         trt_ep = next((p for p in available if p.lower() == "tensorrtexecutionprovider"), None)
         if use_tensorrt and trt_ep is not None:
-            trt_opts: dict[str, Any] = {"trt_fp16_enable": True}
-            if trt_cache_dir is not None:
-                trt_cache_dir.mkdir(parents=True, exist_ok=True)
-                trt_opts["trt_engine_cache_enable"] = True
-                trt_opts["trt_engine_cache_path"] = str(trt_cache_dir)
-            providers.append((trt_ep, trt_opts))
+            if _is_tensorrt_runtime_available():
+                trt_opts: dict[str, Any] = {"trt_fp16_enable": True}
+                if trt_cache_dir is not None:
+                    trt_cache_dir.mkdir(parents=True, exist_ok=True)
+                    trt_opts["trt_engine_cache_enable"] = True
+                    trt_opts["trt_engine_cache_path"] = str(trt_cache_dir)
+                providers.append((trt_ep, trt_opts))
+            else:
+                logger.info(
+                    "TensorRT runtime (nvinfer_10) not found; using ONNX CUDAExecutionProvider for %s.",
+                    onnx_path.name,
+                )
         if "CUDAExecutionProvider" in available:
             providers.append("CUDAExecutionProvider")
         providers.append("CPUExecutionProvider")
 
         try:
             sess_opts = ort.SessionOptions()
+            sess_opts.log_severity_level = 3
             sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             session = ort.InferenceSession(str(onnx_path), sess_options=sess_opts, providers=providers)
             active = session.get_providers()[0]

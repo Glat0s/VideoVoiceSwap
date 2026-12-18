@@ -15,7 +15,9 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QScrollArea,
     QSlider,
+    QSplitter,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -55,10 +57,11 @@ class SwapTab(QWidget):
 
     def _build_ui(self, pyannote_available: bool, initial_hf_token: str) -> None:
         root = QHBoxLayout(self)
-        root.setSpacing(10)
+        root.setContentsMargins(6, 6, 6, 6)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        root.addWidget(splitter)
 
         # --- Left: Source Waveform & Transport ---
-        left = QVBoxLayout()
         wf_group = QGroupBox("Source Audio Timeline")
         wf_layout = QVBoxLayout(wf_group)
 
@@ -103,8 +106,7 @@ class SwapTab(QWidget):
         ctrl.addWidget(self.reset_zoom_btn)
         wf_layout.addLayout(ctrl)
 
-        left.addWidget(wf_group, 1)
-        root.addLayout(left, 3)
+        splitter.addWidget(wf_group)
 
         # --- Right: Markers, Diarization, and Contextual VC Tuning ---
         right_group = QGroupBox("Step 1 Controls")
@@ -130,6 +132,7 @@ class SwapTab(QWidget):
 
         manual_layout.addWidget(QLabel("Segments to Convert (double-click to jump):"))
         self.marker_list = QListWidget()
+        self.marker_list.setMinimumHeight(80)
         self.marker_list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self.marker_list.setToolTip(
             "Only these time ranges will be voice-converted; everything outside remains original audio.\n"
@@ -287,7 +290,15 @@ class SwapTab(QWidget):
             "Runs Seed-VC voice conversion on all listed markers and opens Step 2 (Acoustics / RIR)."
         )
         right_layout.addWidget(self.swap_btn)
-        root.addWidget(right_group, 2)
+        right_scroll = QScrollArea()
+        right_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setWidget(right_group)
+        splitter.addWidget(right_scroll)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(6)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
 
     def _connect_signals(self) -> None:
         self.play_btn.clicked.connect(self.playRequested)
