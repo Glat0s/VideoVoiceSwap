@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "videovoiceswap"
-version = "0.2.0"
+version = "0.3.0"
 description = "Zero-shot video voice conversion with Speech2RIR acoustics matching, speaker diarization, and background preservation."
 readme = "README.md"
 license = { file = "LICENSE" }
