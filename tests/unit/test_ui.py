@@ -64,3 +64,27 @@ def test_final_mix_tab_updates_marker_rir_mode(qtbot: Any) -> None:
     sim_idx = tab.rir_mode_combo.findData(RirMode.SIMULATED)
     tab.rir_mode_combo.setCurrentIndex(sim_idx)
     assert marker.mode == RirMode.SIMULATED
+
+
+def test_task_worker_failure_retires_cleanly(qtbot: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression test for `QThread: Destroyed while thread is still running` on worker error."""
+    from PySide6.QtWidgets import QMessageBox
+
+    from videovoiceswap.config import AppConfig
+    from videovoiceswap.ui.main_window import MainWindow
+
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args, **kwargs: None)
+    cfg = AppConfig()
+    win = MainWindow(config=cfg)
+    qtbot.addWidget(win)
+
+    def _boom() -> None:
+        raise RuntimeError("boom")
+
+    assert win._start_worker(_boom, on_success=lambda _r: None) is True
+    assert win._worker is not None
+    worker = win._worker
+    with qtbot.waitSignal(worker.finished, timeout=3000):
+        pass
+    assert win._worker is None
+    win.close()
