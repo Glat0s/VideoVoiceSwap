@@ -133,6 +133,7 @@ class MainWindow(QMainWindow):
         self._s2r_available = Speech2RIRRunner.is_available(self.config)
         self._clearvoice_available = ClearVoiceRunner.is_available(self.config)
         self._worker: TaskWorker | None = None
+        self._retired_workers: list[TaskWorker] = []
 
         self._build_menu()
         self._build_ui()
@@ -329,12 +330,29 @@ class MainWindow(QMainWindow):
         worker = TaskWorker(func, *args, **kwargs)
         worker.progress.connect(self._on_worker_progress)
         worker.log_message.connect(self.log_status)
-        worker.succeeded.connect(lambda res: self._finish_worker(on_success, res))
-        worker.failed.connect(self._on_worker_failed)
-        worker.cancelled.connect(self._on_worker_cancelled)
+        worker.succeeded.connect(lambda res, w=worker: self._finish_worker(w, on_success, res))
+        worker.failed.connect(lambda err, w=worker: self._on_worker_failed(w, err))
+        worker.cancelled.connect(lambda w=worker: self._on_worker_cancelled(w))
+        worker.finished.connect(lambda w=worker: self._cleanup_worker(w))
         self._worker = worker
         worker.start()
         return True
+
+    def _retire_worker(self, worker: TaskWorker) -> None:
+        """Detach active worker while preserving a strong reference until QThread.finished."""
+        if self._worker is worker:
+            self._worker = None
+        if worker not in self._retired_workers:
+            self._retired_workers.append(worker)
+        worker.wait(5000)
+
+    def _cleanup_worker(self, worker: TaskWorker) -> None:
+        """Safely release QThread after Qt confirms the OS thread has exited."""
+        if self._worker is worker:
+            self._worker = None
+        if worker in self._retired_workers:
+            self._retired_workers.remove(worker)
+        worker.deleteLater()
 
     def _on_worker_progress(self, value: int, desc: str) -> None:
         if self.progress_bar.maximum() == 0:
@@ -342,23 +360,23 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(value)
         self.statusBar().showMessage(f"{desc} ({value}%)")
 
-    def _finish_worker(self, callback: Any, result: Any) -> None:
-        self._worker = None
+    def _finish_worker(self, worker: TaskWorker, callback: Any, result: Any) -> None:
+        self._retire_worker(worker)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100)
         self._set_busy(False)
         callback(result)
 
-    def _on_worker_failed(self, err: str) -> None:
-        self._worker = None
+    def _on_worker_failed(self, worker: TaskWorker, err: str) -> None:
+        self._retire_worker(worker)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self._set_busy(False)
         self.log_status(f"Task failed: {err}", True)
         QMessageBox.critical(self, "Processing Error", err)
 
-    def _on_worker_cancelled(self) -> None:
-        self._worker = None
+    def _on_worker_cancelled(self, worker: TaskWorker) -> None:
+        self._retire_worker(worker)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self._set_busy(False)
