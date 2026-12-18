@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import Any
 
 from videovoiceswap.domain.params import SceneDetectParams
 from videovoiceswap.models.manager import ProgressCallback
@@ -47,6 +48,7 @@ def detect_scene_cuts(
         scene_manager.downscale = max(1, params.manual_downscale_factor)
 
     name = params.detector_name
+    detector: Any
     if name == "HashDetector":
         detector = HashDetector(threshold=0.25)
     elif name == "AdaptiveDetector":
