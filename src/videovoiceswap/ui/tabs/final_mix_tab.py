@@ -383,7 +383,11 @@ class FinalMixTab(QWidget):
         span = f"{format_timecode(m.start_s)}–{format_timecode(m.end_s)}"
         if m.mode == RirMode.SPEECH2RIR and m.s2r_rir_path:
             rt = f", RT60≈{m.estimated_rt60:.2f}s" if m.estimated_rt60 is not None else ""
-            tag = f"S2R {int(m.effects.rir_wet_mix * 100)}%{rt} ({Path(m.s2r_rir_path).stem})"
+            drr = f", DRR {m.estimated_drr_db:+.1f}dB" if m.estimated_drr_db is not None else ""
+            tag = (
+                f"S2R {int(round(m.effects.rir_wet_mix * 100))}%{rt}{drr} "
+                f"({Path(m.s2r_rir_path).stem})"
+            )
         elif m.mode == RirMode.SIMULATED:
             tag = f"Sim RT60={m.simulated_rir.rt60:.2f}s ({int(m.effects.rir_wet_mix * 100)}%)"
         else:

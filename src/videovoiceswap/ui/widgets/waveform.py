@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numpy as np
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
     QMouseEvent,
     QPainter,
+    QPainterPath,
     QPaintEvent,
     QPen,
     QPixmap,
@@ -72,6 +74,10 @@ class WaveformWidget(QWidget):
         self._hover_time_s: float | None = None
 
         self._markers: list[VisualMarker] = []
+        self._acoustic_times_s: np.ndarray | None = None
+        self._acoustic_rt60_s: np.ndarray | None = None
+        self._acoustic_drr_db: np.ndarray | None = None
+        self._acoustic_shifts_s: list[float] = []
         self._waveform_pixmap: QPixmap | None = None
         self._pixmap_dirty: bool = True
 
@@ -82,6 +88,8 @@ class WaveformWidget(QWidget):
         self._cursor_pen = QPen(QColor(248, 113, 113), 2.0)
         self._hover_pen = QPen(QColor(255, 255, 255, 70), 1.0, Qt.PenStyle.DashLine)
         self._selection_brush = QBrush(QColor(59, 130, 246, 70))
+        self._rt60_curve_pen = QPen(QColor(251, 191, 36, 225), 2.0)
+        self._shift_line_pen = QPen(QColor(56, 189, 248, 210), 1.5, Qt.PenStyle.DashLine)
 
     def load_envelope(self, envelope: WaveformEnvelope | None) -> None:
         self._envelope = envelope
@@ -96,9 +104,62 @@ class WaveformWidget(QWidget):
         self._is_dragging_cursor = False
         self._hover_time_s = None
         self._markers.clear()
+        self._acoustic_times_s = None
+        self._acoustic_rt60_s = None
+        self._acoustic_drr_db = None
+        self._acoustic_shifts_s.clear()
         self._invalidate_cache()
         self.selectionChanged.emit(None, None)
         self.update()
+
+    @property
+    def hover_time_s(self) -> float | None:
+        return self._hover_time_s
+
+    def set_acoustic_curve(
+        self,
+        times_s: np.ndarray | None,
+        rt60_s: np.ndarray | None,
+        drr_db: np.ndarray | None = None,
+        change_points_s: list[float] | None = None,
+    ) -> None:
+        """Overlay a time-varying RT60(t) trajectory curve and acoustic shift markers."""
+        if times_s is None or rt60_s is None or times_s.size == 0 or rt60_s.size == 0:
+            self._acoustic_times_s = None
+            self._acoustic_rt60_s = None
+            self._acoustic_drr_db = None
+            self._acoustic_shifts_s = []
+        else:
+            self._acoustic_times_s = np.asarray(times_s, dtype=np.float32)
+            self._acoustic_rt60_s = np.asarray(rt60_s, dtype=np.float32)
+            self._acoustic_drr_db = (
+                np.asarray(drr_db, dtype=np.float32) if drr_db is not None else None
+            )
+            self._acoustic_shifts_s = list(change_points_s or [])
+        self.update()
+
+    def sample_acoustic_at(self, time_s: float) -> tuple[float | None, float | None]:
+        """Return interpolated ``(rt60_s, drr_db)`` at ``time_s`` if an acoustic curve is loaded."""
+        if self._acoustic_times_s is None or self._acoustic_times_s.size == 0:
+            return None, None
+        t = float(
+            np.clip(time_s, float(self._acoustic_times_s[0]), float(self._acoustic_times_s[-1]))
+        )
+        rt60_val: float | None = None
+        if self._acoustic_rt60_s is not None:
+            valid_r = np.isfinite(self._acoustic_rt60_s)
+            if np.any(valid_r):
+                rt60_val = float(
+                    np.interp(t, self._acoustic_times_s[valid_r], self._acoustic_rt60_s[valid_r])
+                )
+        drr_val: float | None = None
+        if self._acoustic_drr_db is not None:
+            valid_d = np.isfinite(self._acoustic_drr_db)
+            if np.any(valid_d):
+                drr_val = float(
+                    np.interp(t, self._acoustic_times_s[valid_d], self._acoustic_drr_db[valid_d])
+                )
+        return rt60_val, drr_val
 
     def zoom_by(self, factor: float, anchor_time_s: float | None = None) -> None:
         if self.duration_sec <= 0:
@@ -306,6 +367,57 @@ class WaveformWidget(QWidget):
             if m.label and (x1 - x0) > 48:
                 painter.setPen(QColor(240, 245, 255, 200))
                 painter.drawText(int(x0) + 4, ruler_h + 14, m.label[:24])
+
+        # 1b. Time-varying RT60(t) acoustic curve & detected shift boundaries
+        if (
+            self._acoustic_times_s is not None
+            and self._acoustic_rt60_s is not None
+            and self._acoustic_times_s.size >= 1
+        ):
+            valid_mask = np.isfinite(self._acoustic_rt60_s)
+            if np.any(valid_mask):
+                peak_rt60 = float(np.max(self._acoustic_rt60_s[valid_mask]))
+                scale_max = max(1.2, min(3.5, peak_rt60 * 1.15))
+                curve_top = float(ruler_h + 6)
+                curve_bottom = float(h - 6)
+                curve_h = max(10.0, curve_bottom - curve_top)
+
+                # Vertical dashed markers at detected acoustic shifts
+                painter.setPen(self._shift_line_pen)
+                for t_shift in self._acoustic_shifts_s:
+                    sx = self._time_to_x(t_shift)
+                    if 0.0 <= sx <= self.width():
+                        painter.drawLine(QPointF(sx, ruler_h), QPointF(sx, h))
+
+                # Smooth amber RT60(t) polyline
+                path = QPainterPath()
+                started = False
+                for t_val, r_val in zip(self._acoustic_times_s, self._acoustic_rt60_s, strict=True):
+                    if not np.isfinite(r_val):
+                        started = False
+                        continue
+                    px = self._time_to_x(float(t_val))
+                    norm = max(0.0, min(1.0, float(r_val) / scale_max))
+                    py = curve_bottom - norm * curve_h
+                    if not started:
+                        path.moveTo(px, py)
+                        started = True
+                    else:
+                        path.lineTo(px, py)
+
+                painter.save()
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                painter.setPen(self._rt60_curve_pen)
+                painter.drawPath(path)
+                painter.restore()
+
+                # Compact top-right legend pill
+                legend = f"RT60(t) ≤{scale_max:.1f}s · {len(self._acoustic_shifts_s)} shift(s)"
+                pill_w = min(self.width() - 12, max(130, len(legend) * 6 + 16))
+                pill_rect = QRectF(self.width() - pill_w - 6, ruler_h + 4, pill_w, 18)
+                painter.fillRect(pill_rect, QBrush(QColor(15, 23, 42, 185)))
+                painter.setPen(QColor(251, 191, 36, 235))
+                painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, legend)
 
         # 2. Active drag selection
         sel_start, sel_end = self.get_current_selection()

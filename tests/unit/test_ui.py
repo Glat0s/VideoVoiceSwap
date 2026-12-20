@@ -157,10 +157,11 @@ def test_automation_preferences_and_rt60_disable(qtbot: Any, tmp_path: Any) -> N
     assert disabled.auto_advance_tabs is False
 
     cfg = AppConfig()
-    cfg.automation.auto_estimate_rt60_on_load = False
-    cfg.automation.auto_mark_full_audio_on_load = False
     win = MainWindow(config=cfg)
     qtbot.addWidget(win)
+    # Override after QSettings restoration so local user preferences don't affect test isolation
+    win.config.automation.auto_estimate_rt60_on_load = False
+    win.config.automation.auto_mark_full_audio_on_load = False
     win.input_video_path = tmp_path / "clip.mp4"
     env = compute_waveform_envelope(np.zeros(16000, dtype=np.float32), 16000)
     win._on_source_audio_loaded(

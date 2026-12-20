@@ -112,6 +112,7 @@ class RirMarker:
     mode: RirMode = RirMode.SIMULATED
     s2r_rir_path: str | None = None
     estimated_rt60: float | None = None
+    estimated_drr_db: float | None = None
     simulated_rir: SimulatedRirParams = field(default_factory=SimulatedRirParams)
     effects: SegmentEffects = field(default_factory=SegmentEffects)
 
@@ -130,6 +131,7 @@ class RirMarker:
             "mode": self.mode.value,
             "s2r_rir_path": self.s2r_rir_path,
             "estimated_rt60": self.estimated_rt60,
+            "estimated_drr_db": self.estimated_drr_db,
             "simulated_rir": self.simulated_rir.to_dict(),
             "effects": self.effects.to_dict(),
         }
@@ -143,6 +145,11 @@ class RirMarker:
             s2r_rir_path=data.get("s2r_rir_path"),
             estimated_rt60=(
                 float(data["estimated_rt60"]) if data.get("estimated_rt60") is not None else None
+            ),
+            estimated_drr_db=(
+                float(data["estimated_drr_db"])
+                if data.get("estimated_drr_db") is not None
+                else None
             ),
             simulated_rir=SimulatedRirParams.from_dict(data.get("simulated_rir", {})),
             effects=SegmentEffects.from_dict(data.get("effects", {})),

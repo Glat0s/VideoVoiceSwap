@@ -10,16 +10,18 @@ from pathlib import Path
 from videovoiceswap.config import AppConfig
 from videovoiceswap.domain.markers import RirMarker, VoiceMarker
 from videovoiceswap.domain.params import (
+    AcousticTrackingParams,
     DemucsParams,
     EnvironmentPreset,
     SceneDetectParams,
     VCParams,
 )
+from videovoiceswap.models.acoustic_tracker import AcousticProfile
 from videovoiceswap.models.clearvoice import ClearVoiceRunner
 from videovoiceswap.models.manager import LogCallback, ModelManager, ProgressCallback
 from videovoiceswap.models.scenedetect import SCENEDETECT_AVAILABLE, detect_scene_cuts
 from videovoiceswap.models.speech2rir import Speech2RIRRunner
-from videovoiceswap.pipelines.auto_rir import run_auto_rir_pipeline
+from videovoiceswap.pipelines.auto_rir import run_adaptive_auto_rir_pipeline
 from videovoiceswap.pipelines.export import run_final_export_pipeline
 from videovoiceswap.pipelines.preview import PreviewResult, run_full_preview_pipeline
 from videovoiceswap.pipelines.voice_swap import VoiceSwapResult, run_voice_swap_pipeline
@@ -35,6 +37,7 @@ class AutoPipelineResult:
     rir_markers: list[RirMarker]
     preview_result: PreviewResult
     final_video_path: Path
+    acoustic_profile: AcousticProfile | None = None
 
 
 def run_one_click_auto_pipeline(
@@ -52,6 +55,7 @@ def run_one_click_auto_pipeline(
     default_room_dim: list[float],
     scene_detect_params: SceneDetectParams,
     demucs_params: DemucsParams,
+    acoustic_tracking: AcousticTrackingParams | None = None,
     auto_clean_target: bool = True,
     auto_detect_scenes: bool = True,
     auto_match_acoustics: bool = True,
@@ -107,10 +111,12 @@ def run_one_click_auto_pipeline(
         cancel_event=cancel_event,
     )
 
-    # 3. Automatic Scene Detection + Speech2RIR Acoustic Matching (55% -> 72%)
+    # 3. Automatic Scene Detection + Adaptive Speech2RIR Acoustic Tracking (55% -> 72%)
     _check_cancel()
+    tracking = acoustic_tracking or AcousticTrackingParams()
     scene_cuts: list[float] = []
     rir_markers: list[RirMarker] = []
+    acoustic_profile: AcousticProfile | None = None
     if (
         auto_match_acoustics
         and environment != EnvironmentPreset.OUTSIDE
@@ -122,11 +128,11 @@ def run_one_click_auto_pipeline(
                 scene_cuts = detect_scene_cuts(input_video_path, scene_detect_params)
                 _log(f"Auto detected {len(scene_cuts)} scene cut(s).")
             except Exception as exc:
-                _log(f"Scene detection skipped ({exc}); using fixed segments.", False)
+                _log(f"Scene detection skipped ({exc}); using acoustic tracking alone.", False)
 
         _check_cancel()
         try:
-            rir_markers = run_auto_rir_pipeline(
+            auto_rir_res = run_adaptive_auto_rir_pipeline(
                 config=config,
                 model_manager=model_manager,
                 source_audio_path=source_audio_path,
@@ -134,13 +140,21 @@ def run_one_click_auto_pipeline(
                 segment_duration_s=20.0,
                 scene_cuts_s=scene_cuts,
                 use_scene_cuts=len(scene_cuts) > 0,
+                acoustic_tracking=tracking,
+                preseparated_vocals_path=swap_res.separated_vocals_path,
                 progress_callback=lambda v, d: _progress(
                     60 + int(v * 0.12), f"Auto 3/5 Acoustics: {d}"
                 ),
                 log_callback=log_callback,
                 cancel_event=cancel_event,
             )
-            _log(f"Auto matched room acoustics across {len(rir_markers)} segment(s).")
+            rir_markers = auto_rir_res.markers
+            acoustic_profile = auto_rir_res.profile
+            shifts = len(acoustic_profile.change_points_s) if acoustic_profile else 0
+            _log(
+                f"Auto matched room acoustics across {len(rir_markers)} segment(s) "
+                f"({shifts} detected shift(s))."
+            )
         except Exception as exc:
             _log(f"Speech2RIR skipped ({exc}); exporting clean dry vocals.", True)
 
@@ -153,6 +167,8 @@ def run_one_click_auto_pipeline(
         use_global_s2r=False,
         global_s2r_rir_path=None,
         global_s2r_wet_mix_pct=35,
+        smooth_morphing=tracking.smooth_morphing,
+        morph_crossfade_ms=tracking.morph_crossfade_ms,
         progress_callback=lambda v, d: _progress(72 + int(v * 0.08), f"Auto 4/5 Mix: {d}"),
         cancel_event=cancel_event,
     )
@@ -171,6 +187,8 @@ def run_one_click_auto_pipeline(
         global_s2r_wet_mix_pct=35,
         demucs_params=demucs_params,
         preseparated_background_path=swap_res.separated_background_path,
+        smooth_morphing=tracking.smooth_morphing,
+        morph_crossfade_ms=tracking.morph_crossfade_ms,
         progress_callback=lambda v, d: _progress(80 + int(v * 0.20), f"Auto 5/5 Export: {d}"),
         log_callback=log_callback,
         cancel_event=cancel_event,
@@ -184,4 +202,5 @@ def run_one_click_auto_pipeline(
         rir_markers=rir_markers,
         preview_result=preview_res,
         final_video_path=final_video,
+        acoustic_profile=acoustic_profile,
     )

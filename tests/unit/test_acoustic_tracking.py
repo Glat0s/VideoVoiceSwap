@@ -1,0 +1,491 @@
+"""Unit & headless UI tests for adaptive acoustic tracking (RT60 + DRR) and reverb morphing."""
+
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from videovoiceswap.audio.effects import render_adaptive_rir_track
+from videovoiceswap.audio.io import save_audio
+from videovoiceswap.audio.waveform import compute_waveform_envelope
+from videovoiceswap.config import AppConfig
+from videovoiceswap.domain import (
+    AcousticTrackingParams,
+    ProjectState,
+    RirMarker,
+    RirMode,
+    SegmentEffects,
+    SimulatedRirParams,
+)
+from videovoiceswap.models.acoustic_tracker import (
+    AcousticProfile,
+    detect_acoustic_change_points,
+    median_smooth_curve,
+)
+from videovoiceswap.models.manager import ModelManager
+from videovoiceswap.models.rt60 import (
+    drr_to_wet_mix,
+    estimate_speech_drr_proxy,
+    fast_blind_rt60_frames,
+    measure_drr_db_from_rir,
+    measure_rt60_from_rir,
+)
+from videovoiceswap.models.speech2rir import (
+    EstimatedRirResult,
+    calibrate_rir_to_target_rt60,
+    postprocess_rir,
+)
+from videovoiceswap.pipelines.auto_rir import run_adaptive_auto_rir_pipeline
+
+
+def _make_synthetic_rir(
+    sr: int,
+    rt60_s: float,
+    *,
+    duration_s: float = 2.0,
+    direct_gain: float = 1.0,
+    tail_gain: float = 0.08,
+    pre_delay_samples: int = 0,
+    seed: int = 7,
+) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    n = int(round(duration_s * sr))
+    t = np.arange(n, dtype=np.float64) / float(sr)
+    decay = np.exp(-6.907755278982137 * t / max(0.05, rt60_s))
+    tail = rng.standard_normal(n) * decay * tail_gain
+    tail[0] = direct_gain
+    if pre_delay_samples > 0:
+        tail = np.concatenate([np.zeros(pre_delay_samples, dtype=np.float64), tail])
+    return tail.astype(np.float32)
+
+
+def test_measure_drr_db_and_wet_mix_mapping() -> None:
+    sr = 16000
+    # Pure Dirac impulse -> completely dry (+30 dB)
+    delta = np.zeros(sr, dtype=np.float32)
+    delta[0] = 1.0
+    assert measure_drr_db_from_rir(delta, sr) == pytest.approx(30.0)
+
+    # Close-miked dry RIR vs distant diffuse RIR
+    close_rir = _make_synthetic_rir(sr, 0.25, direct_gain=1.0, tail_gain=0.012, seed=1)
+    far_rir = _make_synthetic_rir(sr, 1.0, direct_gain=0.35, tail_gain=0.08, seed=2)
+    drr_close = measure_drr_db_from_rir(close_rir, sr)
+    drr_far = measure_drr_db_from_rir(far_rir, sr)
+    assert drr_close is not None and drr_far is not None
+    assert drr_close > 10.0
+    assert drr_far < 2.0
+    assert drr_close > drr_far + 10.0
+
+    # Wet mix decreases monotonically with DRR and stays bounded [0.12, 0.80]
+    w_close = drr_to_wet_mix(drr_close, 0.25)
+    w_mid = drr_to_wet_mix(6.0, 0.50)
+    w_far = drr_to_wet_mix(drr_far, 1.0)
+    assert 0.12 <= w_close < w_mid < w_far <= 0.80
+    assert w_mid == pytest.approx(0.35, abs=0.01)
+
+    # Fallback when DRR is None
+    assert 0.12 <= drr_to_wet_mix(None, 1.2) <= 0.80
+    assert drr_to_wet_mix(None, None) == pytest.approx(0.35)
+
+
+def test_postprocess_rir_adaptive_tail_preserves_long_rt60() -> None:
+    sr = 16000
+    raw_long = _make_synthetic_rir(
+        sr,
+        rt60_s=1.10,
+        duration_s=2.0,
+        direct_gain=1.0,
+        tail_gain=0.06,
+        pre_delay_samples=1200,  # 75ms pre-delay before direct peak
+        seed=42,
+    )
+
+    # Adaptive mode aligns peak and preserves true ~1.10s RT60
+    clean_adaptive = postprocess_rir(raw_long, sr, max_rir_len_s=2.0, adaptive_tail=True)
+    assert clean_adaptive[0] == pytest.approx(1.0, abs=1e-5)
+    est_adaptive = measure_rt60_from_rir(clean_adaptive, sr)
+    assert est_adaptive is not None
+    assert 0.90 <= est_adaptive <= 1.30
+
+    # Legacy fixed 80ms crush severely truncates the same 1.1s room tail
+    clean_legacy = postprocess_rir(raw_long, sr, max_rir_len_s=1.5, adaptive_tail=False)
+    est_legacy = measure_rt60_from_rir(clean_legacy, sr)
+    assert est_legacy is not None
+    assert est_legacy < 0.65
+
+
+def test_calibrate_rir_to_target_rt60_strips_noise_floor_and_extends_tail() -> None:
+    sr = 16000
+    # Simulate Speech2RIR's short 0.4s output with a flat -23 dB neural noise floor
+    rng = np.random.default_rng(99)
+    noisy_s2r = rng.standard_normal(6400).astype(np.float32) * 0.06
+    noisy_s2r[120] = 1.0  # pre-delayed direct peak
+
+    cal_dry = calibrate_rir_to_target_rt60(noisy_s2r, sr, target_rt60=0.22)
+    cal_hall = calibrate_rir_to_target_rt60(noisy_s2r, sr, target_rt60=1.05)
+
+    assert cal_dry[0] == pytest.approx(1.0, abs=1e-5)
+    assert cal_hall[0] == pytest.approx(1.0, abs=1e-5)
+    # Hall RIR must be extended beyond raw 0.4s to carry the full 1.05s tail
+    assert cal_hall.size > 16000
+
+    rt_dry = measure_rt60_from_rir(cal_dry, sr)
+    rt_hall = measure_rt60_from_rir(cal_hall, sr)
+    assert rt_dry is not None and 0.16 <= rt_dry <= 0.30
+    assert rt_hall is not None and 0.85 <= rt_hall <= 1.25
+
+
+def test_fast_mle_rt60_and_drr_proxy_distinguish_dry_vs_reverberant() -> None:
+    import torch
+
+    sr = 8000
+    n = sr * 4
+    t = np.arange(n, dtype=np.float64) / float(sr)
+    # Syllabic speech-like bursts separated by 220ms pauses
+    carrier = np.sin(2.0 * np.pi * 180.0 * t) + 0.5 * np.sin(2.0 * np.pi * 540.0 * t)
+    env = np.zeros(n, dtype=np.float64)
+    for start_ms in range(100, 3600, 480):
+        s = int(start_ms * sr / 1000)
+        e = min(n, s + int(0.22 * sr))
+        env[s:e] = np.hanning(e - s)
+    dry_sig = (carrier * env * 0.7).astype(np.float32)
+
+    # Convolve with 0.9s reverberant decay tail
+    rir_wet = _make_synthetic_rir(sr, rt60_s=0.90, duration_s=1.5, tail_gain=0.10, seed=5)
+    wet_sig = np.convolve(dry_sig, rir_wet)[:n].astype(np.float32)
+    wet_sig *= 0.7 / max(1e-6, float(np.max(np.abs(wet_sig))))
+
+    _, rt_dry_f, _ = fast_blind_rt60_frames(dry_sig, fs=sr, device=torch.device("cpu"))
+    _, rt_wet_f, _ = fast_blind_rt60_frames(wet_sig, fs=sr, device=torch.device("cpu"))
+    rt_dry = float(np.nanpercentile(rt_dry_f[np.isfinite(rt_dry_f)], 35))
+    rt_wet = float(np.nanpercentile(rt_wet_f[np.isfinite(rt_wet_f)], 35))
+    assert rt_wet > rt_dry + 0.30
+
+    drr_dry = estimate_speech_drr_proxy(dry_sig, fs=sr)
+    drr_wet = estimate_speech_drr_proxy(wet_sig, fs=sr)
+    assert drr_dry is not None and drr_wet is not None
+    assert drr_dry > drr_wet + 6.0
+
+
+def test_detect_acoustic_change_points_rt60_drr_and_outlier_rejection() -> None:
+    # 30s timeline sampled every 1.5s (20 windows)
+    times = np.arange(1.0, 30.0, 1.5, dtype=np.float32)
+    active = np.ones(times.size, dtype=bool)
+
+    # Case 1: RT60 shifts 0.25s -> 1.05s at ~10s, back to 0.25s at ~20s
+    rt60 = np.where((times >= 10.0) & (times < 20.0), 1.05, 0.25).astype(np.float32)
+    drr = np.full_like(rt60, 6.0)
+    cuts = detect_acoustic_change_points(
+        times,
+        median_smooth_curve(rt60, active),
+        drr,
+        active,
+        duration_s=30.0,
+        rt60_threshold_s=0.15,
+        drr_threshold_db=3.0,
+        min_segment_s=3.0,
+    )
+    assert len(cuts) == 2
+    assert 8.0 <= cuts[0] <= 12.0
+    assert 18.0 <= cuts[1] <= 22.0
+
+    # Case 2: Same room (constant RT60=0.50s), speaker moves far away at t=14s (DRR +11 -> +2 dB)
+    rt60_const = np.full_like(times, 0.50)
+    drr_walk = np.where(times < 14.0, 11.0, 2.0).astype(np.float32)
+    cuts_drr = detect_acoustic_change_points(
+        times,
+        rt60_const,
+        median_smooth_curve(drr_walk, active),
+        active,
+        duration_s=30.0,
+    )
+    assert len(cuts_drr) == 1
+    assert 12.0 <= cuts_drr[0] <= 16.0
+
+    # Case 3: Static room with one isolated noisy outlier window -> ZERO false splits
+    rt60_noisy = np.full_like(times, 0.45)
+    rt60_noisy[8] = 1.60  # single-window spike
+    cuts_static = detect_acoustic_change_points(
+        times,
+        rt60_noisy,  # even unsmoothed single outlier must be rejected by 2-window confirmation
+        np.full_like(times, 6.0),
+        active,
+        duration_s=30.0,
+    )
+    assert cuts_static == []
+
+    # Case 4: Visual hard scene cut at 15.0s is always preserved
+    cuts_hard = detect_acoustic_change_points(
+        times,
+        np.full_like(times, 0.45),
+        np.full_like(times, 6.0),
+        active,
+        duration_s=30.0,
+        hard_cuts_s=[15.0],
+    )
+    assert cuts_hard == [15.0]
+
+
+def test_render_adaptive_rir_track_morphing_smoothness_and_shapes(tmp_path: Path) -> None:
+    sr = 16000
+    duration_s = 6.0
+    t = np.arange(int(sr * duration_s), dtype=np.float32) / float(sr)
+    # Continuous smooth harmonic voice-like signal
+    base = (0.35 * np.sin(2.0 * np.pi * 220.0 * t) + 0.15 * np.sin(2.0 * np.pi * 440.0 * t)).astype(
+        np.float32
+    )
+
+    dry_rir = _make_synthetic_rir(sr, 0.18, duration_s=0.5, tail_gain=0.01, seed=10)
+    wet_rir = _make_synthetic_rir(sr, 0.90, duration_s=1.2, tail_gain=0.07, seed=11)
+    dry_path = save_audio(tmp_path / "dry.wav", dry_rir, sr)
+    wet_path = save_audio(tmp_path / "wet.wav", wet_rir, sr)
+
+    markers = [
+        RirMarker(
+            start_s=0.0,
+            end_s=2.0,
+            mode=RirMode.SPEECH2RIR,
+            s2r_rir_path=str(dry_path),
+            effects=SegmentEffects(rir_wet_mix=0.18),
+        ),
+        RirMarker(
+            start_s=2.0,
+            end_s=4.0,
+            mode=RirMode.SPEECH2RIR,
+            s2r_rir_path=str(wet_path),
+            effects=SegmentEffects(rir_wet_mix=0.65),
+        ),
+        RirMarker(
+            start_s=4.0,
+            end_s=6.0,
+            mode=RirMode.SPEECH2RIR,
+            s2r_rir_path=str(dry_path),
+            effects=SegmentEffects(rir_wet_mix=0.18),
+        ),
+    ]
+
+    morphed = render_adaptive_rir_track(
+        base,
+        sr,
+        markers,
+        smooth_morphing=True,
+        morph_crossfade_ms=400.0,
+        max_workers=2,
+    )
+    assert morphed.shape == base.shape
+    assert np.all(np.isfinite(morphed))
+
+    # No sudden click/discontinuity right at the 2.0s and 4.0s transition boundaries
+    for b_sec in (2.0, 4.0):
+        idx = int(b_sec * sr)
+        local_diff = np.abs(np.diff(morphed[idx - 100 : idx + 100]))
+        assert float(np.max(local_diff)) < 0.25
+
+    # Stereo input preserves 2D shape cleanly
+    stereo = np.stack([base, base * 0.8], axis=1)
+    morphed_st = render_adaptive_rir_track(stereo, sr, markers, smooth_morphing=True, max_workers=2)
+    assert morphed_st.shape == stereo.shape
+    assert np.all(np.isfinite(morphed_st))
+
+    # Uncovered gaps preserve dry base_audio outside marked range
+    partial = render_adaptive_rir_track(
+        base,
+        sr,
+        [markers[1]],  # only [2.0s, 4.0s]
+        smooth_morphing=True,
+        morph_crossfade_ms=200.0,
+    )
+    assert np.allclose(partial[:sr], base[:sr], atol=1e-5)
+    assert np.allclose(partial[5 * sr :], base[5 * sr :], atol=1e-5)
+
+    # Cooperative cancellation raises InterruptedError
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(InterruptedError):
+        render_adaptive_rir_track(base, sr, markers, smooth_morphing=True, cancel_event=cancel)
+
+
+class _ShiftMockS2RRunner:
+    """Mock Speech2RIR runner returning close/dry RIR for quiet half and far/wet RIR for loud half."""
+
+    window_s = 2.0
+
+    def __init__(self, sr: int = 16000) -> None:
+        self.sr = sr
+        self.dry_rir = _make_synthetic_rir(sr, 0.22, duration_s=1.0, tail_gain=0.01, seed=3)
+        self.wet_rir = _make_synthetic_rir(
+            sr, 1.05, duration_s=1.5, direct_gain=0.4, tail_gain=0.08, seed=4
+        )
+
+    def load(self, progress_callback: Any = None, log_callback: Any = None) -> None:
+        if progress_callback:
+            progress_callback(100, "Mock S2R loaded")
+
+    def estimate_rir_batch(
+        self,
+        segments: list[np.ndarray],
+        input_sr: int,
+        *,
+        progress_callback: Any = None,
+        cancel_event: threading.Event | None = None,
+        use_active_window: bool = True,
+    ) -> list[EstimatedRirResult]:
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("Cancelled")
+        out: list[EstimatedRirResult] = []
+        for seg in segments:
+            # Distinguish near vs far half via deterministic frequency/amplitude tag
+            rms = float(np.sqrt(np.mean(seg**2)))
+            if rms < 0.25:
+                out.append(
+                    EstimatedRirResult(
+                        rir_waveform=self.dry_rir,
+                        sample_rate=self.sr,
+                        estimated_rt60=0.22,
+                        estimated_drr_db=13.5,
+                    )
+                )
+            else:
+                out.append(
+                    EstimatedRirResult(
+                        rir_waveform=self.wet_rir,
+                        sample_rate=self.sr,
+                        estimated_rt60=1.05,
+                        estimated_drr_db=1.0,
+                    )
+                )
+        if progress_callback:
+            progress_callback(100, "Mock batch done")
+        return out
+
+
+def test_adaptive_auto_rir_pipeline_detects_shift_and_adapts_wet_mix(app_config: AppConfig) -> None:
+    sr = 16000
+    t1 = np.arange(sr * 10, dtype=np.float32) / float(sr)
+    seg_dry = (0.15 * np.sin(2.0 * np.pi * 300.0 * t1)).astype(np.float32)
+    seg_wet = (0.50 * np.sin(2.0 * np.pi * 300.0 * t1)).astype(np.float32)
+    full = np.concatenate([seg_dry, seg_wet])
+    src_path = save_audio(app_config.tmp_dir / "source_shift.wav", full, sr)
+    voc_path = save_audio(app_config.tmp_dir / "lead_vocals.wav", full, sr)
+
+    mm = ModelManager(app_config)
+    res = run_adaptive_auto_rir_pipeline(
+        config=app_config,
+        model_manager=mm,
+        source_audio_path=src_path,
+        default_room_dim=[6.0, 4.0, 2.8],
+        acoustic_tracking=AcousticTrackingParams(enabled=True, auto_adapt_wet_mix=True),
+        preseparated_vocals_path=voc_path,
+        s2r_runner=_ShiftMockS2RRunner(sr),  # type: ignore[arg-type]
+    )
+
+    assert res.profile is not None
+    assert len(res.profile.change_points_s) == 1
+    assert 8.0 <= res.profile.change_points_s[0] <= 12.0
+    assert len(res.markers) == 2
+
+    m_dry, m_wet = res.markers
+    assert m_dry.estimated_rt60 == pytest.approx(0.22)
+    assert m_wet.estimated_rt60 == pytest.approx(1.05)
+    assert m_dry.estimated_drr_db == pytest.approx(13.5)
+    assert m_wet.estimated_drr_db == pytest.approx(1.0)
+    assert m_dry.effects.rir_wet_mix < 0.25
+    assert m_wet.effects.rir_wet_mix > 0.45
+    assert m_dry.s2r_rir_path and Path(m_dry.s2r_rir_path).exists()
+    assert m_wet.s2r_rir_path and Path(m_wet.s2r_rir_path).exists()
+
+
+def test_project_state_persists_acoustic_tracking_and_drr(tmp_path: Path) -> None:
+    tracking = AcousticTrackingParams.from_sensitivity(
+        8, enabled=True, auto_adapt_wet_mix=True, smooth_morphing=False
+    )
+    marker = RirMarker(
+        start_s=0.0,
+        end_s=10.0,
+        mode=RirMode.SPEECH2RIR,
+        s2r_rir_path="seg0.wav",
+        estimated_rt60=0.72,
+        estimated_drr_db=2.4,
+        simulated_rir=SimulatedRirParams(rt60=0.72),
+    )
+    state = ProjectState(acoustic_tracking=tracking, rir_markers=[marker])
+    out_file = tmp_path / "session.vvs.json"
+    state.save(out_file)
+
+    loaded = ProjectState.load(out_file)
+    assert loaded.acoustic_tracking.sensitivity == 8
+    assert loaded.acoustic_tracking.smooth_morphing is False
+    assert loaded.rir_markers[0].estimated_drr_db == pytest.approx(2.4)
+
+    # Backward compatibility with older JSON lacking acoustic_tracking / estimated_drr_db
+    legacy = ProjectState.from_dict(
+        {"rir_markers": [{"start_s": 0.0, "end_s": 5.0, "mode": "dry"}]}
+    )
+    assert legacy.acoustic_tracking.enabled is True
+    assert legacy.rir_markers[0].estimated_drr_db is None
+
+
+def test_rir_tab_and_waveform_acoustic_overlay_ui(qtbot: Any) -> None:
+    from videovoiceswap.ui.main_window import MainWindow
+    from videovoiceswap.ui.tabs.rir_tab import RirTab
+
+    tab = RirTab(s2r_available=True, scenedetect_available=True)
+    qtbot.addWidget(tab)
+    tab.resize(900, 500)
+
+    sr = 16000
+    env = compute_waveform_envelope(np.sin(np.linspace(0, 100, sr * 10)).astype(np.float32), sr)
+    tab.waveform.load_envelope(env)
+
+    profile = AcousticProfile(
+        times_s=np.array([1.0, 3.0, 5.0, 7.0, 9.0], dtype=np.float32),
+        rt60_s=np.array([0.25, 0.28, 0.85, 0.90, 0.30], dtype=np.float32),
+        drr_db=np.array([11.0, 10.5, 2.0, 1.8, 10.0], dtype=np.float32),
+        wet_mix=np.array([0.20, 0.22, 0.52, 0.54, 0.23], dtype=np.float32),
+        active_mask=np.ones(5, dtype=bool),
+        change_points_s=[4.0, 8.0],
+        duration_s=10.0,
+    )
+    tab.set_acoustic_profile(profile)
+    tab.waveform.set_playback_cursor(6.0)
+    tab._update_timecode()
+    assert "RT60≈" in tab.timecode_label.text()
+    assert "DRR≈" in tab.timecode_label.text()
+
+    # Verify waveform renders the overlay cleanly offscreen without Qt painter errors
+    pix = tab.waveform.grab()
+    assert not pix.isNull()
+
+    # Verify tracking controls & sensitivity slider sync
+    tab.shift_sensitivity_slider.setValue(9)
+    params = tab.get_acoustic_tracking_params()
+    assert params.sensitivity == 9
+    assert params.rt60_change_threshold_s < 0.12
+    tab.auto_acoustic_shifts_cb.setChecked(False)
+    assert tab.auto_seg_dur_edit.isEnabled() is True
+
+    # Verify markers display DRR cleanly
+    tab.refresh_markers(
+        [
+            RirMarker(
+                start_s=0.0,
+                end_s=4.0,
+                mode=RirMode.SPEECH2RIR,
+                s2r_rir_path="seg0.wav",
+                estimated_rt60=0.26,
+                estimated_drr_db=10.8,
+                effects=SegmentEffects(rir_wet_mix=0.21),
+            )
+        ]
+    )
+    assert "DRR +10.8dB" in tab.rir_list.item(0).text()
+
+    # MainWindow must still satisfy 1080p/HiDPI vertical size constraint
+    win = MainWindow(config=AppConfig())
+    qtbot.addWidget(win)
+    assert win.minimumSizeHint().height() <= 680
+    win.close()

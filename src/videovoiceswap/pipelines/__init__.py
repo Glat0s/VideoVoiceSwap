@@ -5,7 +5,9 @@ from videovoiceswap.pipelines.auto_pipeline import (
     run_one_click_auto_pipeline,
 )
 from videovoiceswap.pipelines.auto_rir import (
+    AutoRirResult,
     build_segment_bounds,
+    run_adaptive_auto_rir_pipeline,
     run_auto_rir_pipeline,
     run_global_s2r_pipeline,
 )
@@ -19,10 +21,12 @@ from videovoiceswap.pipelines.voice_swap import VoiceSwapResult, run_voice_swap_
 
 __all__ = [
     "AutoPipelineResult",
+    "AutoRirResult",
     "PreviewResult",
     "VoiceSwapResult",
     "build_segment_bounds",
     "render_segment_preview",
+    "run_adaptive_auto_rir_pipeline",
     "run_auto_rir_pipeline",
     "run_final_export_pipeline",
     "run_full_preview_pipeline",
