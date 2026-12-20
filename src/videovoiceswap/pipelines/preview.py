@@ -20,7 +20,13 @@ from videovoiceswap.audio.io import load_audio, save_audio
 from videovoiceswap.audio.waveform import WaveformEnvelope, compute_waveform_envelope
 from videovoiceswap.config import AppConfig
 from videovoiceswap.domain.markers import RirMarker, RirMode, SegmentEffects
-from videovoiceswap.models.manager import ProgressCallback
+from videovoiceswap.domain.params import AcousticTrackingParams, SceneDetectParams
+from videovoiceswap.models.manager import LogCallback, ModelManager, ProgressCallback
+from videovoiceswap.pipelines.auto_rir import (
+    AutoRirResult,
+    run_adaptive_auto_rir_pipeline,
+    run_global_s2r_pipeline,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,3 +131,125 @@ def render_segment_preview(
     processed = apply_master_limiter(apply_segment_effects(seg_audio, sr, marker), sr)
     out_path = config.tmp_dir / f"preview_segment_{segment_index}_{uuid.uuid4().hex[:8]}.wav"
     return save_audio(out_path, processed, sr)
+
+
+@dataclass(frozen=True, slots=True)
+class Step2PreviewBundle:
+    """Combined result when Step 2 auto-matches acoustics and renders preview in one click."""
+
+    preview: PreviewResult
+    auto_rir: AutoRirResult | None = None
+    global_rir_path: Path | None = None
+    global_rt60: float | None = None
+
+
+def run_acoustics_and_preview_pipeline(
+    *,
+    config: AppConfig,
+    model_manager: ModelManager,
+    source_audio_path: Path,
+    swapped_audio_path: Path,
+    default_room_dim: list[float],
+    rir_markers: Sequence[RirMarker],
+    use_global_s2r: bool,
+    global_s2r_rir_path: Path | None,
+    global_s2r_wet_mix_pct: int,
+    auto_match_if_empty: bool = True,
+    dry_only: bool = False,
+    segment_duration_s: float = 20.0,
+    scene_cuts_s: Sequence[float] | None = None,
+    use_scene_cuts: bool = False,
+    input_video_path: Path | None = None,
+    scene_detect_params: SceneDetectParams | None = None,
+    acoustic_tracking: AcousticTrackingParams | None = None,
+    preseparated_vocals_path: Path | None = None,
+    progress_callback: ProgressCallback | None = None,
+    log_callback: LogCallback | None = None,
+    cancel_event: threading.Event | None = None,
+) -> Step2PreviewBundle:
+    """Seamlessly match acoustics (if needed) and render the Step 3 Final Mix Preview."""
+
+    def _progress(val: int, desc: str) -> None:
+        if progress_callback:
+            progress_callback(max(0, min(100, int(val))), desc)
+
+    tracking = acoustic_tracking or AcousticTrackingParams()
+
+    if dry_only:
+        preview = run_full_preview_pipeline(
+            config=config,
+            swapped_audio_path=swapped_audio_path,
+            rir_markers=[],
+            use_global_s2r=False,
+            global_s2r_rir_path=None,
+            global_s2r_wet_mix_pct=0,
+            smooth_morphing=False,
+            progress_callback=_progress,
+            cancel_event=cancel_event,
+        )
+        return Step2PreviewBundle(preview=preview)
+
+    auto_rir_res: AutoRirResult | None = None
+    effective_markers = list(rir_markers)
+    eff_global_path = global_s2r_rir_path
+    eff_global_rt60: float | None = None
+
+    if use_global_s2r:
+        if eff_global_path is None or not eff_global_path.exists():
+            eff_global_path, eff_global_rt60 = run_global_s2r_pipeline(
+                config=config,
+                model_manager=model_manager,
+                source_audio_path=source_audio_path,
+                progress_callback=lambda v, d: _progress(int(v * 0.55), d),
+                log_callback=log_callback,
+            )
+        preview = run_full_preview_pipeline(
+            config=config,
+            swapped_audio_path=swapped_audio_path,
+            rir_markers=[],
+            use_global_s2r=True,
+            global_s2r_rir_path=eff_global_path,
+            global_s2r_wet_mix_pct=global_s2r_wet_mix_pct,
+            progress_callback=lambda v, d: _progress(55 + int(v * 0.45), d),
+            cancel_event=cancel_event,
+        )
+        return Step2PreviewBundle(
+            preview=preview,
+            global_rir_path=eff_global_path,
+            global_rt60=eff_global_rt60,
+        )
+
+    if auto_match_if_empty and not effective_markers:
+        auto_rir_res = run_adaptive_auto_rir_pipeline(
+            config=config,
+            model_manager=model_manager,
+            source_audio_path=source_audio_path,
+            default_room_dim=default_room_dim,
+            segment_duration_s=segment_duration_s,
+            scene_cuts_s=scene_cuts_s,
+            use_scene_cuts=use_scene_cuts,
+            input_video_path=input_video_path,
+            scene_detect_params=scene_detect_params,
+            acoustic_tracking=tracking,
+            preseparated_vocals_path=preseparated_vocals_path,
+            progress_callback=lambda v, d: _progress(int(v * 0.60), d),
+            log_callback=log_callback,
+            cancel_event=cancel_event,
+        )
+        effective_markers = list(auto_rir_res.markers)
+
+    base_p = 60 if auto_rir_res is not None else 0
+    span_p = 100 - base_p
+    preview = run_full_preview_pipeline(
+        config=config,
+        swapped_audio_path=swapped_audio_path,
+        rir_markers=effective_markers,
+        use_global_s2r=False,
+        global_s2r_rir_path=None,
+        global_s2r_wet_mix_pct=global_s2r_wet_mix_pct,
+        smooth_morphing=tracking.smooth_morphing,
+        morph_crossfade_ms=tracking.morph_crossfade_ms,
+        progress_callback=lambda v, d: _progress(base_p + int(v * span_p / 100.0), d),
+        cancel_event=cancel_event,
+    )
+    return Step2PreviewBundle(preview=preview, auto_rir=auto_rir_res)

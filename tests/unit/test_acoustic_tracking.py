@@ -14,12 +14,14 @@ from videovoiceswap.audio.io import save_audio
 from videovoiceswap.audio.waveform import compute_waveform_envelope
 from videovoiceswap.config import AppConfig
 from videovoiceswap.domain import (
+    AcousticsMode,
     AcousticTrackingParams,
     ProjectState,
     RirMarker,
     RirMode,
     SegmentEffects,
     SimulatedRirParams,
+    VCEngine,
 )
 from videovoiceswap.models.acoustic_tracker import (
     AcousticProfile,
@@ -399,6 +401,59 @@ def test_adaptive_auto_rir_pipeline_detects_shift_and_adapts_wet_mix(app_config:
     assert m_wet.s2r_rir_path and Path(m_wet.s2r_rir_path).exists()
 
 
+def test_step2_acoustics_and_preview_bundle_dry_and_auto(
+    app_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from videovoiceswap.pipelines.preview import run_acoustics_and_preview_pipeline
+
+    sr = 16000
+    t = np.arange(sr * 3, dtype=np.float32) / float(sr)
+    sig = (0.3 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    src_p = save_audio(app_config.tmp_dir / "src_s2.wav", sig, sr)
+    swp_p = save_audio(app_config.tmp_dir / "swp_s2.wav", sig, sr)
+    mm = ModelManager(app_config)
+
+    # Dry mode skips Speech2RIR completely and returns clean preview
+    dry_bundle = run_acoustics_and_preview_pipeline(
+        config=app_config,
+        model_manager=mm,
+        source_audio_path=src_p,
+        swapped_audio_path=swp_p,
+        default_room_dim=[6.0, 4.0, 2.8],
+        rir_markers=[],
+        use_global_s2r=False,
+        global_s2r_rir_path=None,
+        global_s2r_wet_mix_pct=35,
+        dry_only=True,
+    )
+    assert dry_bundle.auto_rir is None
+    assert dry_bundle.preview.preview_audio_path.exists()
+    assert dry_bundle.preview.active_markers == []
+
+    # Auto-match-if-empty chains adaptive RIR + preview seamlessly in one call
+    monkeypatch.setattr(
+        "videovoiceswap.pipelines.auto_rir.Speech2RIRRunner",
+        lambda _cfg: _ShiftMockS2RRunner(sr),
+    )
+    auto_bundle = run_acoustics_and_preview_pipeline(
+        config=app_config,
+        model_manager=mm,
+        source_audio_path=src_p,
+        swapped_audio_path=swp_p,
+        default_room_dim=[6.0, 4.0, 2.8],
+        rir_markers=[],
+        use_global_s2r=False,
+        global_s2r_rir_path=None,
+        global_s2r_wet_mix_pct=35,
+        auto_match_if_empty=True,
+        dry_only=False,
+    )
+    assert auto_bundle.auto_rir is not None
+    assert len(auto_bundle.auto_rir.markers) >= 1
+    assert auto_bundle.preview.preview_audio_path.exists()
+    assert len(auto_bundle.preview.active_markers) == len(auto_bundle.auto_rir.markers)
+
+
 def test_project_state_persists_acoustic_tracking_and_drr(tmp_path: Path) -> None:
     tracking = AcousticTrackingParams.from_sensitivity(
         8, enabled=True, auto_adapt_wet_mix=True, smooth_morphing=False
@@ -484,8 +539,33 @@ def test_rir_tab_and_waveform_acoustic_overlay_ui(qtbot: Any) -> None:
     )
     assert "DRR +10.8dB" in tab.rir_list.item(0).text()
 
-    # MainWindow must still satisfy 1080p/HiDPI vertical size constraint
+    # Verify plain-English room summary & live Reverb Strength rescaling
+    tab.set_source_rt60_summary(0.42)
+    assert "Normal Room" in tab.room_summary_label.text()
+    tab.set_acoustics_mode(AcousticsMode.DRY)
+    assert tab.current_acoustics_mode() == AcousticsMode.DRY
+    assert "Dry" in tab.apply_preview_btn.text()
+    tab.set_acoustics_mode(AcousticsMode.AUTO_ADAPTIVE)
+
+    # MainWindow must still satisfy 1080p/HiDPI vertical size constraint and live wet scaling
     win = MainWindow(config=AppConfig())
     qtbot.addWidget(win)
     assert win.minimumSizeHint().height() <= 680
+    assert win.swap_tab.get_vc_params().engine == VCEngine.SEED_VC_V1_SINGING
+    assert win.swap_tab.get_vc_params().f0_condition is True
+
+    m_auto = RirMarker(
+        start_s=0.0,
+        end_s=5.0,
+        mode=RirMode.SPEECH2RIR,
+        s2r_rir_path="seg0.wav",
+        estimated_rt60=0.45,
+        effects=SegmentEffects(rir_wet_mix=0.40),
+    )
+    win.rir_markers = [m_auto]
+    win._capture_auto_rir_base_wets(win.rir_markers)
+    win.rir_tab.wet_intensity_slider.setValue(50)
+    assert m_auto.effects.rir_wet_mix == pytest.approx(0.20, abs=0.01)
+    win.rir_tab.wet_intensity_slider.setValue(150)
+    assert m_auto.effects.rir_wet_mix == pytest.approx(0.60, abs=0.01)
     win.close()

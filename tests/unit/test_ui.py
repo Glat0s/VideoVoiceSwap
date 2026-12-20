@@ -125,10 +125,14 @@ def test_performance_dialog_and_quality_preset_wiring(qtbot: Any) -> None:
     qtbot.addWidget(win)
     # Must fit comfortably on 1920x1080 even at 150% DPI scaling (~720 logical px)
     assert win.minimumSizeHint().height() <= 680
+    # Default preset must be Seed-VC v1 Singing (44.1 kHz F0, 35 steps) for best quality + speed
+    assert win.setup_panel.current_quality_preset() == QualityPreset.STUDIO_SINGING
+    assert win.swap_tab.get_vc_params().f0_condition is True
+    assert win.swap_tab.get_vc_params().diffusion_steps == 35
     studio_idx = win.setup_panel.quality_combo.findData(QualityPreset.STUDIO_SINGING.value)
     win.setup_panel.quality_combo.setCurrentIndex(studio_idx)
     assert win.swap_tab.get_vc_params().f0_condition is True
-    assert win.swap_tab.get_vc_params().diffusion_steps == 45
+    assert win.swap_tab.get_vc_params().diffusion_steps == 35
     win.close()
 
 
