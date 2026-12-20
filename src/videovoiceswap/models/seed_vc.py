@@ -585,6 +585,8 @@ class SeedVCRunner:
             else self.bundle["bigvgan_model"]
         )
 
+        if progress_callback:
+            progress_callback(2, "Seed-VC: Extracting target & Whisper features...")
         target_cache = self.prepare_target_speaker(target_path, params.f0_condition)
 
         source_tensor = (
@@ -636,7 +638,12 @@ class SeedVCRunner:
             max_source_window = cond.size(1)
 
         total_frames = cond.size(1)
-        num_chunks = max(1, (total_frames + max_source_window - 1) // max_source_window)
+        step_frames = max(1, max_source_window - (overlap_frames if overlap_wave > 0 else 0))
+        num_chunks = (
+            1
+            if total_frames <= max_source_window
+            else 1 + (total_frames - max_source_window + step_frames - 1) // step_frames
+        )
         processed_frames = 0
         chunks_out: list[np.ndarray] = []
         prev_overlap: np.ndarray | None = None

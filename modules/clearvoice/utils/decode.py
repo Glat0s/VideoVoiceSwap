@@ -19,26 +19,14 @@ from ..dataloader.meldataset import mel_spectrogram
 # Constant for normalizing audio values
 MAX_WAV_VALUE = 32768.0
 
-def decode_one_audio(model, device, inputs, args):
-    """Decodes audio using the specified model based on the provided network type.
-
-    This function selects the appropriate decoding function based on the specified
-    network in the arguments and processes the input audio data accordingly.
-
-    Args:
-        model (nn.Module): The trained model used for decoding.
-        device (torch.device): The device (CPU or GPU) to perform computations on.
-        inputs (torch.Tensor): Input audio tensor.
-        args (Namespace): Contains arguments for network configuration.
-
-    Returns:
-        list: A list of decoded audio outputs for each speaker.
-    """
-    # Select decoding function based on the network type specified in args
+def decode_one_audio(model, device, inputs, args, progress_callback=None, cancel_event=None):
+    """Decodes audio using the specified model based on the provided network type."""
     if args.network == 'FRCRN_SE_16K':
         return decode_one_audio_frcrn_se_16k(model, device, inputs, args)
     elif args.network == 'MossFormer2_SE_48K':
-        return decode_one_audio_mossformer2_se_48k(model, device, inputs, args)
+        return decode_one_audio_mossformer2_se_48k(
+            model, device, inputs, args, progress_callback=progress_callback, cancel_event=cancel_event
+        )
     elif args.network == 'MossFormerGAN_SE_16K':
         return decode_one_audio_mossformergan_se_16k(model, device, inputs, args)
     elif args.network == 'MossFormer2_SS_16K':
@@ -46,8 +34,7 @@ def decode_one_audio(model, device, inputs, args):
     elif args.network == 'MossFormer2_SR_48K':
         return decode_one_audio_mossformer2_sr_48k(model, device, inputs, args)
     else:
-        print("No network found!")  # Print error message if no valid network is specified
-        return 
+        return None
 
 def decode_one_audio_mossformer2_ss_16k(model, device, inputs, args):
     """Decodes audio using the MossFormer2 model for speech separation at 16kHz.
@@ -307,10 +294,13 @@ def _decode_one_audio_mossformergan_se_16k(model, device, inputs, norm_factor, a
     return outputs[:input_len].detach().cpu().numpy()  # Return the output as a numpy array
 
 @torch.inference_mode()
-def decode_one_audio_mossformer2_se_48k(model, device, inputs, args):
+def decode_one_audio_mossformer2_se_48k(
+    model, device, inputs, args, progress_callback=None, cancel_event=None
+):
     """Processes audio inputs through the MossFormer2 model for speech enhancement at 48kHz.
 
-    Optimized with inference_mode, BF16 autocast on CUDA, and smooth overlap crossfading.
+    Optimized with inference_mode, BF16 autocast on CUDA, smooth overlap crossfading,
+    live progress reporting, and cancellation support.
     """
     inputs = inputs[0, :]  # Extract the first element from the input tensor
     input_len = inputs.shape[0]  # Get the length of the input audio
@@ -323,20 +313,21 @@ def decode_one_audio_mossformer2_se_48k(model, device, inputs, args):
     )
 
     # Check if input length exceeds the defined threshold for online decoding
-    if input_len > args.sampling_rate * args.one_time_decode_length:  # 20 seconds
-        window = int(args.sampling_rate * args.decode_window)  # e.g., 4s for 48kHz
-        stride = int(window * 0.75)  # e.g., 3s for 48kHz
+    if input_len > args.sampling_rate * args.one_time_decode_length:
+        window = int(args.sampling_rate * args.decode_window)
+        stride = int(window * 0.75)
         t = inputs.shape[0]
 
         if t < window:
-            inputs = np.concatenate([inputs, np.zeros(window - t)], 0)
+            inputs = np.concatenate([inputs, np.zeros(window - t, dtype=inputs.dtype)], 0)
         elif t < window + stride:
             padding = window + stride - t
-            inputs = np.concatenate([inputs, np.zeros(padding)], 0)
+            inputs = np.concatenate([inputs, np.zeros(padding, dtype=inputs.dtype)], 0)
         else:
-            if (t - window) % stride != 0:
-                padding = t - (t - window) // stride * stride
-                inputs = np.concatenate([inputs, np.zeros(padding)], 0)
+            rem = (t - window) % stride
+            if rem != 0:
+                padding = stride - rem
+                inputs = np.concatenate([inputs, np.zeros(padding, dtype=inputs.dtype)], 0)
 
         audio = torch.from_numpy(inputs).float()
         t = audio.shape[0]
@@ -346,8 +337,17 @@ def decode_one_audio_mossformer2_se_48k(model, device, inputs, args):
         fade_in = torch.linspace(0.0, 1.0, xfade) if xfade > 0 else None
         fade_out = 1.0 - fade_in if fade_in is not None else None
         current_idx = 0
+        total_windows = max(1, ((t - window) // stride) + 1)
+        win_idx = 0
 
         while current_idx + window <= t:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("ClearVoice speech enhancement cancelled by user.")
+            win_idx += 1
+            if progress_callback is not None:
+                pct = int(((win_idx - 1) / total_windows) * 95)
+                progress_callback(pct, f"ClearVoice SE window {win_idx}/{total_windows}...")
+
             audio_segment = audio[current_idx : current_idx + window]
             fbanks = compute_fbank(audio_segment.unsqueeze(0), args)
             fbank_tr = torch.transpose(fbanks, 0, 1)
@@ -385,8 +385,20 @@ def decode_one_audio_mossformer2_se_48k(model, device, inputs, args):
                     )
                 outputs[dst_start:dst_end] = seg_slice
 
+            # Ensure final window fills the trailing `give_up_length` samples up to `t`
+            if current_idx + stride + window > t:
+                outputs[current_idx + window - give_up_length : current_idx + window] = (
+                    output_segment[-give_up_length:]
+                )
+
             current_idx += stride
+        if progress_callback is not None:
+            progress_callback(100, "ClearVoice SE complete.")
     else:
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("ClearVoice speech enhancement cancelled by user.")
+        if progress_callback is not None:
+            progress_callback(20, "ClearVoice SE (single pass)...")
         audio = torch.from_numpy(inputs).float()
         fbanks = compute_fbank(audio.unsqueeze(0), args)
         fbank_tr = torch.transpose(fbanks, 0, 1)
@@ -407,6 +419,8 @@ def decode_one_audio_mossformer2_se_48k(model, device, inputs, args):
         masked_spec = spectrum * pred_mask.detach().cpu()
         masked_spec_complex = masked_spec[:, :, 0] + 1j * masked_spec[:, :, 1]
         outputs = istft(masked_spec_complex, args, len(audio))
+        if progress_callback is not None:
+            progress_callback(100, "ClearVoice SE complete.")
 
     return outputs.numpy() / MAX_WAV_VALUE
 

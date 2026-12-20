@@ -45,7 +45,25 @@ class AudioPlayerController(QObject):
     def set_track_path(self, track_id: str, path: Path | None) -> None:
         if track_id not in self._tracks:
             self._tracks[track_id] = _TrackBinding()
+        if self._active_track == track_id:
+            self._segment_timer.stop()
+            self._segment_end_s = None
+            self.player.stop()
+            self.player.setSource(QUrl())
+            self._active_track = None
         self._tracks[track_id].path = path
+        wf = self._tracks[track_id].waveform
+        if wf is not None:
+            wf.set_playback_cursor(0.0)
+
+    def release_track(self, track_id: str) -> None:
+        """Stop playback and close any OS file handle held on `track_id`."""
+        if self._active_track == track_id:
+            self._segment_timer.stop()
+            self._segment_end_s = None
+            self.player.stop()
+            self.player.setSource(QUrl())
+            self._active_track = None
 
     def get_track_path(self, track_id: str) -> Path | None:
         binding = self._tracks.get(track_id)

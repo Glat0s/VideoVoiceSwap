@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import threading
 from dataclasses import dataclass
@@ -45,7 +46,7 @@ def _duration_reduction(token_seq: torch.Tensor) -> torch.Tensor:
 
 @dataclass
 class _SeedVCV2TargetCache:
-    target_path: str
+    target_key: tuple[str, int, int]
     target_mel: torch.Tensor
     target_style: torch.Tensor
     prompt_condition: torch.Tensor
@@ -351,6 +352,7 @@ class SeedVCV2Runner:
         self._resamplers.clear()
         if self.bundle is None:
             return
+        self.bundle["bigvgan_22k_onnx"] = None
         for key in ("cfm", "cfm_lr", "ce_wide", "ce_narrow", "ar", "ar_lr", "campplus", "bigvgan_22k"):
             mod = self.bundle.get(key)
             if mod is not None and hasattr(mod, "to"):
@@ -362,7 +364,14 @@ class SeedVCV2Runner:
         self.bundle = None
 
     @torch.inference_mode()
-    def _extract_astral_indices(self, audio_16k: torch.Tensor, *, narrow: bool = False) -> torch.Tensor:
+    def _extract_astral_indices(
+        self,
+        audio_16k: torch.Tensor,
+        *,
+        narrow: bool = False,
+        progress_callback: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> torch.Tensor:
         """Extract 50 Hz ASTRAL-quantized content indices with strictly <=30s overlapping windows."""
         assert self.bundle is not None
         ce = self.bundle["ce_narrow"] if narrow else self.bundle["ce_wide"]
@@ -370,14 +379,25 @@ class SeedVCV2Runner:
         total = audio_16k.size(-1)
         chunk_samples = 16000 * 30
         if total <= chunk_samples:
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("Seed-VC v2 feature extraction cancelled.")
             _, indices, _ = ce(audio_16k, [total], ssl_model=ssl_model)
             return indices
 
         overlap_samples = 16000 * 5
         overlap_frames = overlap_samples // 320
+        step_samples = chunk_samples - overlap_samples
+        est_chunks = 1 + max(0, (total - chunk_samples + step_samples - 1) // step_samples)
         parts: list[torch.Tensor] = []
         cursor = 0
+        c_idx = 0
         while cursor < total:
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("Seed-VC v2 feature extraction cancelled.")
+            c_idx += 1
+            if progress_callback:
+                pct = int(((c_idx - 1) / max(1, est_chunks)) * 100)
+                progress_callback(pct, f"Extracting speech features ({c_idx}/{est_chunks})...")
             has_overlap = cursor > 0
             feed_start = max(0, cursor - (overlap_samples if has_overlap else 0))
             end = min(feed_start + chunk_samples, total)
@@ -394,9 +414,11 @@ class SeedVCV2Runner:
 
     @torch.inference_mode()
     def _prepare_target(self, target_path: str, *, need_narrow: bool) -> _SeedVCV2TargetCache:
+        stat = os.stat(target_path)
+        key = (os.path.abspath(target_path), int(stat.st_mtime_ns), int(stat.st_size))
         if (
             self._target_cache is not None
-            and self._target_cache.target_path == target_path
+            and self._target_cache.target_key == key
             and (not need_narrow or self._target_cache.target_narrow_reduced is not None)
         ):
             return self._target_cache
@@ -437,7 +459,7 @@ class SeedVCV2Runner:
                 tgt_narrow_red = _duration_reduction(tgt_narrow[0])
 
         self._target_cache = _SeedVCV2TargetCache(
-            target_path=target_path,
+            target_key=key,
             target_mel=target_mel,
             target_style=target_style,
             prompt_condition=prompt_cond,
@@ -467,6 +489,8 @@ class SeedVCV2Runner:
         amp_dtype = get_autocast_dtype(self.device, perf)
         use_amp = self.device.type == "cuda"
 
+        if progress_callback:
+            progress_callback(1, "Seed-VC v2: Preparing target reference...")
         target_cache = self._prepare_target(target_path, need_narrow=params.convert_style)
 
         src_t = (
@@ -481,25 +505,65 @@ class SeedVCV2Runner:
         source_mel = self.bundle["to_mel"](src_t.float())
         source_mel_len = max(1, int(source_mel.size(2) * params.length_adjust))
 
+        feat_base = 2.0
+        feat_span = 12.0
+        ar_span = 18.0 if (params.convert_style and self.bundle["ar"] is not None) else 0.0
+        cfm_base = feat_base + feat_span + ar_span
+        cfm_span = 100.0 - cfm_base
+
         with torch.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=use_amp):
-            src_wide = self._extract_astral_indices(src_16k, narrow=False)
+            src_wide = self._extract_astral_indices(
+                src_16k,
+                narrow=False,
+                progress_callback=(
+                    (lambda p, m: progress_callback(int(feat_base + (p / 100.0) * feat_span), f"Seed-VC v2: {m}"))
+                    if progress_callback
+                    else None
+                ),
+                cancel_event=cancel_event,
+            )
             if params.convert_style and self.bundle["ar"] is not None:
-                src_narrow = self._extract_astral_indices(src_16k, narrow=True)
+                src_narrow = self._extract_astral_indices(
+                    src_16k, narrow=True, cancel_event=cancel_event
+                )
                 src_narrow_red = _duration_reduction(src_narrow[0])
                 assert target_cache.target_narrow_reduced is not None
                 tgt_narrow_red = target_cache.target_narrow_reduced
-                max_tok = max(64, 1500 - int(tgt_narrow_red.size(0)))
+                # Keep each AR chunk comfortably within 4096 KV-cache budget
+                max_tok = 250
+                total_narrow = int(src_narrow_red.size(0))
+                n_ar_chunks = max(1, (total_narrow + max_tok - 1) // max_tok)
                 ar_outs: list[torch.Tensor] = []
-                for start in range(0, int(src_narrow_red.size(0)), max_tok):
+                for ar_i, start in enumerate(range(0, total_narrow, max_tok)):
                     if cancel_event and cancel_event.is_set():
                         raise InterruptedError("Seed-VC v2 AR style conversion cancelled.")
                     chunk_tok = src_narrow_red[start : start + max_tok]
                     ar_cond = self.bundle["ar_lr"](
                         torch.cat([tgt_narrow_red, chunk_tok], dim=0)[None]
                     )[0]
+                    # Cap generated tokens proportionally to chunk length to prevent runaway loops
+                    max_gen = min(1500, max(64, int(chunk_tok.size(0) * 6)))
+
+                    def _on_ar_step(
+                        step_i: int,
+                        max_s: int,
+                        *,
+                        _ai: int = ar_i,
+                        _na: int = n_ar_chunks,
+                    ) -> None:
+                        if progress_callback:
+                            frac = (_ai + min(1.0, step_i / max(1, max_s))) / _na
+                            progress_callback(
+                                int(feat_base + feat_span + frac * ar_span),
+                                f"Seed-VC v2 AR style chunk {_ai + 1}/{_na} ({step_i} tok)...",
+                            )
+
                     ar_out = self.bundle["ar"].generate(
                         ar_cond,
                         target_cache.target_wide_indices,
+                        max_new_tokens=max_gen,
+                        step_callback=_on_ar_step,
+                        cancel_event=cancel_event,
                         top_p=0.7,
                         temperature=0.7,
                         repetition_penalty=1.5,
@@ -521,7 +585,12 @@ class SeedVCV2Runner:
             max_source_window = cond.size(1)
 
         total_frames = cond.size(1)
-        num_chunks = max(1, (total_frames + max_source_window - 1) // max_source_window)
+        step_frames = max(1, max_source_window - (overlap_frames if overlap_wave > 0 else 0))
+        num_chunks = (
+            1
+            if total_frames <= max_source_window
+            else 1 + (total_frames - max_source_window + step_frames - 1) // step_frames
+        )
         processed_frames = 0
         chunks_out: list[np.ndarray] = []
         prev_overlap: np.ndarray | None = None
@@ -547,9 +616,9 @@ class SeedVCV2Runner:
                 _nc: int = num_chunks,
             ) -> None:
                 if progress_callback:
-                    frac = ((_c - 1) + (step / max(1, total_steps))) / _nc
+                    frac = ((_c - 1) + (step / max(1, total_steps))) / max(1, _nc)
                     progress_callback(
-                        int(frac * 95),
+                        min(99, int(cfm_base + frac * cfm_span)),
                         f"Seed-VC v2 chunk {_c}/{_nc} · step {step}/{total_steps}",
                     )
 
@@ -572,8 +641,9 @@ class SeedVCV2Runner:
                 vc_wave = bigvgan_fn(vc_mel.float())[0][0].float().cpu().numpy()
 
             if progress_callback:
+                pct_done = min(100, int(cfm_base + (chunk_idx / max(1, num_chunks)) * cfm_span))
                 progress_callback(
-                    int((chunk_idx / num_chunks) * 100),
+                    pct_done,
                     f"Seed-VC v2 chunk {chunk_idx}/{num_chunks} complete",
                 )
 

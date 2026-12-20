@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -124,8 +125,9 @@ def run_voice_swap_pipeline(
             raise InterruptedError("Voice swap cancelled by user.")
         _progress(1, "BS-RoFormer: Isolating lead vocals & caching background...")
         _log("BS-RoFormer: Separating lead vocals from backing harmonies & music before VC...")
-        vocals_out = config.tmp_dir / f"{source_audio_path.stem}_bsroformer_lead_vocals.wav"
-        bg_out = config.tmp_dir / f"{source_audio_path.stem}_bsroformer_bg.wav"
+        run_tag = uuid.uuid4().hex[:8]
+        vocals_out = config.tmp_dir / f"{source_audio_path.stem}_bsroformer_vocals_{run_tag}.wav"
+        bg_out = config.tmp_dir / f"{source_audio_path.stem}_bsroformer_bg_{run_tag}.wav"
         voc_path, bg_path = separate_vocals_and_background(
             source_audio_path,
             output_vocals_path=vocals_out,
@@ -215,6 +217,7 @@ def run_voice_swap_pipeline(
             work_sr = source_sr
 
             # Optional echo reduction gated by fast BlindRT60 (lazy ClearVoice load, in-memory GPU SE).
+            se_used = False
             if params.reduce_source_echo:
                 est_rt60 = estimate_rt60_blind_array(seg_audio, source_sr)
                 if est_rt60 is not None and params.source_echo_rt60_threshold < est_rt60 <= 3.5:
@@ -233,8 +236,31 @@ def run_voice_swap_pipeline(
                             f"Seg {idx + 1}: RT60={est_rt60:.2f}s > "
                             f"{params.source_echo_rt60_threshold:.2f}s -> applying ClearVoice SE (GPU)."
                         )
+                        se_span = seg_span * 0.15
+
+                        def _se_run_prog(
+                            val: int,
+                            desc: str,
+                            *,
+                            _sb: float = seg_base,
+                            _sp: float = se_span,
+                            _i: int = idx,
+                        ) -> None:
+                            _progress(
+                                int(_sb + (val / 100.0) * _sp),
+                                f"Seg {_i + 1}/{total_markers}: {desc}",
+                            )
+
                         try:
-                            work_audio, work_sr = cv_runner.enhance_array(seg_audio, source_sr)
+                            work_audio, work_sr = cv_runner.enhance_array(
+                                seg_audio,
+                                source_sr,
+                                progress_callback=_se_run_prog,
+                                cancel_event=cancel_event,
+                            )
+                            se_used = True
+                        except InterruptedError:
+                            raise
                         except Exception as exc:
                             _log(f"ClearVoice SE failed on seg {idx + 1}: {exc}", True)
                 elif est_rt60 is not None and est_rt60 > 3.5:
@@ -243,12 +269,15 @@ def run_voice_swap_pipeline(
                         "skipping ClearVoice SE to preserve natural vocal tone."
                     )
 
+            vc_base = seg_base + (seg_span * 0.15 if se_used else 0.0)
+            vc_span = seg_span * (0.85 if se_used else 1.0)
+
             def _seg_prog(
                 val: int,
                 desc: str,
                 *,
-                _sb: float = seg_base,
-                _ss: float = seg_span,
+                _sb: float = vc_base,
+                _ss: float = vc_span,
                 _i: int = idx,
             ) -> None:
                 _progress(
@@ -275,7 +304,7 @@ def run_voice_swap_pipeline(
         _progress(90, "Stitching converted segments with crossfades...")
         stitched = stitch_segments_into_base(base_audio, source_sr, replacements, crossfade_ms=20.0)
 
-        out_path = config.tmp_dir / f"{source_audio_path.stem}_swapped.wav"
+        out_path = config.tmp_dir / f"{source_audio_path.stem}_swapped_{uuid.uuid4().hex[:8]}.wav"
         save_audio(out_path, stitched, source_sr)
 
         _progress(96, "Computing waveform envelope...")

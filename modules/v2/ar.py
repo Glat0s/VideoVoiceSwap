@@ -383,42 +383,68 @@ class NaiveWrapper(nn.Module):
             prompt_text,
             prompt_target,
             compiled_decode_fn = None,
+            max_new_tokens: Optional[int] = None,
+            step_callback = None,
+            cancel_event = None,
             **sampling_kwargs,
     ):
         sep_token_emb = self.sep_token_emb.expand(1, 1, -1)
         emb_seq = torch.cat([sep_token_emb, prompt_text, sep_token_emb], dim=1)
         input_pos = torch.arange(prompt_text.size(1) + 1, device=emb_seq.device)
         input_pos = torch.cat([input_pos, torch.LongTensor([0]).to(emb_seq.device)])
-        prompt_target_emb = self.model.embed_base(prompt_target,torch.LongTensor([prompt_target.size(1)]).to(prompt_target.device))[1]
+        prompt_target_emb = self.model.embed_base(
+            prompt_target,
+            torch.LongTensor([prompt_target.size(1)]).to(prompt_target.device),
+        )[1]
         emb_seq = torch.cat([emb_seq, prompt_target_emb], dim=1)
-        input_pos = torch.cat([input_pos, torch.arange(prompt_target_emb.size(1)).to(input_pos.device) + 1])
+        input_pos = torch.cat(
+            [input_pos, torch.arange(prompt_target_emb.size(1), device=input_pos.device) + 1]
+        )
 
-        pred_codes = []
-        kv_pos = torch.arange(emb_seq.size(1), device=emb_seq.device)
-        next_tokens = self.decode_one_token_ar(emb_seq, input_pos, kv_pos, suppress_tokens=[self.model.config.vocab_size - 1], **sampling_kwargs)
+        # Bound generation strictly inside KV cache capacity so long audio never overflows causal_mask
+        init_len = int(emb_seq.size(1))
+        max_kv_headroom = max(1, int(self.model.max_seq_len) - init_len - 2)
+        max_steps = min(max_kv_headroom, int(max_new_tokens) if max_new_tokens is not None else 2000)
+
+        eos_token = self.model.config.vocab_size - 1
+        one_len = torch.ones((1,), dtype=torch.long, device=emb_seq.device)
+        kv_pos = torch.arange(init_len, device=emb_seq.device)
+        next_tokens = self.decode_one_token_ar(
+            emb_seq, input_pos, kv_pos, suppress_tokens=[eos_token], **sampling_kwargs
+        )
         pred_base = next_tokens[0]
-        pred_codes.append(pred_base)
-        new_emb = self.model.embed_base(pred_base.unsqueeze(0), torch.LongTensor([1]).to(pred_base.device))[1]
-        emb_seq = torch.cat([emb_seq, new_emb], dim=1)
-        for _ in range(4000):
-            suppress_eos = len(pred_codes) < 10
-            input_pos = input_pos[-1:] + 1
-            kv_pos = kv_pos[-1:] + 1
+        pred_buf = torch.empty((max_steps + 1,), dtype=pred_base.dtype, device=pred_base.device)
+        pred_buf[0] = pred_base[0]
+        n_pred = 1
+        cur_emb = self.model.embed_base(pred_base.unsqueeze(0), one_len)[1]
+        cur_in_pos = input_pos[-1:]
+        cur_kv_pos = kv_pos[-1:]
+
+        for step_idx in range(1, max_steps):
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Seed-VC v2 AR style generation cancelled by user.")
+            suppress_eos = n_pred < 10
+            cur_in_pos = cur_in_pos + 1
+            cur_kv_pos = cur_kv_pos + 1
             next_tokens = self.decode_one_token_ar(
-                emb_seq[:, -1:].reshape(1, 1, -1),
-                input_pos.reshape(1),
-                kv_pos.reshape(1),
-                previous_tokens=torch.cat(pred_codes),
-                suppress_tokens=[self.model.config.vocab_size - 1] if suppress_eos else None,
+                cur_emb.reshape(1, 1, -1),
+                cur_in_pos.reshape(1),
+                cur_kv_pos.reshape(1),
+                previous_tokens=pred_buf[:n_pred],
+                suppress_tokens=[eos_token] if suppress_eos else None,
                 compiled_decode_fn=compiled_decode_fn,
-                **sampling_kwargs)
+                **sampling_kwargs,
+            )
             pred_base = next_tokens[0]
-            if pred_base == self.model.config.vocab_size - 1:
+            if int(pred_base.item()) == eos_token:
                 break
-            pred_codes.append(pred_base.clone())
-            new_emb = self.model.embed_base(pred_base.unsqueeze(0), torch.LongTensor([1]).to(pred_base.device))[1]
-            emb_seq = torch.cat([emb_seq, new_emb], dim=1)
-        return torch.stack(pred_codes, dim=-1)
+            pred_buf[n_pred] = pred_base[0]
+            n_pred += 1
+            cur_emb = self.model.embed_base(pred_base.unsqueeze(0), one_len)[1]
+            if step_callback is not None and (step_idx == 1 or step_idx % 32 == 0):
+                step_callback(step_idx, max_steps)
+
+        return pred_buf[:n_pred].unsqueeze(0)
 
     def decode_one_token_ar(
             self,
