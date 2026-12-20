@@ -13,17 +13,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import librosa
 import numpy as np
 import torch
 import torchaudio
 from huggingface_hub import hf_hub_download
-from librosa.effects import pitch_shift as librosa_pitch_shift
-from librosa.feature import chroma_stft
-from munch import Munch
-from safetensors.torch import load_file as safetensors_load_file
 
-from videovoiceswap.audio.io import load_audio
+from videovoiceswap.audio.io import load_audio, resample_audio
 from videovoiceswap.audio.stitching import crossfade_arrays
 from videovoiceswap.config import AppConfig
 from videovoiceswap.domain.params import VCParams
@@ -48,6 +43,8 @@ _OVERLAP_SECONDS = 0.8
 
 
 def _to_munch(obj: Any) -> Any:
+    from munch import Munch
+
     if isinstance(obj, dict):
         return Munch({k: _to_munch(v) for k, v in obj.items()})
     if isinstance(obj, list):
@@ -55,7 +52,7 @@ def _to_munch(obj: Any) -> Any:
     return obj
 
 
-def _load_json_with_comments(path: str | Path) -> Munch:
+def _load_json_with_comments(path: str | Path) -> Any:
     """Parse Amphion JSON5-style config files containing `//` comments and trailing commas."""
     raw = Path(path).read_text(encoding="utf-8")
     # Strip line comments outside double-quoted strings
@@ -128,6 +125,7 @@ class Vevo2FMRunner:
         if root_str not in sys.path:
             sys.path.insert(0, root_str)
 
+        from safetensors.torch import load_file as safetensors_load_file
         from transformers import AutoFeatureExtractor, WhisperModel
 
         from modules.rmvpe import RMVPE
@@ -295,6 +293,8 @@ class Vevo2FMRunner:
         return features
 
     def _extract_chromagram(self, wav24k_np: np.ndarray, frame_len: int) -> torch.Tensor:
+        from librosa.feature import chroma_stft
+
         assert self.bundle is not None
         pp = self.bundle["fmt_cfg"].preprocess
         chroma = chroma_stft(
@@ -323,6 +323,8 @@ class Vevo2FMRunner:
         frame_len = max(4, len(wav24k_np) // hop_size)
 
         if abs(pitch_shift_steps) > 1e-3:
+            from librosa.effects import pitch_shift as librosa_pitch_shift
+
             chroma_wav = librosa_pitch_shift(
                 wav24k_np.astype(np.float32),
                 sr=_SAMPLE_RATE,
@@ -390,9 +392,7 @@ class Vevo2FMRunner:
         assert self.bundle is not None
 
         if source_sr != _SAMPLE_RATE:
-            src_24k = librosa.resample(
-                source_wav.astype(np.float32), orig_sr=source_sr, target_sr=_SAMPLE_RATE
-            )
+            src_24k = resample_audio(source_wav.astype(np.float32), source_sr, _SAMPLE_RATE)
         else:
             src_24k = source_wav.astype(np.float32, copy=False)
 
