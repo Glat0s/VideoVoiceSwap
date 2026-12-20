@@ -170,6 +170,7 @@ def run_one_click_auto_pipeline(
         global_s2r_rir_path=None,
         global_s2r_wet_mix_pct=35,
         demucs_params=demucs_params,
+        preseparated_background_path=swap_res.separated_background_path,
         progress_callback=lambda v, d: _progress(80 + int(v * 0.20), f"Auto 5/5 Export: {d}"),
         log_callback=log_callback,
         cancel_event=cancel_event,

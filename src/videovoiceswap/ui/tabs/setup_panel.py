@@ -133,9 +133,11 @@ class SetupPanel(QWidget):
         for preset in QualityPreset:
             self.quality_combo.addItem(preset.value, preset.value)
         self.quality_combo.setToolTip(
-            "• High Quality (Recommended): 35 diffusion steps, auto echo cleanup, auto loudness matching.\n"
-            "• Studio / Singing (44.1 kHz F0): 45 steps with RMVPE pitch tracking and 44.1 kHz BigVGAN.\n"
-            "• Fast Preview: 18 steps for rapid drafts."
+            "• High Quality Speech (Seed-VC v2.0): Ultra-clean 22 kHz dialogue conversion (35 steps).\n"
+            "• Pro Singing / Vocals (YingMusic-SVC 44.1 kHz): Flow-GRPO singing VC + BS-RoFormer lead vocal isolation.\n"
+            "• Studio / Singing (Seed-VC v1 44.1 kHz F0): 45 steps with RMVPE pitch tracking + BS-RoFormer isolation.\n"
+            "• Unified Speech & Singing (Vevo2 24 kHz): Independent Amphion flow-matching model for dialogue & vocals.\n"
+            "• Fast Preview (Seed-VC v1 22 kHz): 18 steps for rapid drafts."
         )
         self.perf_btn = QPushButton("GPU / Engine...")
         self.perf_btn.setToolTip(
@@ -166,9 +168,9 @@ class SetupPanel(QWidget):
         self.auto_process_btn.setToolTip(
             "Automatically executes the full best-quality pipeline in one click:\n"
             "1. Cleans target voice (if checked)\n"
-            "2. Converts marked sections (or full video) with Seed-VC + loudness matching\n"
+            "2. Converts marked sections with your chosen VC engine (+ optional BS-RoFormer lead-vocal isolation)\n"
             "3. Detects scene changes & matches room acoustics with Speech2RIR\n"
-            "4. Preserves original background music/ambience with Demucs\n"
+            "4. Preserves original background music & harmonies with BS-RoFormer / Demucs\n"
             "5. Exports a broadcast-limited 256k AAC MP4 (and populates all tabs for fine-tuning)"
         )
         express_layout.addWidget(self.auto_process_btn)

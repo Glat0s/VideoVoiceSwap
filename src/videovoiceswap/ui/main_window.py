@@ -144,7 +144,7 @@ class MainWindow(QMainWindow):
         self.model_manager = ModelManager(self.config)
         self.settings = QSettings("VideoVoiceSwap", "VideoVoiceSwap")
 
-        self.setWindowTitle("VideoVoiceSwap Studio v0.3")
+        self.setWindowTitle("VideoVoiceSwap Studio v0.4")
         self.setMinimumSize(900, 560)
         self._apply_initial_geometry()
         self.setStyleSheet(DARK_STUDIO_QSS)
@@ -157,6 +157,7 @@ class MainWindow(QMainWindow):
         self.source_audio_sr: int = 0
         self.source_audio_duration_s: float = 0.0
         self.swapped_audio_path: Path | None = None
+        self.separated_background_path: Path | None = None
         self.final_preview_audio_path: Path | None = None
         self.last_exported_video_path: Path | None = None
         self.estimated_global_rir_path: Path | None = None
@@ -701,6 +702,7 @@ class MainWindow(QMainWindow):
         self.scene_cuts_s.clear()
         self.rir_tab.use_scene_cuts_cb.setEnabled(False)
         self.swapped_audio_path = None
+        self.separated_background_path = None
         self.final_preview_audio_path = None
         self.last_exported_video_path = None
         self.rir_tab.waveform.load_envelope(None)
@@ -804,9 +806,9 @@ class MainWindow(QMainWindow):
         except ValueError:
             room_dim = self.rir_tab.current_environment().default_room_dim
 
-        self.log_status(
-            "Starting One-Click Auto Pipeline (Clean → Swap → Acoustics → Demucs → Export)..."
-        )
+        vc_eng = self.swap_tab.get_vc_params().resolved_engine().display_name
+        sep_eng = self.final_mix_tab.get_demucs_params().separator.display_name
+        self.log_status(f"Starting One-Click Auto Pipeline ({vc_eng} · {sep_eng})...")
         self._start_worker(
             run_one_click_auto_pipeline,
             config=self.config,
@@ -831,6 +833,7 @@ class MainWindow(QMainWindow):
     def _on_auto_pipeline_done(self, res: AutoPipelineResult) -> None:
         self.target_voice_path = res.cleaned_target_path
         self.swapped_audio_path = res.swap_result.swapped_audio_path
+        self.separated_background_path = res.swap_result.separated_background_path
         self.rir_tab.waveform.load_envelope(res.swap_result.envelope)
         self.player.set_track_path("swapped", self.swapped_audio_path)
 
@@ -951,9 +954,10 @@ class MainWindow(QMainWindow):
             self.mark_full_source_audio()
 
         vc_params = self.swap_tab.get_vc_params()
+        engine = vc_params.resolved_engine()
         self.log_status(
-            f"Starting Seed-VC ({vc_params.diffusion_steps} steps, "
-            f"F0={'44kHz' if vc_params.f0_condition else '22kHz'})..."
+            f"Starting {engine.display_name} ({vc_params.diffusion_steps} steps"
+            f"{', BS-RoFormer lead-vocal isolation' if vc_params.isolate_vocals_before_vc else ''})..."
         )
         self._start_worker(
             run_voice_swap_pipeline,
@@ -968,6 +972,7 @@ class MainWindow(QMainWindow):
 
     def _on_voice_swap_done(self, result: VoiceSwapResult) -> None:
         self.swapped_audio_path = result.swapped_audio_path
+        self.separated_background_path = result.separated_background_path
         self.rir_tab.waveform.load_envelope(result.envelope)
         self.player.set_track_path("swapped", self.swapped_audio_path)
         self.output_path_edit.setText(str(self.swapped_audio_path))
@@ -1214,6 +1219,7 @@ class MainWindow(QMainWindow):
             global_s2r_rir_path=self.estimated_global_rir_path,
             global_s2r_wet_mix_pct=self.rir_tab.s2r_wet_slider.value(),
             demucs_params=demucs_params,
+            preseparated_background_path=self.separated_background_path,
             on_success=self._on_final_export_done,
         )
 

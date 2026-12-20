@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from videovoiceswap.domain.markers import RirMarker, RirMode, SegmentEffects
-from videovoiceswap.domain.params import DemucsParams
+from videovoiceswap.domain.params import DemucsParams, SeparatorEngine
 from videovoiceswap.ui.theme import format_timecode
 from videovoiceswap.ui.widgets.waveform import VisualMarker, WaveformWidget
 
@@ -251,17 +251,29 @@ class FinalMixTab(QWidget):
         )
         right_layout.addWidget(self.preview_seg_btn)
 
-        # Demucs background preservation (ON by default for best real-world video realism!)
-        demucs_group = QGroupBox("Original Background Preservation (Demucs)")
+        # Studio background preservation (BS-RoFormer 3-stem default + Demucs option)
+        demucs_group = QGroupBox("Original Background Preservation (BS-RoFormer / Demucs)")
         demucs_grid = QGridLayout(demucs_group)
-        self.demucs_cb = QCheckBox("Keep Original Video Music & Ambience (Recommended)")
+        self.demucs_cb = QCheckBox("Keep Original Video Music, Harmonies & Ambience (Recommended)")
         self.demucs_cb.setChecked(True)
         self.demucs_cb.setToolTip(
-            "Uses Demucs (htdemucs on GPU) to extract background music, sound effects, and room tone "
-            "from the original video and blend them smoothly beneath the swapped voice."
+            "Separates background music, backing harmonies, sound effects, and room tone from the "
+            "original video and blends them smoothly beneath the converted lead voice."
         )
         demucs_grid.addWidget(self.demucs_cb, 0, 0, 1, 3)
-        demucs_grid.addWidget(QLabel("Background Level:"), 1, 0)
+
+        demucs_grid.addWidget(QLabel("Separator:"), 1, 0)
+        self.separator_combo = QComboBox()
+        for sep in SeparatorEngine:
+            self.separator_combo.addItem(sep.display_name, sep.value)
+        self.separator_combo.setToolTip(
+            "• BS-RoFormer 3-Stem (Recommended): Studio-grade 44.1 kHz separation of lead vocals, "
+            "backing harmonies, and instrumental with far less vocal bleed than Demucs.\n"
+            "• Demucs (htdemucs): Classic 4-stem Meta Demucs separator."
+        )
+        demucs_grid.addWidget(self.separator_combo, 1, 1, 1, 2)
+
+        demucs_grid.addWidget(QLabel("Background Level:"), 2, 0)
         self.demucs_slider = QSlider(Qt.Orientation.Horizontal)
         self.demucs_slider.setRange(0, 100)
         self.demucs_slider.setValue(45)
@@ -269,8 +281,8 @@ class FinalMixTab(QWidget):
             "Balance between original background and converted voice (45% keeps ambience clear without burying speech)."
         )
         self.demucs_label = QLabel("45%")
-        demucs_grid.addWidget(self.demucs_slider, 1, 1)
-        demucs_grid.addWidget(self.demucs_label, 1, 2)
+        demucs_grid.addWidget(self.demucs_slider, 2, 1)
+        demucs_grid.addWidget(self.demucs_label, 2, 2)
         right_layout.addWidget(demucs_group)
 
         self.export_btn = QPushButton("Step 3: Export Final Video (256k AAC MP4)")
@@ -323,6 +335,7 @@ class FinalMixTab(QWidget):
         self.gain_slider.valueChanged.connect(lambda v: self.gain_label.setText(f"{v:+d} dB"))
 
         self.demucs_cb.toggled.connect(self.demucs_slider.setEnabled)
+        self.demucs_cb.toggled.connect(self.separator_combo.setEnabled)
         self.demucs_slider.valueChanged.connect(lambda v: self.demucs_label.setText(f"{v}%"))
 
         for sig in (
@@ -478,11 +491,20 @@ class FinalMixTab(QWidget):
             self.previewSegmentRequested.emit(row)
 
     def get_demucs_params(self) -> DemucsParams:
+        raw_sep = self.separator_combo.currentData()
+        try:
+            separator = SeparatorEngine(raw_sep)
+        except ValueError:
+            separator = SeparatorEngine.BS_ROFORMER
         return DemucsParams(
             enabled=self.demucs_cb.isChecked(),
             background_volume_ratio=self.demucs_slider.value() / 100.0,
+            separator=separator,
         )
 
     def set_demucs_params(self, params: DemucsParams) -> None:
         self.demucs_cb.setChecked(params.enabled)
         self.demucs_slider.setValue(int(round(params.background_volume_ratio * 100)))
+        sep_idx = self.separator_combo.findData(params.separator.value)
+        if sep_idx >= 0:
+            self.separator_combo.setCurrentIndex(sep_idx)

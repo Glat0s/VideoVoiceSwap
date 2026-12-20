@@ -19,9 +19,9 @@ from videovoiceswap.audio.io import load_audio, mix_audio_files, mux_audio_into_
 from videovoiceswap.audio.stitching import stitch_segments_into_base
 from videovoiceswap.config import AppConfig
 from videovoiceswap.domain.markers import RirMarker
-from videovoiceswap.domain.params import DemucsParams
-from videovoiceswap.models.demucs import separate_background_track
+from videovoiceswap.domain.params import DemucsParams, SeparatorEngine
 from videovoiceswap.models.manager import LogCallback, ProgressCallback
+from videovoiceswap.models.separator import separate_vocals_and_background
 
 
 def run_final_export_pipeline(
@@ -36,11 +36,12 @@ def run_final_export_pipeline(
     global_s2r_rir_path: Path | None,
     global_s2r_wet_mix_pct: int,
     demucs_params: DemucsParams,
+    preseparated_background_path: Path | None = None,
     progress_callback: ProgressCallback | None = None,
     log_callback: LogCallback | None = None,
     cancel_event: threading.Event | None = None,
 ) -> Path:
-    """Apply final RIR/FX, optionally blend Demucs original background, limit, and mux into MP4."""
+    """Apply final RIR/FX, optionally blend BS-RoFormer/Demucs background, limit, and mux into MP4."""
 
     def _progress(val: int, desc: str) -> None:
         if progress_callback:
@@ -105,15 +106,33 @@ def run_final_export_pipeline(
     if demucs_params.enabled:
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("Final export cancelled.")
-        bg_path = config.tmp_dir / f"{input_video_path.stem}_demucs_bg.wav"
+
+        reused_bg = (
+            preseparated_background_path is not None
+            and preseparated_background_path.exists()
+            and demucs_params.separator == SeparatorEngine.BS_ROFORMER
+        )
+        bg_path = (
+            preseparated_background_path
+            if reused_bg and preseparated_background_path is not None
+            else config.tmp_dir / f"{input_video_path.stem}_sep_bg.wav"
+        )
         try:
-            separate_background_track(
-                source_audio_path,
-                bg_path,
-                model_name=demucs_params.model_name,
-                progress_callback=lambda v, d: _progress(45 + int(v * 0.30), d),
-            )
-            mixed_path = config.tmp_dir / f"{input_video_path.stem}_demucs_mixed.wav"
+            if reused_bg:
+                _log("Reusing pre-separated BS-RoFormer background stem (backing vocals + music).")
+                _progress(75, "Reusing cached BS-RoFormer background stem...")
+            else:
+                separate_vocals_and_background(
+                    source_audio_path,
+                    output_vocals_path=None,
+                    output_background_path=bg_path,
+                    separator=demucs_params.separator,
+                    demucs_model=demucs_params.model_name,
+                    config=config,
+                    progress_callback=lambda v, d: _progress(45 + int(v * 0.30), d),
+                    cancel_event=cancel_event,
+                )
+            mixed_path = config.tmp_dir / f"{input_video_path.stem}_sep_mixed.wav"
             _progress(78, "Mixing original background with converted vocals...")
             mix_audio_files(
                 bg_path,
@@ -126,9 +145,14 @@ def run_final_export_pipeline(
             mix_arr = apply_master_limiter(mix_arr, mix_sr, ceiling_db=-1.0)
             audio_for_mux = save_audio(mixed_path, mix_arr, mix_sr)
         except Exception as exc:
-            _log(f"Demucs background mix failed ({exc}); continuing with vocals only.", True)
+            _log(
+                f"{demucs_params.separator.display_name} background mix failed ({exc}); "
+                "continuing with vocals only.",
+                True,
+            )
         finally:
-            bg_path.unlink(missing_ok=True)
+            if not reused_bg:
+                bg_path.unlink(missing_ok=True)
 
     if cancel_event and cancel_event.is_set():
         raise InterruptedError("Final export cancelled.")

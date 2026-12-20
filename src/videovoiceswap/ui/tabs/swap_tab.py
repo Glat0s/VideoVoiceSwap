@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from videovoiceswap.domain.markers import VoiceMarker
-from videovoiceswap.domain.params import VCParams
+from videovoiceswap.domain.params import VCEngine, VCParams
 from videovoiceswap.ui.theme import format_timecode
 from videovoiceswap.ui.widgets.waveform import VisualMarker, WaveformWidget
 
@@ -192,12 +192,26 @@ class SwapTab(QWidget):
         diar_layout.addStretch(1)
         self.sub_tabs.addTab(diar_tab, "Auto Speakers")
 
-        # Sub-tab 2: Voice Conversion Tuning (contextual!)
+        # Sub-tab 2: Voice Conversion Tuning (multi-engine & contextual!)
         vc_tab = QWidget()
         vc_layout = QVBoxLayout(vc_tab)
         vc_grid = QGridLayout()
 
-        vc_grid.addWidget(QLabel("Diffusion Steps:"), 0, 0)
+        vc_grid.addWidget(QLabel("VC Engine:"), 0, 0)
+        self.engine_combo = QComboBox()
+        for eng in VCEngine:
+            self.engine_combo.addItem(eng.display_name, eng.value)
+        self.engine_combo.setToolTip(
+            "Choose the zero-shot voice conversion model:\n"
+            "• Seed-VC v2.0 (22kHz): Ultra-clean spoken dialogue + optional accent/style transfer.\n"
+            "• YingMusic-SVC (44.1kHz): Best for singing & expressive vocals (Flow-GRPO + F0 adaptor).\n"
+            "• Seed-VC v1 F0 (44.1kHz): Classic pitch-conditioned singing model (v2 EMA weights).\n"
+            "• Vevo2 FM (24kHz): Independent unified speech & singing flow-matching model.\n"
+            "• Seed-VC v1 (22kHz): Fast speech conversion for quick drafts."
+        )
+        vc_grid.addWidget(self.engine_combo, 0, 1, 1, 2)
+
+        vc_grid.addWidget(QLabel("Diffusion Steps:"), 1, 0)
         self.diffusion_slider = QSlider(Qt.Orientation.Horizontal)
         self.diffusion_slider.setRange(10, 100)
         self.diffusion_slider.setValue(35)
@@ -206,10 +220,10 @@ class SwapTab(QWidget):
             "Higher = cleaner timbre & fewer artifacts; 30-45 is the sweet spot."
         )
         self.diffusion_label = QLabel("35")
-        vc_grid.addWidget(self.diffusion_slider, 0, 1)
-        vc_grid.addWidget(self.diffusion_label, 0, 2)
+        vc_grid.addWidget(self.diffusion_slider, 1, 1)
+        vc_grid.addWidget(self.diffusion_label, 1, 2)
 
-        vc_grid.addWidget(QLabel("CFG Rate:"), 1, 0)
+        vc_grid.addWidget(QLabel("CFG Rate:"), 2, 0)
         self.cfg_slider = QSlider(Qt.Orientation.Horizontal)
         self.cfg_slider.setRange(10, 200)
         self.cfg_slider.setValue(70)
@@ -218,21 +232,34 @@ class SwapTab(QWidget):
             "Higher follows target speaker timbre more strongly; too high (>1.2) can sound harsh."
         )
         self.cfg_label = QLabel("0.70")
-        vc_grid.addWidget(self.cfg_slider, 1, 1)
-        vc_grid.addWidget(self.cfg_label, 1, 2)
+        vc_grid.addWidget(self.cfg_slider, 2, 1)
+        vc_grid.addWidget(self.cfg_label, 2, 2)
 
-        vc_grid.addWidget(QLabel("Pitch Shift (st):"), 2, 0)
+        self.intelligibility_title_lbl = QLabel("Intelligibility CFG:")
+        vc_grid.addWidget(self.intelligibility_title_lbl, 3, 0)
+        self.intelligibility_slider = QSlider(Qt.Orientation.Horizontal)
+        self.intelligibility_slider.setRange(0, 100)
+        self.intelligibility_slider.setValue(70)
+        self.intelligibility_slider.setToolTip(
+            "Seed-VC v2.0 content intelligibility CFG (default: 0.70).\n"
+            "Higher preserves crisp pronunciation; lower emphasizes target voice coloration."
+        )
+        self.intelligibility_label = QLabel("0.70")
+        vc_grid.addWidget(self.intelligibility_slider, 3, 1)
+        vc_grid.addWidget(self.intelligibility_label, 3, 2)
+
+        vc_grid.addWidget(QLabel("Pitch Shift (st):"), 4, 0)
         self.pitch_slider = QSlider(Qt.Orientation.Horizontal)
         self.pitch_slider.setRange(-12, 12)
         self.pitch_slider.setValue(0)
         self.pitch_slider.setToolTip(
-            "Manual semitone pitch shift (active when F0 Conditioned mode is checked)."
+            "Manual semitone pitch shift (active on F0 / Singing engines: YingMusic-SVC, Seed-VC F0, Vevo2)."
         )
         self.pitch_label = QLabel("0")
-        vc_grid.addWidget(self.pitch_slider, 2, 1)
-        vc_grid.addWidget(self.pitch_label, 2, 2)
+        vc_grid.addWidget(self.pitch_slider, 4, 1)
+        vc_grid.addWidget(self.pitch_label, 4, 2)
 
-        vc_grid.addWidget(QLabel("Length Adjust:"), 3, 0)
+        vc_grid.addWidget(QLabel("Length Adjust:"), 5, 0)
         self.length_slider = QSlider(Qt.Orientation.Horizontal)
         self.length_slider.setRange(50, 150)
         self.length_slider.setValue(100)
@@ -240,14 +267,24 @@ class SwapTab(QWidget):
             "Speech speed multiplier (keep at 1.00 for accurate video lip-sync!)."
         )
         self.length_label = QLabel("1.00")
-        vc_grid.addWidget(self.length_slider, 3, 1)
-        vc_grid.addWidget(self.length_label, 3, 2)
+        vc_grid.addWidget(self.length_slider, 5, 1)
+        vc_grid.addWidget(self.length_label, 5, 2)
         vc_layout.addLayout(vc_grid)
 
+        self.convert_style_cb = QCheckBox("Convert Accent & Speaking Style (Seed-VC v2.0 AR)")
+        self.convert_style_cb.setToolTip(
+            "Enables Seed-VC v2.0's autoregressive style converter to also transfer accent, "
+            "cadence, and emotional delivery from the reference voice (slightly slower)."
+        )
+        self.isolate_vocals_cb = QCheckBox("Isolate Lead Vocals Before VC (BS-RoFormer 3-Stem)")
+        self.isolate_vocals_cb.setToolTip(
+            "Separates clean lead vocals from backing harmonies & background music before conversion.\n"
+            "Strongly recommended for singing or noisy videos; the cached background is automatically "
+            "reused in Final Export without running separation twice."
+        )
         self.f0_checkbox = QCheckBox("Use F0 Conditioned Model (44.1 kHz / Singing)")
         self.f0_checkbox.setToolTip(
-            "Uses the 44.1 kHz RMVPE pitch-conditioned Seed-VC model.\n"
-            "Recommended for singing, expressive voice acting, or large male↔female pitch shifts."
+            "Toggles the 44.1 kHz RMVPE pitch-conditioned Seed-VC v1 singing model."
         )
         self.auto_f0_checkbox = QCheckBox("Auto-Match Target Pitch Range (F0)")
         self.auto_f0_checkbox.setChecked(True)
@@ -264,7 +301,7 @@ class SwapTab(QWidget):
         self.reduce_echo_cb.setChecked(True)
         self.reduce_echo_cb.setToolTip(
             "When a source segment has heavy reverberation (RT60 above threshold), automatically runs "
-            "ClearVoice dereverberation before Seed-VC so echo doesn't degrade voice quality."
+            "ClearVoice dereverberation before VC so echo doesn't degrade voice quality."
         )
         thr_row = QHBoxLayout()
         thr_row.addWidget(QLabel("Echo Cleanup RT60 Threshold (s):"))
@@ -274,6 +311,8 @@ class SwapTab(QWidget):
         )
         thr_row.addWidget(self.echo_rt60_edit)
 
+        vc_layout.addWidget(self.convert_style_cb)
+        vc_layout.addWidget(self.isolate_vocals_cb)
         vc_layout.addWidget(self.f0_checkbox)
         vc_layout.addWidget(self.auto_f0_checkbox)
         vc_layout.addWidget(self.match_loudness_cb)
@@ -328,10 +367,53 @@ class SwapTab(QWidget):
 
         self.diffusion_slider.valueChanged.connect(lambda v: self.diffusion_label.setText(str(v)))
         self.cfg_slider.valueChanged.connect(lambda v: self.cfg_label.setText(f"{v / 100.0:.2f}"))
+        self.intelligibility_slider.valueChanged.connect(
+            lambda v: self.intelligibility_label.setText(f"{v / 100.0:.2f}")
+        )
         self.pitch_slider.valueChanged.connect(lambda v: self.pitch_label.setText(str(v)))
         self.length_slider.valueChanged.connect(
             lambda v: self.length_label.setText(f"{v / 100.0:.2f}")
         )
+        self.engine_combo.currentIndexChanged.connect(self._on_engine_changed)
+        self.f0_checkbox.toggled.connect(self._on_f0_checkbox_toggled)
+
+        # Initialize default engine (Seed-VC v2.0) and contextual controls
+        self.set_vc_params(VCParams())
+
+    def current_engine(self) -> VCEngine:
+        raw = self.engine_combo.currentData()
+        try:
+            return VCEngine(raw)
+        except ValueError:
+            return VCEngine.SEED_VC_V2
+
+    def _on_engine_changed(self) -> None:
+        eng = self.current_engine()
+        is_v2 = eng == VCEngine.SEED_VC_V2
+        supports_f0 = eng.supports_singing_f0
+
+        self.f0_checkbox.blockSignals(True)
+        self.f0_checkbox.setChecked(supports_f0)
+        self.f0_checkbox.setVisible(
+            eng in (VCEngine.SEED_VC_V1_SPEECH, VCEngine.SEED_VC_V1_SINGING)
+        )
+        self.f0_checkbox.blockSignals(False)
+
+        self.convert_style_cb.setVisible(is_v2)
+        self.intelligibility_title_lbl.setVisible(is_v2)
+        self.intelligibility_slider.setVisible(is_v2)
+        self.intelligibility_label.setVisible(is_v2)
+
+        self.auto_f0_checkbox.setEnabled(supports_f0)
+        self.pitch_slider.setEnabled(supports_f0)
+
+    def _on_f0_checkbox_toggled(self, checked: bool) -> None:
+        eng = self.current_engine()
+        if eng in (VCEngine.SEED_VC_V1_SPEECH, VCEngine.SEED_VC_V1_SINGING):
+            target = VCEngine.SEED_VC_V1_SINGING if checked else VCEngine.SEED_VC_V1_SPEECH
+            idx = self.engine_combo.findData(target.value)
+            if idx >= 0 and idx != self.engine_combo.currentIndex():
+                self.engine_combo.setCurrentIndex(idx)
 
     def _update_timecode(self, *_args: object) -> None:
         cur = format_timecode(self.waveform.playback_cursor_pos_sec)
@@ -360,11 +442,16 @@ class SwapTab(QWidget):
             thr = float(self.echo_rt60_edit.text())
         except ValueError:
             thr = 0.65
+        engine = self.current_engine()
         return VCParams(
+            engine=engine,
             diffusion_steps=self.diffusion_slider.value(),
             length_adjust=self.length_slider.value() / 100.0,
             inference_cfg_rate=self.cfg_slider.value() / 100.0,
-            f0_condition=self.f0_checkbox.isChecked(),
+            intelligibility_cfg_rate=self.intelligibility_slider.value() / 100.0,
+            convert_style=self.convert_style_cb.isChecked(),
+            isolate_vocals_before_vc=self.isolate_vocals_cb.isChecked(),
+            f0_condition=engine.supports_singing_f0,
             auto_f0_adjust=self.auto_f0_checkbox.isChecked(),
             pitch_shift=self.pitch_slider.value(),
             reduce_source_echo=self.reduce_echo_cb.isChecked(),
@@ -373,11 +460,21 @@ class SwapTab(QWidget):
         )
 
     def set_vc_params(self, params: VCParams) -> None:
+        resolved = params.resolved_engine()
+        eng_idx = self.engine_combo.findData(resolved.value)
+        if eng_idx >= 0:
+            self.engine_combo.blockSignals(True)
+            self.engine_combo.setCurrentIndex(eng_idx)
+            self.engine_combo.blockSignals(False)
+        self._on_engine_changed()
+
         self.diffusion_slider.setValue(params.diffusion_steps)
         self.length_slider.setValue(int(round(params.length_adjust * 100)))
         self.cfg_slider.setValue(int(round(params.inference_cfg_rate * 100)))
+        self.intelligibility_slider.setValue(int(round(params.intelligibility_cfg_rate * 100)))
+        self.convert_style_cb.setChecked(params.convert_style)
+        self.isolate_vocals_cb.setChecked(params.isolate_vocals_before_vc)
         self.pitch_slider.setValue(params.pitch_shift)
-        self.f0_checkbox.setChecked(params.f0_condition)
         self.auto_f0_checkbox.setChecked(params.auto_f0_adjust)
         self.match_loudness_cb.setChecked(params.match_source_loudness)
         self.reduce_echo_cb.setChecked(params.reduce_source_echo)

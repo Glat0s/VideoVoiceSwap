@@ -1,4 +1,4 @@
-"""Voice swap pipeline: optional echo reduction + Seed-VC + in-memory crossfade stitching."""
+"""Voice swap pipeline: optional BS-RoFormer vocal isolation + multi-engine VC + stitching."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -16,13 +17,19 @@ from videovoiceswap.audio.stitching import match_length, stitch_segments_into_ba
 from videovoiceswap.audio.waveform import WaveformEnvelope, compute_waveform_envelope
 from videovoiceswap.config import AppConfig
 from videovoiceswap.domain.markers import VoiceMarker
-from videovoiceswap.domain.params import VCParams
+from videovoiceswap.domain.params import SeparatorEngine, VCEngine, VCParams
 from videovoiceswap.models.clearvoice import ClearVoiceRunner
 from videovoiceswap.models.manager import LogCallback, ModelManager, ProgressCallback
 from videovoiceswap.models.rt60 import estimate_rt60_blind_array
 from videovoiceswap.models.seed_vc import SeedVCRunner
+from videovoiceswap.models.seed_vc_v2 import SeedVCV2Runner
+from videovoiceswap.models.separator import separate_vocals_and_background
+from videovoiceswap.models.vevo2 import Vevo2FMRunner
+from videovoiceswap.models.yingmusic_svc import YingMusicSVCRunner
 
 logger = logging.getLogger(__name__)
+
+_VC_MODEL_KEYS = ("seed_vc", "yingmusic_svc", "seed_vc_v2", "vevo2_fm")
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +40,45 @@ class VoiceSwapResult:
     sample_rate: int
     duration_s: float
     envelope: WaveformEnvelope
+    separated_background_path: Path | None = None
+
+
+def _engine_model_key(engine: VCEngine) -> str:
+    if engine == VCEngine.YINGMUSIC_SVC:
+        return "yingmusic_svc"
+    if engine == VCEngine.SEED_VC_V2:
+        return "seed_vc_v2"
+    if engine == VCEngine.VEVO2_FM:
+        return "vevo2_fm"
+    return "seed_vc"
+
+
+def _create_vc_runner(engine: VCEngine, config: AppConfig) -> Any:
+    if engine == VCEngine.YINGMUSIC_SVC:
+        return YingMusicSVCRunner(config)
+    if engine == VCEngine.SEED_VC_V2:
+        return SeedVCV2Runner(config)
+    if engine == VCEngine.VEVO2_FM:
+        return Vevo2FMRunner(config)
+    return SeedVCRunner(config)
+
+
+def _load_vc_runner(
+    runner: Any,
+    engine: VCEngine,
+    params: VCParams,
+    progress_callback: ProgressCallback,
+) -> None:
+    if isinstance(runner, SeedVCV2Runner):
+        runner.load(
+            load_ar=params.convert_style,
+            progress_callback=progress_callback,
+        )
+    elif isinstance(runner, (YingMusicSVCRunner, Vevo2FMRunner)):
+        runner.load(progress_callback=progress_callback)
+    else:
+        f0_flag = engine == VCEngine.SEED_VC_V1_SINGING or params.f0_condition
+        runner.load(f0_flag, progress_callback=progress_callback)
 
 
 def run_voice_swap_pipeline(
@@ -43,7 +89,7 @@ def run_voice_swap_pipeline(
     target_voice_path: Path,
     markers: Sequence[VoiceMarker],
     params: VCParams,
-    vc_runner: SeedVCRunner | None = None,
+    vc_runner: Any | None = None,
     clearvoice_runner: ClearVoiceRunner | None = None,
     progress_callback: ProgressCallback | None = None,
     log_callback: LogCallback | None = None,
@@ -66,27 +112,75 @@ def run_voice_swap_pipeline(
     if not markers:
         raise ValueError("At least one voice marker is required for voice conversion.")
 
-    _progress(0, "Loading source audio...")
-    base_audio, source_sr = load_audio(source_audio_path, mono=True)
+    engine = params.resolved_engine()
+    active_key = _engine_model_key(engine)
+    separated_bg_path: Path | None = None
+    effective_source_path = source_audio_path
 
-    # Acquire or create Seed-VC runner through ModelManager
+    # Optional pre-VC lead vocal isolation using BS-RoFormer 3-stem separation.
+    # Isolates pure lead vocals before conversion and caches backing vocals + music for final mix!
+    if params.isolate_vocals_before_vc:
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("Voice swap cancelled by user.")
+        _progress(1, "BS-RoFormer: Isolating lead vocals & caching background...")
+        _log("BS-RoFormer: Separating lead vocals from backing harmonies & music before VC...")
+        vocals_out = config.tmp_dir / f"{source_audio_path.stem}_bsroformer_lead_vocals.wav"
+        bg_out = config.tmp_dir / f"{source_audio_path.stem}_bsroformer_bg.wav"
+        voc_path, bg_path = separate_vocals_and_background(
+            source_audio_path,
+            output_vocals_path=vocals_out,
+            output_background_path=bg_out,
+            separator=SeparatorEngine.BS_ROFORMER,
+            config=config,
+            progress_callback=lambda v, d: _progress(1 + int(v * 0.14), d),
+            cancel_event=cancel_event,
+        )
+        if voc_path is not None and voc_path.exists():
+            effective_source_path = voc_path
+            separated_bg_path = bg_path
+            _log("BS-RoFormer isolation complete (clean lead vocals ready; background cached).")
+
+    _progress(16 if params.isolate_vocals_before_vc else 2, "Loading source audio...")
+    base_audio, source_sr = load_audio(effective_source_path, mono=True)
+
+    # Acquire or create the requested VC engine runner through ModelManager.
+    # Unload any other previously-cached VC engine so VRAM stays clean when switching engines.
     runner = vc_runner
     managed_vc = False
     if runner is None:
-        cached = model_manager.get("seed_vc")
-        if isinstance(cached, SeedVCRunner):
+        for key in _VC_MODEL_KEYS:
+            if key != active_key:
+                model_manager.unload(key)
+
+        cached = model_manager.get(active_key)
+        expected_cls: type[Any] = {
+            "seed_vc": SeedVCRunner,
+            "yingmusic_svc": YingMusicSVCRunner,
+            "seed_vc_v2": SeedVCV2Runner,
+            "vevo2_fm": Vevo2FMRunner,
+        }[active_key]
+        if isinstance(cached, expected_cls):
             runner = cached
         else:
-            runner = SeedVCRunner(config)
-            model_manager.set("seed_vc", runner)
+            runner = _create_vc_runner(engine, config)
+            model_manager.set(active_key, runner)
         managed_vc = True
 
     cv_runner = clearvoice_runner
     managed_cv = False
+    load_start = 16.0 if params.isolate_vocals_before_vc else 2.0
+    load_span = 10.0
+    base_pct = load_start + load_span
+    span_pct = 88.0 - base_pct
+
     try:
-        runner.load(
-            params.f0_condition,
-            progress_callback=lambda v, d: _progress(int(v * 0.12), f"Model Load: {d}"),
+        _load_vc_runner(
+            runner,
+            engine,
+            params,
+            progress_callback=lambda v, d: _progress(
+                int(load_start + (v / 100.0) * load_span), f"Model Load: {d}"
+            ),
         )
 
         if params.reduce_source_echo and cv_runner is None:
@@ -96,8 +190,6 @@ def run_voice_swap_pipeline(
 
         total_markers = len(markers)
         replacements: list[tuple[float, float, np.ndarray]] = []
-        base_pct = 15.0
-        span_pct = 73.0
 
         for idx, marker in enumerate(markers):
             if cancel_event and cancel_event.is_set():
@@ -123,8 +215,6 @@ def run_voice_swap_pipeline(
             work_sr = source_sr
 
             # Optional echo reduction gated by fast BlindRT60 (lazy ClearVoice load, in-memory GPU SE).
-            # Guard upper bound <= 3.5s so background music false-positives (e.g. RT60=5s+) don't
-            # trigger unnecessary ClearVoice passes that slow down conversion and hollow out speech.
             if params.reduce_source_echo:
                 est_rt60 = estimate_rt60_blind_array(seg_audio, source_sr)
                 if est_rt60 is not None and params.source_echo_rt60_threshold < est_rt60 <= 3.5:
@@ -166,8 +256,6 @@ def run_voice_swap_pipeline(
                     f"Seg {_i + 1}/{total_markers}: {desc}",
                 )
 
-            # Pass the full marker segment directly to SeedVCRunner so Whisper overlap,
-            # global median F0 alignment, and 370ms Hann crossfades stay seamless across the segment.
             vc_sr, full_seg = runner.convert_segment(
                 work_audio,
                 work_sr,
@@ -199,11 +287,12 @@ def run_voice_swap_pipeline(
             sample_rate=source_sr,
             duration_s=float(stitched.shape[0]) / float(source_sr),
             envelope=envelope,
+            separated_background_path=separated_bg_path,
         )
     finally:
         # Keep models warm in VRAM across runs unless user enabled auto_unload_models
         if config.automation.auto_unload_models:
             if managed_vc:
-                model_manager.unload("seed_vc")
+                model_manager.unload(active_key)
             if managed_cv:
                 model_manager.unload("clearvoice")
