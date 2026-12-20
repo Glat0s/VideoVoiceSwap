@@ -77,6 +77,18 @@ class AppConfig:
         """Permanent folder storing compiled TensorRT engines & timing caches across runs."""
         return self.checkpoints_dir / "tensorrt_engines"
 
+    @property
+    def yingmusic_config_path(self) -> Path:
+        return self.configs_dir / "YingMusic-SVC.yml"
+
+    @property
+    def bs_roformer_config_path(self) -> Path:
+        return self.configs_dir / "config_bs_roformer.yaml"
+
+    @property
+    def vevo2_dir(self) -> Path:
+        return self.checkpoints_dir / "vevo2"
+
     def cleanup_tmp(self) -> None:
         """Remove the session temporary directory safely."""
         if self.tmp_dir.exists():

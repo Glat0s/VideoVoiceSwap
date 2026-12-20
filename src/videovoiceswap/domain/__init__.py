@@ -15,6 +15,8 @@ from videovoiceswap.domain.params import (
     PerformanceConfig,
     QualityPreset,
     SceneDetectParams,
+    SeparatorEngine,
+    VCEngine,
     VCParams,
 )
 from videovoiceswap.domain.project import ProjectState
@@ -31,7 +33,9 @@ __all__ = [
     "RirMode",
     "SceneDetectParams",
     "SegmentEffects",
+    "SeparatorEngine",
     "SimulatedRirParams",
+    "VCEngine",
     "VCParams",
     "VoiceMarker",
 ]

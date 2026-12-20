@@ -17,6 +17,7 @@ julius>=0.2.7
 
 huggingface-hub>=0.31.0
 transformers>=4.51.0
+safetensors>=0.5.0
 munch>=4.0.0
 einops>=0.8.0
 rotary-embedding-torch>=0.8.6

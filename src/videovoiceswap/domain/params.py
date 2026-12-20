@@ -24,16 +24,77 @@ class EnvironmentPreset(StrEnum):
         return list(mapping[self])
 
 
+class VCEngine(StrEnum):
+    """Selectable zero-shot voice / singing voice conversion engine."""
+
+    SEED_VC_V1_SPEECH = "seed_vc_v1_speech"
+    SEED_VC_V1_SINGING = "seed_vc_v1_singing"
+    YINGMUSIC_SVC = "yingmusic_svc"
+    SEED_VC_V2 = "seed_vc_v2"
+    VEVO2_FM = "vevo2_fm"
+
+    @property
+    def display_name(self) -> str:
+        labels = {
+            VCEngine.SEED_VC_V1_SPEECH: "Seed-VC v1 (22 kHz Speech — Fast)",
+            VCEngine.SEED_VC_V1_SINGING: "Seed-VC v1 F0 (44.1 kHz Singing / Expressive)",
+            VCEngine.YINGMUSIC_SVC: "YingMusic-SVC (44.1 kHz Pro Singing / Vocals)",
+            VCEngine.SEED_VC_V2: "Seed-VC v2.0 (22 kHz Ultra-Clean Speech / Style)",
+            VCEngine.VEVO2_FM: "Vevo2 FM (24 kHz Unified Speech & Singing)",
+        }
+        return labels[self]
+
+    @property
+    def supports_singing_f0(self) -> bool:
+        return self in (
+            VCEngine.SEED_VC_V1_SINGING,
+            VCEngine.YINGMUSIC_SVC,
+            VCEngine.VEVO2_FM,
+        )
+
+
+class SeparatorEngine(StrEnum):
+    """Vocal / background stem separation backend."""
+
+    BS_ROFORMER = "bs_roformer"
+    DEMUCS = "demucs"
+
+    @property
+    def display_name(self) -> str:
+        labels = {
+            SeparatorEngine.BS_ROFORMER: "BS-RoFormer 3-Stem (Recommended — Cleanest Separation)",
+            SeparatorEngine.DEMUCS: "Demucs (htdemucs)",
+        }
+        return labels[self]
+
+
 class QualityPreset(StrEnum):
     """One-click voice conversion quality presets."""
 
-    HIGH_QUALITY = "High Quality (Recommended)"
-    STUDIO_SINGING = "Studio / Singing (44.1 kHz F0)"
-    FAST_PREVIEW = "Fast Preview"
+    HIGH_QUALITY = "High Quality Speech (Seed-VC v2.0)"
+    PRO_SINGING = "Pro Singing / Vocals (YingMusic-SVC 44.1 kHz)"
+    STUDIO_SINGING = "Studio / Singing (Seed-VC v1 44.1 kHz F0)"
+    UNIFIED_VEVO2 = "Unified Speech & Singing (Vevo2 24 kHz)"
+    FAST_PREVIEW = "Fast Preview (Seed-VC v1 22 kHz)"
 
     def to_vc_params(self) -> VCParams:
+        if self == QualityPreset.PRO_SINGING:
+            return VCParams(
+                engine=VCEngine.YINGMUSIC_SVC,
+                diffusion_steps=35,
+                length_adjust=1.0,
+                inference_cfg_rate=0.70,
+                f0_condition=True,
+                auto_f0_adjust=True,
+                pitch_shift=0,
+                reduce_source_echo=False,
+                source_echo_rt60_threshold=0.65,
+                match_source_loudness=True,
+                isolate_vocals_before_vc=True,
+            )
         if self == QualityPreset.STUDIO_SINGING:
             return VCParams(
+                engine=VCEngine.SEED_VC_V1_SINGING,
                 diffusion_steps=45,
                 length_adjust=1.0,
                 inference_cfg_rate=0.70,
@@ -43,9 +104,24 @@ class QualityPreset(StrEnum):
                 reduce_source_echo=True,
                 source_echo_rt60_threshold=0.65,
                 match_source_loudness=True,
+                isolate_vocals_before_vc=True,
+            )
+        if self == QualityPreset.UNIFIED_VEVO2:
+            return VCParams(
+                engine=VCEngine.VEVO2_FM,
+                diffusion_steps=32,
+                length_adjust=1.0,
+                inference_cfg_rate=0.70,
+                f0_condition=True,
+                auto_f0_adjust=True,
+                pitch_shift=0,
+                reduce_source_echo=False,
+                source_echo_rt60_threshold=0.65,
+                match_source_loudness=True,
             )
         if self == QualityPreset.FAST_PREVIEW:
             return VCParams(
+                engine=VCEngine.SEED_VC_V1_SPEECH,
                 diffusion_steps=18,
                 length_adjust=1.0,
                 inference_cfg_rate=0.65,
@@ -57,9 +133,12 @@ class QualityPreset(StrEnum):
                 match_source_loudness=True,
             )
         return VCParams(
+            engine=VCEngine.SEED_VC_V2,
             diffusion_steps=35,
             length_adjust=1.0,
             inference_cfg_rate=0.70,
+            intelligibility_cfg_rate=0.70,
+            convert_style=False,
             f0_condition=False,
             auto_f0_adjust=True,
             pitch_shift=0,
@@ -71,7 +150,7 @@ class QualityPreset(StrEnum):
 
 @dataclass(slots=True)
 class VCParams:
-    """Parameters for Seed-VC zero-shot voice conversion."""
+    """Parameters for zero-shot voice / singing voice conversion."""
 
     diffusion_steps: int = 35
     length_adjust: float = 1.0
@@ -82,22 +161,49 @@ class VCParams:
     reduce_source_echo: bool = True
     source_echo_rt60_threshold: float = 0.65
     match_source_loudness: bool = True
+    engine: VCEngine = VCEngine.SEED_VC_V2
+    convert_style: bool = False
+    intelligibility_cfg_rate: float = 0.70
+    isolate_vocals_before_vc: bool = False
+
+    def resolved_engine(self) -> VCEngine:
+        """Keep legacy `f0_condition` flag synchronized with Seed-VC v1 engine variants."""
+        if self.engine == VCEngine.SEED_VC_V1_SPEECH and self.f0_condition:
+            return VCEngine.SEED_VC_V1_SINGING
+        if self.engine == VCEngine.SEED_VC_V1_SINGING and not self.f0_condition:
+            return VCEngine.SEED_VC_V1_SPEECH
+        return self.engine
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["engine"] = self.engine.value
+        return d
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> VCParams:
+        f0 = bool(data.get("f0_condition", False))
+        raw_engine = data.get("engine")
+        if raw_engine is not None:
+            try:
+                engine = VCEngine(raw_engine)
+            except ValueError:
+                engine = VCEngine.SEED_VC_V1_SINGING if f0 else VCEngine.SEED_VC_V2
+        else:
+            engine = VCEngine.SEED_VC_V1_SINGING if f0 else VCEngine.SEED_VC_V1_SPEECH
         return cls(
             diffusion_steps=int(data.get("diffusion_steps", 35)),
             length_adjust=float(data.get("length_adjust", 1.0)),
             inference_cfg_rate=float(data.get("inference_cfg_rate", 0.70)),
-            f0_condition=bool(data.get("f0_condition", False)),
+            f0_condition=f0,
             auto_f0_adjust=bool(data.get("auto_f0_adjust", True)),
             pitch_shift=int(data.get("pitch_shift", 0)),
             reduce_source_echo=bool(data.get("reduce_source_echo", True)),
             source_echo_rt60_threshold=float(data.get("source_echo_rt60_threshold", 0.65)),
             match_source_loudness=bool(data.get("match_source_loudness", True)),
+            engine=engine,
+            convert_style=bool(data.get("convert_style", False)),
+            intelligibility_cfg_rate=float(data.get("intelligibility_cfg_rate", 0.70)),
+            isolate_vocals_before_vc=bool(data.get("isolate_vocals_before_vc", False)),
         )
 
 
@@ -127,21 +233,30 @@ class SceneDetectParams:
 
 @dataclass(slots=True)
 class DemucsParams:
-    """Parameters for Demucs original background preservation."""
+    """Parameters for original background separation & preservation (BS-RoFormer / Demucs)."""
 
     enabled: bool = True
     background_volume_ratio: float = 0.45  # 45% original ambience + 55% swapped vocals
     model_name: str = "htdemucs"
+    separator: SeparatorEngine = SeparatorEngine.BS_ROFORMER
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["separator"] = self.separator.value
+        return d
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> DemucsParams:
+        raw_sep = data.get("separator", SeparatorEngine.BS_ROFORMER.value)
+        try:
+            sep = SeparatorEngine(raw_sep)
+        except ValueError:
+            sep = SeparatorEngine.BS_ROFORMER
         return cls(
             enabled=bool(data.get("enabled", True)),
             background_volume_ratio=float(data.get("background_volume_ratio", 0.45)),
             model_name=str(data.get("model_name", "htdemucs")),
+            separator=sep,
         )
 
 

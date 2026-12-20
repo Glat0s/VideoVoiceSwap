@@ -359,7 +359,7 @@ class SeedVCRunner:
                 progress_callback(82, "Loading F0-conditioned DiT + RMVPE + 44kHz BigVGAN...")
             dit_f0_ckpt, dit_f0_cfg_path = _download_hf(
                 "Plachta/Seed-VC",
-                "DiT_seed_v2_uvit_whisper_base_f0_44k_bigvgan_pruned_ft_ema.pth",
+                "DiT_seed_v2_uvit_whisper_base_f0_44k_bigvgan_pruned_ft_ema_v2.pth",
                 cache_dir,
                 "config_dit_mel_seed_uvit_whisper_base_f0_44k.yml",
             )
