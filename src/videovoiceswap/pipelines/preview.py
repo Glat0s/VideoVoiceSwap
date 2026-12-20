@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import uuid
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -114,7 +115,7 @@ def run_full_preview_pipeline(
         rendered = base_audio
 
     rendered = apply_master_limiter(rendered, sr, ceiling_db=-1.0)
-    out_path = config.tmp_dir / "final_mix_preview.wav"
+    out_path = config.tmp_dir / f"final_mix_preview_{uuid.uuid4().hex[:8]}.wav"
     save_audio(out_path, rendered, sr)
     _progress(92, "Computing preview waveform...")
     envelope = compute_waveform_envelope(rendered, sr)
@@ -144,5 +145,5 @@ def render_segment_preview(
         duration_s=marker.duration_s,
     )
     processed = apply_master_limiter(apply_segment_effects(seg_audio, sr, marker), sr)
-    out_path = config.tmp_dir / f"preview_segment_{segment_index}.wav"
+    out_path = config.tmp_dir / f"preview_segment_{segment_index}_{uuid.uuid4().hex[:8]}.wav"
     return save_audio(out_path, processed, sr)

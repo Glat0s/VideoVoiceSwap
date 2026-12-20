@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -71,12 +72,15 @@ class ClearVoiceRunner:
         audio: np.ndarray,
         sr: int,
         progress_callback: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[np.ndarray, int]:
         """Enhance an in-memory mono float32 array directly on GPU without temp WAV disk I/O."""
         self.load()
         assert self._instance is not None
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("ClearVoice speech enhancement cancelled by user.")
         if progress_callback:
-            progress_callback(25, "Running ClearVoice speech enhancement (GPU)...")
+            progress_callback(5, "ClearVoice SE: Preparing audio...")
 
         arr = np.asarray(audio, dtype=np.float32)
         if arr.ndim > 1:
@@ -100,16 +104,19 @@ class ClearVoiceRunner:
                         .cpu()
                         .numpy()
                     )
+                    del t_wav
             orig_len = arr.shape[0]
             out = decode_one_audio(
                 speech_model.model,
                 dev,
                 np.ascontiguousarray(arr[np.newaxis, :], dtype=np.float32),
                 speech_model.args,
+                progress_callback=progress_callback,
+                cancel_event=cancel_event,
             )
             arr_out = np.asarray(out, dtype=np.float32).reshape(-1)[:orig_len]
             if progress_callback:
-                progress_callback(100, "Speech enhancement complete.")
+                progress_callback(100, "ClearVoice SE complete.")
             return np.ascontiguousarray(arr_out, dtype=np.float32), target_sr
 
         # Fallback via file if custom/mocked ClearVoice instance has no `.models`

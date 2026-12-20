@@ -27,6 +27,7 @@ def clear_vram() -> None:
     """Release cached CUDA memory and run Python garbage collection."""
     gc.collect()
     if torch.cuda.is_available():
+        torch.cuda.synchronize()
         torch.cuda.empty_cache()
 
 

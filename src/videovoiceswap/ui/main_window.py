@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from pathlib import Path
@@ -806,6 +807,10 @@ class MainWindow(QMainWindow):
         except ValueError:
             room_dim = self.rir_tab.current_environment().default_room_dim
 
+        self.player.stop()
+        self.player.release_track("swapped")
+        self.player.release_track("final_mix")
+
         vc_eng = self.swap_tab.get_vc_params().resolved_engine().display_name
         sep_eng = self.final_mix_tab.get_demucs_params().separator.display_name
         self.log_status(f"Starting One-Click Auto Pipeline ({vc_eng} · {sep_eng})...")
@@ -953,6 +958,10 @@ class MainWindow(QMainWindow):
         if not self.voice_markers:
             self.mark_full_source_audio()
 
+        self.player.stop()
+        self.player.release_track("swapped")
+        self.player.release_track("final_mix")
+
         vc_params = self.swap_tab.get_vc_params()
         engine = vc_params.resolved_engine()
         self.log_status(
@@ -971,15 +980,36 @@ class MainWindow(QMainWindow):
         )
 
     def _on_voice_swap_done(self, result: VoiceSwapResult) -> None:
+        old_swapped = self.swapped_audio_path
+        old_preview = self.final_preview_audio_path
+        old_bg = self.separated_background_path
+
         self.swapped_audio_path = result.swapped_audio_path
         self.separated_background_path = result.separated_background_path
+        self.final_preview_audio_path = None
+        self.last_exported_video_path = None
+
         self.rir_tab.waveform.load_envelope(result.envelope)
         self.player.set_track_path("swapped", self.swapped_audio_path)
+        self.player.set_track_path("final_mix", None)
+        self.final_mix_tab.waveform.load_envelope(None)
         self.output_path_edit.setText(str(self.swapped_audio_path))
         self.rir_markers.clear()
+        self.final_mix_markers.clear()
         self.rir_tab.refresh_markers(self.rir_markers)
+        self.final_mix_tab.set_markers(self.final_mix_markers)
         self._update_rir_controls_enabled()
         self._refresh_workflow_badges()
+
+        # Best-effort cleanup of superseded temp files from previous Step 1 runs
+        for stale in (old_swapped, old_preview, old_bg):
+            if stale is not None and stale not in (
+                self.swapped_audio_path,
+                self.separated_background_path,
+            ):
+                with contextlib.suppress(OSError):
+                    stale.unlink(missing_ok=True)
+
         if self.config.automation.auto_advance_tabs:
             self.step_tabs.setCurrentIndex(1)
         self.log_status(f"Voice swap finished: {self.swapped_audio_path.name}")
@@ -1157,6 +1187,7 @@ class MainWindow(QMainWindow):
         if not self.swapped_audio_path:
             QMessageBox.warning(self, "No Swapped Audio", "Perform Voice Swap first.")
             return
+        self.player.release_track("final_mix")
         self._start_worker(
             run_full_preview_pipeline,
             config=self.config,
@@ -1169,11 +1200,15 @@ class MainWindow(QMainWindow):
         )
 
     def _on_full_preview_done(self, result: PreviewResult) -> None:
+        old_preview = self.final_preview_audio_path
         self.final_preview_audio_path = result.preview_audio_path
         self.final_mix_tab.waveform.load_envelope(result.envelope)
         self.player.set_track_path("final_mix", result.preview_audio_path)
         self.final_mix_markers = result.active_markers
         self.final_mix_tab.set_markers(self.final_mix_markers)
+        if old_preview is not None and old_preview != self.final_preview_audio_path:
+            with contextlib.suppress(OSError):
+                old_preview.unlink(missing_ok=True)
         if self.config.automation.auto_advance_tabs:
             self.step_tabs.setCurrentIndex(2)
         self._refresh_workflow_badges()

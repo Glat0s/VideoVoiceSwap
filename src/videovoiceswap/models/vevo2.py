@@ -253,9 +253,25 @@ class Vevo2FMRunner:
         logger.info("Loaded Vevo2 FM 24kHz unified VC/SVC engine on %s.", self.device)
 
     def unload(self) -> None:
-        self.bundle = None
         self._target_cache = None
         self._resamplers.clear()
+        if self.bundle is not None:
+            for key in (
+                "coco_model",
+                "fmt_model",
+                "mel_model",
+                "vocoder_model",
+                "whisper_encoder",
+                "rmvpe",
+            ):
+                mod = self.bundle.get(key)
+                if mod is not None and hasattr(mod, "to"):
+                    try:
+                        mod.to("cpu")
+                    except Exception:
+                        pass
+            self.bundle.clear()
+        self.bundle = None
 
     def _extract_mel_feature(self, wav24k: torch.Tensor) -> torch.Tensor:
         assert self.bundle is not None
@@ -399,14 +415,17 @@ class Vevo2FMRunner:
         if len(src_24k) < int(0.1 * _SAMPLE_RATE):
             return _SAMPLE_RATE, np.zeros_like(src_24k, dtype=np.float32)
 
+        if progress_callback:
+            progress_callback(1, "Vevo2 FM: Analyzing target voice & pitch...")
         target = self._prepare_target(target_audio_path)
 
-        # Compute automatic pitch-shift steps + user semitone shift
+        # Compute automatic pitch-shift steps + user semitone shift on a representative 30s active window
         total_shift_steps = float(params.pitch_shift)
         if params.auto_f0_adjust and target.ref_f0_median is not None:
-            src_t = torch.from_numpy(src_24k).float().unsqueeze(0).to(self.device)
-            src_16k_full = self._resample_gpu(src_t, _SAMPLE_RATE, _WHISPER_SR).squeeze(0).cpu().numpy()
-            src_f0_median = self._compute_median_f0(src_16k_full)
+            f0_window = select_active_speech_window(src_24k, _SAMPLE_RATE, target_duration_s=30.0)
+            src_t = torch.from_numpy(np.ascontiguousarray(f0_window, dtype=np.float32)).unsqueeze(0).to(self.device)
+            src_16k_win = self._resample_gpu(src_t, _SAMPLE_RATE, _WHISPER_SR).squeeze(0).cpu().numpy()
+            src_f0_median = self._compute_median_f0(src_16k_win)
             if src_f0_median is not None and src_f0_median > 10.0:
                 auto_steps = round(12.0 * math.log2(target.ref_f0_median / src_f0_median))
                 if auto_steps > 12:
@@ -444,6 +463,10 @@ class Vevo2FMRunner:
         for idx, (start, end) in enumerate(chunk_slices):
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("Vevo2 conversion cancelled.")
+
+            if progress_callback:
+                pct_enc = int((idx / n_chunks) * 100)
+                progress_callback(pct_enc, f"Vevo2 FM: Encoding chunk {idx + 1}/{n_chunks}...")
 
             chunk_24k = src_24k[start:end]
             chunk_t = torch.from_numpy(chunk_24k).float().unsqueeze(0).to(self.device)
@@ -504,10 +527,25 @@ class Vevo2FMRunner:
         if len(out_chunks) == 1:
             result = out_chunks[0]
         else:
-            result = out_chunks[0]
-            for nxt in out_chunks[1:]:
-                fade = min(overlap_samples, len(result) // 2, len(nxt) // 2)
-                result = crossfade_arrays(result, nxt, fade)
+            pieces: list[np.ndarray] = []
+            prev_tail: np.ndarray | None = None
+            for c_i, chunk in enumerate(out_chunks):
+                is_last = c_i == len(out_chunks) - 1
+                if prev_tail is None:
+                    if is_last or overlap_samples <= 0 or len(chunk) <= overlap_samples:
+                        pieces.append(chunk)
+                    else:
+                        pieces.append(chunk[:-overlap_samples])
+                        prev_tail = chunk[-overlap_samples:]
+                else:
+                    fade = min(len(prev_tail), len(chunk))
+                    blended = crossfade_arrays(prev_tail, chunk, fade)
+                    if is_last or overlap_samples <= 0 or len(blended) <= overlap_samples:
+                        pieces.append(blended)
+                    else:
+                        pieces.append(blended[:-overlap_samples])
+                        prev_tail = blended[-overlap_samples:]
+            result = np.concatenate(pieces)
 
         # Ensure exact original sample count
         if len(result) > total_len:

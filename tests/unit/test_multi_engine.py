@@ -200,3 +200,107 @@ def test_swap_tab_and_final_mix_tab_engine_controls(qtbot: Any) -> None:
     assert dp.background_volume_ratio == pytest.approx(0.35)
     mix.demucs_cb.setChecked(False)
     assert mix.separator_combo.isEnabled() is False
+
+
+def test_vevo2_multi_chunk_overlap_add_preserves_full_duration(tmp_path: Path) -> None:
+    """Regression test: Vevo2 FM must stitch all chunks (not discard prior chunks)."""
+    import torch
+
+    from videovoiceswap.models.vevo2 import Vevo2FMRunner, _Vevo2TargetCache
+
+    sr = 24000
+    dur_s = 65.0
+    t = np.linspace(0.0, dur_s, int(sr * dur_s), endpoint=False, dtype=np.float32)
+    src = (0.4 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    ref_p = save_audio(tmp_path / "ref.wav", src[: sr * 4], sr)
+
+    class _DummyFMT:
+        do_resampling = False
+
+        def cond_emb(self, codes: torch.Tensor) -> torch.Tensor:
+            return torch.ones((1, codes.shape[1], 16), dtype=torch.float32)
+
+        def reverse_diffusion(
+            self, cond: torch.Tensor, prompt: torch.Tensor, **kwargs: Any
+        ) -> torch.Tensor:
+            target_len = cond.shape[1] - prompt.shape[1]
+            return torch.ones((1, target_len, 16), dtype=torch.float32)
+
+    class _DummyVocoder:
+        def __call__(self, mel: torch.Tensor) -> torch.Tensor:
+            # 1 mel frame = 480 samples at 24 kHz; emit constant non-zero waveform
+            n_samples = mel.shape[2] * 480
+            return torch.full((1, 1, n_samples), 0.35, dtype=torch.float32)
+
+    runner = Vevo2FMRunner(AppConfig(), device=torch.device("cpu"))
+    runner.bundle = {
+        "fmt_model": _DummyFMT(),
+        "vocoder_model": _DummyVocoder(),
+        "autocast_dtype": torch.float32,
+        "backend_state": runner.config.performance.backend,
+    }
+    runner._prepare_target = lambda _p: _Vevo2TargetCache(  # type: ignore[method-assign]
+        target_key=("ref", 0, 0),
+        timbre_ref_codecs=torch.zeros((1, 50), dtype=torch.long),
+        timbre_ref_mels=torch.zeros((1, 50, 16), dtype=torch.float32),
+        ref_f0_median=None,
+    )
+    runner._extract_coco_codec = (  # type: ignore[method-assign]
+        lambda wav24k, _wav16k, **_kw: torch.zeros(
+            (1, max(4, len(wav24k) // 480)), dtype=torch.long
+        )
+    )
+
+    out_sr, out_wav = runner.convert_segment(
+        src,
+        sr,
+        str(ref_p),
+        VCParams(engine=VCEngine.VEVO2_FM, auto_f0_adjust=False, diffusion_steps=4),
+    )
+    assert out_sr == sr
+    assert out_wav.shape == src.shape
+    # Verify non-zero audio throughout beginning, middle, and end (all 3 chunks present!)
+    for sec in (2, 20, 35, 55, 62):
+        chunk_rms = float(np.sqrt(np.mean(out_wav[sec * sr : (sec + 2) * sr] ** 2)))
+        assert chunk_rms > 0.25, f"Vevo2 output silent at {sec}s (rms={chunk_rms})"
+
+
+def test_main_window_step1_rerun_resets_player_and_downstream_state(
+    qtbot: Any, tmp_path: Path
+) -> None:
+    """Regression test: going back to Step 1 and re-running resets player & Step 2/3 cleanly."""
+    from videovoiceswap.audio.waveform import compute_waveform_envelope
+    from videovoiceswap.domain import RirMarker
+    from videovoiceswap.pipelines.voice_swap import VoiceSwapResult
+    from videovoiceswap.ui.main_window import MainWindow
+
+    sr = 16000
+    wav1 = np.full(sr, 0.2, dtype=np.float32)
+    wav2 = np.full(sr, 0.4, dtype=np.float32)
+    p1 = save_audio(tmp_path / "run1_swapped.wav", wav1, sr)
+    p2 = save_audio(tmp_path / "run2_swapped.wav", wav2, sr)
+    prev1 = save_audio(tmp_path / "prev1.wav", wav1, sr)
+
+    win = MainWindow(config=AppConfig())
+    qtbot.addWidget(win)
+
+    env1 = compute_waveform_envelope(wav1, sr)
+    win._on_voice_swap_done(VoiceSwapResult(p1, sr, 1.0, env1, None))
+    win.player._active_track = "swapped"
+    win.final_preview_audio_path = prev1
+    win.final_mix_markers = [RirMarker(0.0, 1.0)]
+    win.last_exported_video_path = tmp_path / "old_out.mp4"
+
+    # Now simulate going back to Step 1, picking another model, and finishing a 2nd swap
+    env2 = compute_waveform_envelope(wav2, sr)
+    win._on_voice_swap_done(VoiceSwapResult(p2, sr, 1.0, env2, None))
+
+    assert win.swapped_audio_path == p2
+    assert win.player.get_track_path("swapped") == p2
+    assert win.player._active_track is None
+    assert win.final_preview_audio_path is None
+    assert win.final_mix_markers == []
+    assert win.last_exported_video_path is None
+    assert not p1.exists()
+    assert not prev1.exists()
+    win.close()

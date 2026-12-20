@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import threading
 from dataclasses import dataclass
@@ -34,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class _YingMusicTargetCache:
-    target_path: str
+    target_key: tuple[str, int, int]
     mel2: torch.Tensor
     style2: torch.Tensor
     prompt_condition: torch.Tensor
@@ -258,6 +259,7 @@ class YingMusicSVCRunner:
                         sub.to("cpu")
                     except Exception:
                         pass
+        self.bundle["bigvgan_44k_onnx"] = None
         for key in ("campplus", "bigvgan_44k", "whisper_model", "rmvpe"):
             mod = self.bundle.get(key)
             if mod is not None and hasattr(mod, "to"):
@@ -270,7 +272,9 @@ class YingMusicSVCRunner:
 
     @torch.inference_mode()
     def _prepare_target(self, target_path: str) -> _YingMusicTargetCache:
-        if self._target_cache is not None and self._target_cache.target_path == target_path:
+        stat = os.stat(target_path)
+        key = (os.path.abspath(target_path), int(stat.st_mtime_ns), int(stat.st_size))
+        if self._target_cache is not None and self._target_cache.target_key == key:
             return self._target_cache
         assert self.bundle is not None
         sr = int(self.bundle["sr"])
@@ -311,7 +315,7 @@ class YingMusicSVCRunner:
             return_style_residual=True,
         )
         self._target_cache = _YingMusicTargetCache(
-            target_path=target_path,
+            target_key=key,
             mel2=mel2,
             style2=style2,
             prompt_condition=prompt_cond,
@@ -340,6 +344,8 @@ class YingMusicSVCRunner:
         hop_length = int(self.bundle["hop_length"])
         nets = self.bundle["nets"]
         use_style_res = bool(self.bundle["use_style_residual"])
+        if progress_callback:
+            progress_callback(2, "YingMusic-SVC: Preparing target & Whisper/RMVPE features...")
         target_cache = self._prepare_target(target_path)
 
         src_t = (
@@ -351,12 +357,16 @@ class YingMusicSVCRunner:
             src_t = self._resample_gpu(src_t, source_sr, sr)
         src_16k = self._resample_gpu(src_t, sr, 16000)
 
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("YingMusic-SVC conversion cancelled by user.")
         s_alt = extract_whisper_features(
             src_16k, self.bundle["whisper_model"], self.bundle["whisper_fe"], self.device
         )
         mel = self.bundle["to_mel"](src_t.float())
         target_lengths = torch.LongTensor([int(mel.size(2) * params.length_adjust)]).to(self.device)
 
+        if progress_callback:
+            progress_callback(8, "YingMusic-SVC: Extracting pitch contour (RMVPE)...")
         f0_alt_np = self.bundle["rmvpe"].infer_from_audio(src_16k[0].cpu().numpy(), thred=0.03)
         f0_alt = torch.from_numpy(f0_alt_np).to(self.device)[None]
         shifted_f0, _shift = preprocess_yingmusic_f0(
@@ -384,7 +394,12 @@ class YingMusicSVCRunner:
             max_source_window = cond.size(1)
 
         total_frames = cond.size(1)
-        num_chunks = max(1, (total_frames + max_source_window - 1) // max_source_window)
+        step_frames = max(1, max_source_window - (overlap_frames if overlap_wave > 0 else 0))
+        num_chunks = (
+            1
+            if total_frames <= max_source_window
+            else 1 + (total_frames - max_source_window + step_frames - 1) // step_frames
+        )
         processed_frames = 0
         chunks_out: list[np.ndarray] = []
         prev_overlap: np.ndarray | None = None
