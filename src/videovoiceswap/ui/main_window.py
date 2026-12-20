@@ -53,6 +53,7 @@ from videovoiceswap.models.acceleration import (
     detect_hardware_capabilities,
     get_vram_usage_gb,
 )
+from videovoiceswap.models.acoustic_tracker import AcousticProfile
 from videovoiceswap.models.clearvoice import ClearVoiceRunner
 from videovoiceswap.models.diarization import PYANNOTE_AVAILABLE, run_speaker_diarization
 from videovoiceswap.models.manager import ModelManager
@@ -63,7 +64,11 @@ from videovoiceswap.pipelines.auto_pipeline import (
     AutoPipelineResult,
     run_one_click_auto_pipeline,
 )
-from videovoiceswap.pipelines.auto_rir import run_auto_rir_pipeline, run_global_s2r_pipeline
+from videovoiceswap.pipelines.auto_rir import (
+    AutoRirResult,
+    run_adaptive_auto_rir_pipeline,
+    run_global_s2r_pipeline,
+)
 from videovoiceswap.pipelines.export import run_final_export_pipeline
 from videovoiceswap.pipelines.preview import (
     PreviewResult,
@@ -159,6 +164,8 @@ class MainWindow(QMainWindow):
         self.source_audio_duration_s: float = 0.0
         self.swapped_audio_path: Path | None = None
         self.separated_background_path: Path | None = None
+        self.separated_vocals_path: Path | None = None
+        self.acoustic_profile: AcousticProfile | None = None
         self.final_preview_audio_path: Path | None = None
         self.last_exported_video_path: Path | None = None
         self.estimated_global_rir_path: Path | None = None
@@ -704,9 +711,12 @@ class MainWindow(QMainWindow):
         self.rir_tab.use_scene_cuts_cb.setEnabled(False)
         self.swapped_audio_path = None
         self.separated_background_path = None
+        self.separated_vocals_path = None
+        self.acoustic_profile = None
         self.final_preview_audio_path = None
         self.last_exported_video_path = None
         self.rir_tab.waveform.load_envelope(None)
+        self.rir_tab.set_acoustic_profile(None)
         self.final_mix_tab.waveform.load_envelope(None)
         self.rir_markers.clear()
         self.final_mix_markers.clear()
@@ -829,6 +839,7 @@ class MainWindow(QMainWindow):
             default_room_dim=room_dim,
             scene_detect_params=self.rir_tab.get_scene_detect_params(),
             demucs_params=self.final_mix_tab.get_demucs_params(),
+            acoustic_tracking=self.rir_tab.get_acoustic_tracking_params(),
             auto_clean_target=self.setup_panel.auto_clean_target_cb.isChecked(),
             auto_detect_scenes=self.config.automation.auto_detect_scenes_in_auto_pipeline,
             auto_match_acoustics=self.config.automation.auto_match_acoustics_in_auto_pipeline,
@@ -839,7 +850,10 @@ class MainWindow(QMainWindow):
         self.target_voice_path = res.cleaned_target_path
         self.swapped_audio_path = res.swap_result.swapped_audio_path
         self.separated_background_path = res.swap_result.separated_background_path
+        self.separated_vocals_path = res.swap_result.separated_vocals_path
+        self.acoustic_profile = res.acoustic_profile
         self.rir_tab.waveform.load_envelope(res.swap_result.envelope)
+        self.rir_tab.set_acoustic_profile(self.acoustic_profile)
         self.player.set_track_path("swapped", self.swapped_audio_path)
 
         self.scene_cuts_s = res.scene_cuts_s
@@ -983,13 +997,17 @@ class MainWindow(QMainWindow):
         old_swapped = self.swapped_audio_path
         old_preview = self.final_preview_audio_path
         old_bg = self.separated_background_path
+        old_voc = self.separated_vocals_path
 
         self.swapped_audio_path = result.swapped_audio_path
         self.separated_background_path = result.separated_background_path
+        self.separated_vocals_path = result.separated_vocals_path
+        self.acoustic_profile = None
         self.final_preview_audio_path = None
         self.last_exported_video_path = None
 
         self.rir_tab.waveform.load_envelope(result.envelope)
+        self.rir_tab.set_acoustic_profile(None)
         self.player.set_track_path("swapped", self.swapped_audio_path)
         self.player.set_track_path("final_mix", None)
         self.final_mix_tab.waveform.load_envelope(None)
@@ -1002,10 +1020,11 @@ class MainWindow(QMainWindow):
         self._refresh_workflow_badges()
 
         # Best-effort cleanup of superseded temp files from previous Step 1 runs
-        for stale in (old_swapped, old_preview, old_bg):
+        for stale in (old_swapped, old_preview, old_bg, old_voc):
             if stale is not None and stale not in (
                 self.swapped_audio_path,
                 self.separated_background_path,
+                self.separated_vocals_path,
             ):
                 with contextlib.suppress(OSError):
                     stale.unlink(missing_ok=True)
@@ -1117,7 +1136,7 @@ class MainWindow(QMainWindow):
             return
 
         self._start_worker(
-            run_auto_rir_pipeline,
+            run_adaptive_auto_rir_pipeline,
             config=self.config,
             model_manager=self.model_manager,
             source_audio_path=self.source_audio_path,
@@ -1125,15 +1144,36 @@ class MainWindow(QMainWindow):
             segment_duration_s=self.rir_tab.get_auto_segment_duration(),
             scene_cuts_s=list(self.scene_cuts_s),
             use_scene_cuts=self.rir_tab.use_scene_cuts_cb.isChecked(),
+            acoustic_tracking=self.rir_tab.get_acoustic_tracking_params(),
+            preseparated_vocals_path=self.separated_vocals_path,
             on_success=self._on_auto_rir_done,
         )
 
-    def _on_auto_rir_done(self, markers: list[RirMarker]) -> None:
-        self.rir_markers = markers
+    def _on_auto_rir_done(self, result: AutoRirResult) -> None:
+        self.acoustic_profile = result.profile
+        self.rir_tab.set_acoustic_profile(self.acoustic_profile)
+        self.rir_markers = result.markers
         self.rir_tab.refresh_markers(self.rir_markers)
-        self.final_mix_markers = list(markers)
+        self.final_mix_markers = list(result.markers)
         self.final_mix_tab.set_markers(self.final_mix_markers)
-        self.log_status(f"Auto-RIR generated {len(markers)} segment marker(s).")
+        if result.profile is not None:
+            min_r, max_r, min_d, max_d = result.profile.summary_ranges()
+            rt_info = (
+                f", RT60 {min_r:.2f}–{max_r:.2f}s"
+                if min_r is not None and max_r is not None
+                else ""
+            )
+            drr_info = (
+                f", DRR {min_d:+.1f}..{max_d:+.1f}dB"
+                if min_d is not None and max_d is not None
+                else ""
+            )
+            self.log_status(
+                f"Adaptive Acoustics: {len(result.markers)} segment(s) "
+                f"({len(result.profile.change_points_s)} shift(s){rt_info}{drr_info})."
+            )
+        else:
+            self.log_status(f"Auto-RIR generated {len(result.markers)} segment marker(s).")
 
     def add_manual_rir_marker(self) -> None:
         if not self.swapped_audio_path:
@@ -1188,6 +1228,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "No Swapped Audio", "Perform Voice Swap first.")
             return
         self.player.release_track("final_mix")
+        tracking = self.rir_tab.get_acoustic_tracking_params()
         self._start_worker(
             run_full_preview_pipeline,
             config=self.config,
@@ -1196,6 +1237,8 @@ class MainWindow(QMainWindow):
             use_global_s2r=self.rir_tab.use_global_s2r_cb.isChecked(),
             global_s2r_rir_path=self.estimated_global_rir_path,
             global_s2r_wet_mix_pct=self.rir_tab.s2r_wet_slider.value(),
+            smooth_morphing=tracking.smooth_morphing,
+            morph_crossfade_ms=tracking.morph_crossfade_ms,
             on_success=self._on_full_preview_done,
         )
 
@@ -1241,6 +1284,7 @@ class MainWindow(QMainWindow):
         markers_to_use = self.final_mix_markers if self.final_mix_markers else self.rir_markers
         use_global_s2r = self.rir_tab.use_global_s2r_cb.isChecked() and not self.final_mix_markers
         demucs_params = self.final_mix_tab.get_demucs_params()
+        tracking = self.rir_tab.get_acoustic_tracking_params()
 
         self._start_worker(
             run_final_export_pipeline,
@@ -1255,6 +1299,8 @@ class MainWindow(QMainWindow):
             global_s2r_wet_mix_pct=self.rir_tab.s2r_wet_slider.value(),
             demucs_params=demucs_params,
             preseparated_background_path=self.separated_background_path,
+            smooth_morphing=tracking.smooth_morphing,
+            morph_crossfade_ms=tracking.morph_crossfade_ms,
             on_success=self._on_final_export_done,
         )
 
@@ -1290,6 +1336,7 @@ class MainWindow(QMainWindow):
             scene_cuts_s=list(self.scene_cuts_s),
             vc_params=self.swap_tab.get_vc_params(),
             scene_detect_params=self.rir_tab.get_scene_detect_params(),
+            acoustic_tracking=self.rir_tab.get_acoustic_tracking_params(),
             demucs_params=self.final_mix_tab.get_demucs_params(),
             performance=self.config.performance,
             voice_markers=list(self.voice_markers),
@@ -1306,6 +1353,7 @@ class MainWindow(QMainWindow):
             return
         state = ProjectState.load(Path(path_str))
         self.swap_tab.set_vc_params(state.vc_params)
+        self.rir_tab.set_acoustic_tracking_params(state.acoustic_tracking)
         self.final_mix_tab.set_demucs_params(state.demucs_params)
         self.config.performance = state.performance
         configure_torch_acceleration(self.config.performance)

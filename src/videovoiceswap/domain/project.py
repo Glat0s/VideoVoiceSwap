@@ -9,6 +9,7 @@ from typing import Any
 
 from videovoiceswap.domain.markers import RirMarker, VoiceMarker
 from videovoiceswap.domain.params import (
+    AcousticTrackingParams,
     DemucsParams,
     EnvironmentPreset,
     PerformanceConfig,
@@ -34,6 +35,7 @@ class ProjectState:
     scene_cuts_s: list[float] = field(default_factory=list)
     vc_params: VCParams = field(default_factory=VCParams)
     scene_detect_params: SceneDetectParams = field(default_factory=SceneDetectParams)
+    acoustic_tracking: AcousticTrackingParams = field(default_factory=AcousticTrackingParams)
     demucs_params: DemucsParams = field(default_factory=DemucsParams)
     performance: PerformanceConfig = field(default_factory=PerformanceConfig)
     voice_markers: list[VoiceMarker] = field(default_factory=list)
@@ -55,6 +57,7 @@ class ProjectState:
             "scene_cuts_s": list(self.scene_cuts_s),
             "vc_params": self.vc_params.to_dict(),
             "scene_detect_params": self.scene_detect_params.to_dict(),
+            "acoustic_tracking": self.acoustic_tracking.to_dict(),
             "demucs_params": self.demucs_params.to_dict(),
             "performance": self.performance.to_dict(),
             "voice_markers": [m.to_dict() for m in self.voice_markers],
@@ -86,6 +89,7 @@ class ProjectState:
             scene_cuts_s=[float(t) for t in data.get("scene_cuts_s", [])],
             vc_params=VCParams.from_dict(data.get("vc_params", {})),
             scene_detect_params=SceneDetectParams.from_dict(data.get("scene_detect_params", {})),
+            acoustic_tracking=AcousticTrackingParams.from_dict(data.get("acoustic_tracking", {})),
             demucs_params=DemucsParams.from_dict(data.get("demucs_params", {})),
             performance=PerformanceConfig.from_dict(data.get("performance", {})),
             voice_markers=[VoiceMarker.from_dict(m) for m in data.get("voice_markers", [])],

@@ -5,7 +5,6 @@ from __future__ import annotations
 import threading
 import uuid
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,9 +14,9 @@ from videovoiceswap.audio.effects import (
     apply_master_limiter,
     apply_segment_effects,
     convolve_with_rir,
+    render_adaptive_rir_track,
 )
 from videovoiceswap.audio.io import load_audio, save_audio
-from videovoiceswap.audio.stitching import stitch_segments_into_base
 from videovoiceswap.audio.waveform import WaveformEnvelope, compute_waveform_envelope
 from videovoiceswap.config import AppConfig
 from videovoiceswap.domain.markers import RirMarker, RirMode, SegmentEffects
@@ -43,6 +42,8 @@ def run_full_preview_pipeline(
     use_global_s2r: bool,
     global_s2r_rir_path: Path | None,
     global_s2r_wet_mix_pct: int,
+    smooth_morphing: bool = True,
+    morph_crossfade_ms: float = 400.0,
     progress_callback: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
 ) -> PreviewResult:
@@ -76,40 +77,17 @@ def run_full_preview_pipeline(
             )
         ]
     elif rir_markers:
-        total = len(rir_markers)
-        tasks: list[tuple[RirMarker, np.ndarray]] = []
-        for marker in rir_markers:
-            s_idx = max(0, int(round(marker.start_s * sr)))
-            e_idx = min(base_audio.shape[0], int(round(marker.end_s * sr)))
-            seg = base_audio[s_idx:e_idx]
-            if seg.size > 0:
-                tasks.append((marker, seg))
-
-        def _render_one(item: tuple[RirMarker, np.ndarray]) -> tuple[float, float, np.ndarray]:
-            if cancel_event and cancel_event.is_set():
-                raise InterruptedError("Preview generation cancelled.")
-            m, seg = item
-            return (m.start_s, m.end_s, apply_segment_effects(seg, sr, m))
-
-        workers = max(1, min(config.performance.cpu_threads, len(tasks)))
-        replacements: list[tuple[float, float, np.ndarray]] = []
-        if workers > 1 and len(tasks) > 1:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                for idx, res in enumerate(pool.map(_render_one, tasks)):
-                    replacements.append(res)
-                    _progress(
-                        15 + int(70 * (idx + 1) / max(1, total)),
-                        f"Previewing RIR segment {idx + 1}/{total}...",
-                    )
-        else:
-            for idx, task in enumerate(tasks):
-                replacements.append(_render_one(task))
-                _progress(
-                    15 + int(70 * (idx + 1) / max(1, total)),
-                    f"Previewing RIR segment {idx + 1}/{total}...",
-                )
-
-        rendered = stitch_segments_into_base(base_audio, sr, replacements, crossfade_ms=15.0)
+        rendered = render_adaptive_rir_track(
+            base_audio,
+            sr,
+            rir_markers,
+            smooth_morphing=smooth_morphing,
+            morph_crossfade_ms=morph_crossfade_ms,
+            sim_max_order=8,
+            max_workers=config.performance.cpu_threads,
+            progress_callback=lambda v, d: _progress(15 + int(v * 0.72), d),
+            cancel_event=cancel_event,
+        )
         active_markers = list(rir_markers)
     else:
         rendered = base_audio

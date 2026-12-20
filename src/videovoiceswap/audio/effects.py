@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import logging
+import threading
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +23,7 @@ from pedalboard import (
 )
 
 from videovoiceswap.audio.io import load_audio, resample_audio
+from videovoiceswap.audio.stitching import match_length, stitch_segments_into_base
 from videovoiceswap.domain.markers import RirMarker, RirMode
 
 logger = logging.getLogger(__name__)
@@ -226,3 +230,142 @@ def apply_segment_effects(
         )
 
     return processed.astype(np.float32, copy=False)
+
+
+def render_adaptive_rir_track(
+    base_audio: np.ndarray,
+    sr: int,
+    markers: Sequence[RirMarker],
+    *,
+    smooth_morphing: bool = True,
+    morph_crossfade_ms: float = 400.0,
+    sim_max_order: int = 12,
+    max_workers: int = 4,
+    progress_callback: Callable[[int, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> np.ndarray:
+    """Render all RIR/effect markers onto ``base_audio`` with optional smooth reverb morphing.
+
+    When ``smooth_morphing=True``, each segment is convolved with up to 1.5s of preceding
+    audio context so the reverb tail and dynamics are fully warmed up at the entry boundary,
+    extended across half the morph crossfade window at both edges, and blended via equal-sum
+    cosine-squared overlap-add so speakers walking between acoustic positions transition
+    seamlessly without clicks or abrupt reverb tail cuts.
+    """
+    base = np.asarray(base_audio, dtype=np.float32)
+    total_samples = base.shape[0]
+    if total_samples == 0 or not markers or sr <= 0:
+        return base.copy()
+
+    sorted_markers = sorted(markers, key=lambda m: (m.start_s, m.end_s))
+    valid_specs: list[tuple[RirMarker, int, int]] = []
+    for m in sorted_markers:
+        s_idx = max(0, min(total_samples, int(round(m.start_s * sr))))
+        e_idx = max(s_idx, min(total_samples, int(round(m.end_s * sr))))
+        if e_idx > s_idx:
+            valid_specs.append((m, s_idx, e_idx))
+
+    if not valid_specs:
+        return base.copy()
+
+    workers = max(1, min(max_workers, len(valid_specs)))
+
+    if not smooth_morphing:
+
+        def _proc_plain(spec: tuple[RirMarker, int, int]) -> tuple[float, float, np.ndarray]:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("RIR rendering cancelled by user.")
+            m, s_idx, e_idx = spec
+            out = apply_segment_effects(base[s_idx:e_idx], sr, m, sim_max_order=sim_max_order)
+            return (s_idx / float(sr), e_idx / float(sr), out)
+
+        replacements: list[tuple[float, float, np.ndarray]] = []
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for idx, res in enumerate(pool.map(_proc_plain, valid_specs), start=1):
+                replacements.append(res)
+                if progress_callback:
+                    progress_callback(
+                        int(100 * idx / len(valid_specs)),
+                        f"Rendered segment {idx}/{len(valid_specs)}...",
+                    )
+        return stitch_segments_into_base(base, sr, replacements, crossfade_ms=15.0)
+
+    # Smooth continuous reverb morphing with causal pre-context + cosine-squared overlap-add
+    fade_samples = max(2, int(round((max(20.0, morph_crossfade_ms) / 1000.0) * sr)))
+    half_fade = fade_samples // 2
+    context_samples = max(int(round(1.5 * sr)), fade_samples * 2)
+
+    def _proc_morphed(
+        spec: tuple[RirMarker, int, int],
+    ) -> tuple[int, int, int, int, np.ndarray]:
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("RIR rendering cancelled by user.")
+        m, s_idx, e_idx = spec
+        seg_len = e_idx - s_idx
+        in_half = 0 if s_idx == 0 else min(half_fade, seg_len // 2, s_idx)
+        out_half = (
+            0 if e_idx == total_samples else min(half_fade, seg_len // 2, total_samples - e_idx)
+        )
+        ext_start = s_idx - in_half
+        ext_end = e_idx + out_half
+        ctx_start = max(0, ext_start - context_samples)
+
+        ctx_out = apply_segment_effects(
+            base[ctx_start:ext_end],
+            sr,
+            m,
+            sim_max_order=sim_max_order,
+        )
+        offset = ext_start - ctx_start
+        seg_out = match_length(ctx_out[offset:], ext_end - ext_start)
+        return ext_start, ext_end, in_half, out_half, seg_out
+
+    accum = np.zeros_like(base, dtype=np.float32)
+    weight = np.zeros(total_samples, dtype=np.float32)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for idx, (ext_start, ext_end, in_half, out_half, seg_out) in enumerate(
+            pool.map(_proc_morphed, valid_specs), start=1
+        ):
+            win_len = ext_end - ext_start
+            w = np.ones(win_len, dtype=np.float32)
+            if in_half > 0:
+                n_in = 2 * in_half
+                t_in = np.linspace(0.0, np.pi / 2.0, n_in, dtype=np.float32)
+                w[:n_in] = np.sin(t_in) ** 2
+            if out_half > 0:
+                n_out = 2 * out_half
+                t_out = np.linspace(0.0, np.pi / 2.0, n_out, dtype=np.float32)
+                w[win_len - n_out :] = np.cos(t_out) ** 2
+
+            if accum.ndim == 2:
+                accum[ext_start:ext_end] += seg_out * w[:, np.newaxis]
+            else:
+                accum[ext_start:ext_end] += seg_out * w
+            weight[ext_start:ext_end] += w
+
+            if progress_callback:
+                progress_callback(
+                    int(100 * idx / len(valid_specs)),
+                    f"Morphed segment {idx}/{len(valid_specs)}...",
+                )
+
+    # Combine accumulated morphed audio with dry base audio where weight < 1,
+    # and unity-normalize any overlapping user-edited marker regions where weight > 1.
+    out = np.empty_like(base, dtype=np.float32)
+    over_mask = weight > 1.0
+    under_mask = ~over_mask
+
+    if accum.ndim == 2:
+        if np.any(under_mask):
+            w_u = (1.0 - weight[under_mask])[:, np.newaxis]
+            out[under_mask] = accum[under_mask] + base[under_mask] * w_u
+        if np.any(over_mask):
+            out[over_mask] = accum[over_mask] / weight[over_mask, np.newaxis]
+    else:
+        if np.any(under_mask):
+            out[under_mask] = accum[under_mask] + base[under_mask] * (1.0 - weight[under_mask])
+        if np.any(over_mask):
+            out[over_mask] = accum[over_mask] / weight[over_mask]
+
+    return out

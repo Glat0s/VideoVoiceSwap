@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import inspect
 import logging
 import sys
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,7 +27,11 @@ from videovoiceswap.models.acceleration import (
     maybe_compile_module,
 )
 from videovoiceswap.models.manager import LogCallback, ProgressCallback, get_best_device
-from videovoiceswap.models.rt60 import measure_rt60_from_rir, select_active_speech_window
+from videovoiceswap.models.rt60 import (
+    measure_drr_db_from_rir,
+    measure_rt60_from_rir,
+    select_active_speech_window,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -113,36 +120,51 @@ def postprocess_rir(
     raw_rir: np.ndarray,
     sr: int,
     *,
-    max_rir_len_s: float = 1.5,
+    max_rir_len_s: float = 2.0,
     tail_atten_start_s: float = 0.08,
     tail_decay_rate: float = 15.0,
+    adaptive_tail: bool = True,
 ) -> np.ndarray:
-    """Validate, attenuate tail noise, align direct-sound peak, trim, and peak-normalize RIR."""
+    """Validate, peak-align, trim, adaptively gate tail noise, and peak-normalize an RIR.
+
+    When `adaptive_tail=True` (default), measures the raw Schroeder RT60 after aligning
+    the direct peak and only attenuates the neural noise floor past `0.9 * RT60`
+    (clamped to `[0.12s, 0.75 * max_rir_len_s]`), preserving true room tails and DRR.
+    """
     arr = np.asarray(raw_rir, dtype=np.float32).squeeze()
     if arr.ndim != 1 or arr.size == 0 or not np.all(np.isfinite(arr)):
         return np.array([1.0], dtype=np.float32)
 
-    meaningful_samples = int(tail_atten_start_s * sr)
-    if arr.size > meaningful_samples:
-        decay = np.exp(
-            -np.linspace(0.0, tail_decay_rate, arr.size - meaningful_samples, dtype=np.float32)
-        )
-        arr = arr.copy()
-        arr[meaningful_samples:] *= decay
-
     peak = float(np.max(np.abs(arr)))
     if peak <= 1e-7:
         return np.array([1.0], dtype=np.float32)
-    arr = arr / peak
 
-    # Align direct-sound peak to sample 0
+    # Align direct-sound peak to sample 0 first so pre-delay does not distort tail gating
     peak_idx = int(np.argmax(np.abs(arr)))
-    if peak_idx > 0:
-        arr = arr[peak_idx:]
+    arr = arr[peak_idx:].copy() if peak_idx > 0 else arr.copy()
+    arr /= peak
 
-    max_samples = int(max_rir_len_s * sr)
+    max_samples = max(1, int(max_rir_len_s * sr))
     if arr.size > max_samples:
         arr = arr[:max_samples]
+
+    if adaptive_tail:
+        raw_rt60 = measure_rt60_from_rir(arr, sr)
+        if raw_rt60 is not None:
+            gate_start_s = float(np.clip(raw_rt60 * 0.9, 0.12, max_rir_len_s * 0.75))
+        else:
+            gate_start_s = max(0.12, min(tail_atten_start_s, max_rir_len_s * 0.75))
+        meaningful_samples = int(round(gate_start_s * sr))
+        decay_rate = 6.0
+    else:
+        meaningful_samples = int(round(tail_atten_start_s * sr))
+        decay_rate = tail_decay_rate
+
+    if arr.size > meaningful_samples:
+        decay = np.exp(
+            -np.linspace(0.0, decay_rate, arr.size - meaningful_samples, dtype=np.float32)
+        )
+        arr[meaningful_samples:] *= decay
 
     final_peak = float(np.max(np.abs(arr)))
     if arr.size == 0 or final_peak <= 1e-7:
@@ -150,13 +172,102 @@ def postprocess_rir(
     return (arr / final_peak).astype(np.float32, copy=False)
 
 
+def calibrate_rir_to_target_rt60(
+    rir: np.ndarray,
+    sr: int,
+    target_rt60: float,
+    *,
+    max_rir_len_s: float = 2.0,
+) -> np.ndarray:
+    """Shape a predicted Speech2RIR tail to match a measured physical RT60 cleanly.
+
+    Preserves Speech2RIR's direct peak and early reflections (0..20 ms) so authentic room
+    coloration is kept, suppresses flat neural decoder noise floors, extends short neural
+    RIRs smoothly when ``target_rt60`` is longer than the raw buffer, and guarantees exact
+    decay matching ``target_rt60``.
+    """
+    arr = np.asarray(rir, dtype=np.float32).squeeze()
+    if arr.ndim != 1 or arr.size < max(16, int(0.02 * sr)) or not np.all(np.isfinite(arr)):
+        return np.array([1.0], dtype=np.float32)
+
+    rt60 = float(np.clip(target_rt60, 0.08, 3.0))
+    peak = float(np.max(np.abs(arr)))
+    if peak <= 1e-7:
+        return np.array([1.0], dtype=np.float32)
+
+    # Align direct peak at sample 0
+    peak_idx = int(np.argmax(np.abs(arr)))
+    arr = (arr[peak_idx:] / peak).astype(np.float32, copy=True)
+
+    # Target RIR duration (~1.35 * RT60 captures > -80 dB decay cleanly)
+    target_len = max(
+        int(0.25 * sr),
+        min(int(max_rir_len_s * sr), int(round(rt60 * 1.35 * sr))),
+    )
+    if arr.size < target_len:
+        # Smoothly synthesize diffuse late tail extension using mirrored/phase-varied tail texture
+        rng = np.random.default_rng(1337)
+        tail_src_start = min(arr.size - 1, int(0.03 * sr))
+        src_tail = arr[tail_src_start:]
+        if src_tail.size < 64:
+            src_tail = rng.standard_normal(max(256, target_len - arr.size)).astype(np.float32) * 0.05
+        # Tile reversed/alternating copies with slight random sign flips to prevent periodicity
+        ext_parts: list[np.ndarray] = [arr]
+        total = arr.size
+        flip = True
+        while total < target_len:
+            seg = src_tail[::-1].copy() if flip else src_tail.copy()
+            flip = not flip
+            # Soft decorrelation via random low-level sign/envelope modulation
+            seg *= (0.85 + 0.30 * rng.random(seg.size)).astype(np.float32)
+            ext_parts.append(seg)
+            total += seg.size
+        arr = np.concatenate(ext_parts)[:target_len]
+    else:
+        arr = arr[:target_len].copy()
+
+    # Keep direct peak + early reflections (0..20ms) untouched; shape tail from 20ms onward
+    early_end = min(arr.size - 1, int(round(0.020 * sr)))
+    if arr.size <= early_end + 16:
+        return arr
+
+    # Compute smoothed local RMS envelope of the tail (20ms moving window)
+    win = max(16, int(round(0.020 * sr)))
+    tail = arr[early_end:].astype(np.float64)
+    kernel = np.ones(win, dtype=np.float64) / float(win)
+    cur_env = np.sqrt(np.maximum(np.convolve(tail * tail, kernel, mode="same"), 1e-12))
+
+    # Anchor target decay envelope smoothly to the early-reflection energy right at 20ms
+    anchor = float(np.clip(cur_env[0], 0.03, 0.22))
+    t_tail = np.arange(tail.size, dtype=np.float64) / float(sr)
+    # Exact Sabine/Schroeder amplitude decay: -60 dB at t = rt60 -> exp(-6.907755 * t / rt60)
+    target_env = anchor * np.exp(-6.907755278982137 * t_tail / rt60)
+
+    # Shape tail smoothly while capping gain so quiet noise is never amplified
+    gain = np.clip(target_env / np.maximum(cur_env, 1e-6), 0.0, 2.5)
+    # 5ms cosine ramp at early_end so gain transitions smoothly from 1.0 -> gain
+    ramp = min(tail.size, max(8, int(round(0.005 * sr))))
+    alpha = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, ramp)))
+    gain[:ramp] = (1.0 - alpha) + alpha * gain[:ramp]
+
+    shaped_tail = tail * gain
+    # Smooth 20ms cosine fade-out at the very end to guarantee zero end-of-buffer click
+    fade = min(shaped_tail.size, max(16, int(round(0.020 * sr))))
+    shaped_tail[-fade:] *= np.cos(np.linspace(0.0, np.pi / 2.0, fade)) ** 2
+
+    arr[early_end:] = shaped_tail.astype(np.float32)
+    final_peak = float(np.max(np.abs(arr)))
+    return (arr / max(final_peak, 1e-7)).astype(np.float32, copy=False)
+
+
 @dataclass(frozen=True, slots=True)
 class EstimatedRirResult:
-    """Estimated RIR waveform plus instant Schroeder RT60."""
+    """Estimated RIR waveform plus instant Schroeder RT60 and DRR (dB)."""
 
     rir_waveform: np.ndarray
     sample_rate: int
     estimated_rt60: float | None
+    estimated_drr_db: float | None = None
 
 
 class Speech2RIRRunner:
@@ -168,7 +279,7 @@ class Speech2RIRRunner:
         *,
         device: torch.device | None = None,
         window_s: float = 2.0,
-        batch_size: int = 8,
+        batch_size: int = 16,
     ) -> None:
         self.config = config
         self.device = device or get_best_device()
@@ -193,6 +304,7 @@ class Speech2RIRRunner:
         self,
         progress_callback: ProgressCallback | None = None,
         log_callback: LogCallback | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         if self.model is not None:
             if progress_callback:
@@ -200,7 +312,9 @@ class Speech2RIRRunner:
             return
 
         ckpt_path = self.config.s2r_checkpoint_path
-        if not ckpt_path.exists():
+        stripped_path = ckpt_path.with_name("speech2rir_inference_v1.pt")
+
+        if not stripped_path.exists() and not ckpt_path.exists():
             if not GDOWN_AVAILABLE or gdown is None:
                 raise RuntimeError(
                     f"Speech2RIR checkpoint missing at {ckpt_path} and 'gdown' is not installed."
@@ -208,14 +322,42 @@ class Speech2RIRRunner:
             if log_callback:
                 log_callback(f"Downloading Speech2RIR checkpoint to {ckpt_path}...", False)
             if progress_callback:
-                progress_callback(15, "Downloading Speech2RIR checkpoint...")
+                progress_callback(5, "Downloading Speech2RIR checkpoint...")
             ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-            gdown.download(id=self.config.s2r_gdrive_id, output=str(ckpt_path), quiet=True)
+
+            dl_kwargs: dict[str, Any] = {
+                "id": self.config.s2r_gdrive_id,
+                "output": str(ckpt_path),
+                "quiet": True,
+                "resume": True,
+            }
+            dl_sig = inspect.signature(gdown.download).parameters
+            if "cancel" in dl_sig and cancel_event is not None:
+                dl_kwargs["cancel"] = cancel_event
+            if "progress" in dl_sig and progress_callback is not None:
+                last_pct = [-1]
+
+                def _dl_prog(downloaded: int, total: int | None) -> None:
+                    if total and total > 0:
+                        pct = int(5 + 45 * min(1.0, downloaded / float(total)))
+                        if pct != last_pct[0]:
+                            last_pct[0] = pct
+                            mb = downloaded / (1024.0 * 1024.0)
+                            tot_mb = total / (1024.0 * 1024.0)
+                            progress_callback(
+                                pct, f"Downloading Speech2RIR ({mb:.0f}/{tot_mb:.0f} MB)..."
+                            )
+
+                dl_kwargs["progress"] = _dl_prog
+
+            gdown.download(**dl_kwargs)
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Speech2RIR download cancelled by user.")
             if not ckpt_path.exists():
                 raise RuntimeError("Speech2RIR checkpoint download failed.")
 
         if progress_callback:
-            progress_callback(50, "Loading Speech2RIR model weights...")
+            progress_callback(55, "Loading Speech2RIR model weights...")
 
         perf = self.config.performance
         configure_torch_acceleration(perf)
@@ -225,10 +367,31 @@ class Speech2RIRRunner:
 
         self.target_sr = int(exp_cfg.get("sampling_rate", 16000))
         model = Speech2RIRInference(exp_cfg["generator_params"], app_root=self.config.app_root)
-        # Trusted legacy checkpoint dict containing nested state dicts
-        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        gen_state = ckpt["model"]["generator"] if "model" in ckpt else ckpt
-        model.load_from_full_checkpoint(gen_state)
+
+        if stripped_path.exists():
+            try:
+                stripped_state = torch.load(stripped_path, map_location="cpu", weights_only=True)
+                model.load_state_dict(stripped_state, strict=True)
+            except Exception as exc:
+                logger.warning("Stripped Speech2RIR cache invalid (%s); reloading full ckpt.", exc)
+                stripped_path.unlink(missing_ok=True)
+                ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+                gen_state = ckpt["model"]["generator"] if "model" in ckpt else ckpt
+                model.load_from_full_checkpoint(gen_state)
+                del ckpt, gen_state
+                with contextlib.suppress(OSError):
+                    torch.save(model.state_dict(), stripped_path)
+        else:
+            # Trusted legacy checkpoint dict containing nested state dicts (~3.4 GB);
+            # extract and cache the compact ~60 MB inference-only weights for instant future loads.
+            ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+            gen_state = ckpt["model"]["generator"] if "model" in ckpt else ckpt
+            model.load_from_full_checkpoint(gen_state)
+            del ckpt, gen_state
+            with contextlib.suppress(OSError):
+                torch.save(model.state_dict(), stripped_path)
+                logger.info("Cached stripped Speech2RIR inference weights at %s.", stripped_path)
+
         model.eval().to(self.device)
 
         self._onnx = None
@@ -278,6 +441,8 @@ class Speech2RIRRunner:
         input_sr: int,
         *,
         progress_callback: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
+        use_active_window: bool = True,
     ) -> list[EstimatedRirResult]:
         """Estimate RIRs for a batch of mono audio arrays using GPU batching + autocast."""
         if self.model is None:
@@ -288,13 +453,20 @@ class Speech2RIRRunner:
             return []
 
         target_samples = int(round(self.window_s * self.target_sr))
+        resampler = self._get_resampler(input_sr) if input_sr != self.target_sr else None
         prepared: list[torch.Tensor] = []
 
         for seg in segments:
-            win = select_active_speech_window(seg, input_sr, target_duration_s=self.window_s)
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Speech2RIR cancelled by user.")
+            if use_active_window:
+                win = select_active_speech_window(seg, input_sr, target_duration_s=self.window_s)
+            else:
+                arr = np.asarray(seg, dtype=np.float32)
+                win = np.mean(arr, axis=1, dtype=np.float32) if arr.ndim > 1 else arr
             t = torch.from_numpy(np.ascontiguousarray(win, dtype=np.float32)).to(self.device)
-            if input_sr != self.target_sr and t.numel() > 0:
-                t = self._get_resampler(input_sr)(t)
+            if resampler is not None and t.numel() > 0:
+                t = resampler(t)
             # Pad or trim to fixed `target_samples` so segments batch cleanly
             if t.numel() < target_samples:
                 t = torch.nn.functional.pad(t, (0, target_samples - t.numel()))
@@ -309,11 +481,13 @@ class Speech2RIRRunner:
 
         total = len(prepared)
         for start_idx in range(0, total, self.batch_size):
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Speech2RIR cancelled by user.")
             batch_tensors = prepared[start_idx : start_idx + self.batch_size]
             batch = torch.stack(batch_tensors, dim=0).unsqueeze(1)  # (B, 1, T)
 
             if self._onnx is not None:
-                pred_np = self._onnx.run(batch.float().cpu().numpy())
+                pred_np = self._onnx.run_torch(batch)
             else:
                 with torch.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=use_amp):
                     pred = self.model(batch)
@@ -321,16 +495,18 @@ class Speech2RIRRunner:
             for item in pred_np:
                 rir = postprocess_rir(item, self.target_sr)
                 rt60 = measure_rt60_from_rir(rir, self.target_sr)
+                drr_db = measure_drr_db_from_rir(rir, self.target_sr)
                 results.append(
                     EstimatedRirResult(
                         rir_waveform=rir,
                         sample_rate=self.target_sr,
                         estimated_rt60=rt60,
+                        estimated_drr_db=drr_db,
                     )
                 )
 
             if progress_callback:
                 done = min(total, start_idx + len(batch_tensors))
-                progress_callback(int(100 * done / total), f"Speech2RIR: {done}/{total} segments")
+                progress_callback(int(100 * done / total), f"Speech2RIR: {done}/{total} windows")
 
         return results

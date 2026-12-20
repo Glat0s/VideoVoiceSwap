@@ -354,3 +354,71 @@ class AutomationConfig:
             auto_advance_tabs=bool(data.get("auto_advance_tabs", True)),
             auto_unload_models=bool(data.get("auto_unload_models", False)),
         )
+
+
+@dataclass(slots=True)
+class AcousticTrackingParams:
+    """Parameters for automatic source acoustic shift tracking (RT60 + DRR) & morphing."""
+
+    enabled: bool = True
+    window_hop_s: float = 1.5
+    rt60_change_threshold_s: float = 0.16
+    drr_change_threshold_db: float = 2.4
+    min_segment_s: float = 3.0
+    auto_adapt_wet_mix: bool = True
+    smooth_morphing: bool = True
+    morph_crossfade_ms: float = 400.0
+    sensitivity: int = 5  # 1 (fewest splits) .. 10 (most sensitive to speaker movement)
+
+    @classmethod
+    def from_sensitivity(
+        cls,
+        level: int,
+        *,
+        enabled: bool = True,
+        auto_adapt_wet_mix: bool = True,
+        smooth_morphing: bool = True,
+        morph_crossfade_ms: float = 400.0,
+    ) -> AcousticTrackingParams:
+        """Build balanced acoustic-shift thresholds from a 1..10 sensitivity slider."""
+        lvl = max(1, min(10, int(level)))
+        if lvl <= 5:
+            u = (lvl - 1) / 4.0
+            rt60_thr = 0.30 - 0.14 * u
+            drr_thr = 4.4 - 2.0 * u
+            min_seg = 5.0 - 2.0 * u
+            hop = 2.0 - 0.5 * u
+        else:
+            u = (lvl - 5) / 5.0
+            rt60_thr = 0.16 - 0.08 * u
+            drr_thr = 2.4 - 1.1 * u
+            min_seg = 3.0 - 1.2 * u
+            hop = 1.5 - 0.5 * u
+        return cls(
+            enabled=enabled,
+            window_hop_s=round(hop, 2),
+            rt60_change_threshold_s=round(rt60_thr, 3),
+            drr_change_threshold_db=round(drr_thr, 2),
+            min_segment_s=round(min_seg, 2),
+            auto_adapt_wet_mix=auto_adapt_wet_mix,
+            smooth_morphing=smooth_morphing,
+            morph_crossfade_ms=morph_crossfade_ms,
+            sensitivity=lvl,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AcousticTrackingParams:
+        return cls(
+            enabled=bool(data.get("enabled", True)),
+            window_hop_s=max(0.5, float(data.get("window_hop_s", 1.5))),
+            rt60_change_threshold_s=max(0.03, float(data.get("rt60_change_threshold_s", 0.15))),
+            drr_change_threshold_db=max(0.5, float(data.get("drr_change_threshold_db", 3.0))),
+            min_segment_s=max(1.0, float(data.get("min_segment_s", 3.0))),
+            auto_adapt_wet_mix=bool(data.get("auto_adapt_wet_mix", True)),
+            smooth_morphing=bool(data.get("smooth_morphing", True)),
+            morph_crossfade_ms=max(20.0, float(data.get("morph_crossfade_ms", 400.0))),
+            sensitivity=max(1, min(10, int(data.get("sensitivity", 5)))),
+        )

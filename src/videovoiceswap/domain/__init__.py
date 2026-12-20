@@ -8,6 +8,7 @@ from videovoiceswap.domain.markers import (
     VoiceMarker,
 )
 from videovoiceswap.domain.params import (
+    AcousticTrackingParams,
     AutomationConfig,
     DemucsParams,
     EnvironmentPreset,
@@ -22,6 +23,7 @@ from videovoiceswap.domain.params import (
 from videovoiceswap.domain.project import ProjectState
 
 __all__ = [
+    "AcousticTrackingParams",
     "AutomationConfig",
     "DemucsParams",
     "EnvironmentPreset",

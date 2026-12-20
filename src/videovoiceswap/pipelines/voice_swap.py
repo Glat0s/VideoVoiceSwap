@@ -42,6 +42,7 @@ class VoiceSwapResult:
     duration_s: float
     envelope: WaveformEnvelope
     separated_background_path: Path | None = None
+    separated_vocals_path: Path | None = None
 
 
 def _engine_model_key(engine: VCEngine) -> str:
@@ -116,6 +117,7 @@ def run_voice_swap_pipeline(
     engine = params.resolved_engine()
     active_key = _engine_model_key(engine)
     separated_bg_path: Path | None = None
+    separated_voc_path: Path | None = None
     effective_source_path = source_audio_path
 
     # Optional pre-VC lead vocal isolation using BS-RoFormer 3-stem separation.
@@ -139,6 +141,7 @@ def run_voice_swap_pipeline(
         )
         if voc_path is not None and voc_path.exists():
             effective_source_path = voc_path
+            separated_voc_path = voc_path
             separated_bg_path = bg_path
             _log("BS-RoFormer isolation complete (clean lead vocals ready; background cached).")
 
@@ -317,6 +320,7 @@ def run_voice_swap_pipeline(
             duration_s=float(stitched.shape[0]) / float(source_sr),
             envelope=envelope,
             separated_background_path=separated_bg_path,
+            separated_vocals_path=separated_voc_path,
         )
     finally:
         # Keep models warm in VRAM across runs unless user enabled auto_unload_models
