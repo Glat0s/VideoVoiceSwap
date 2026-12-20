@@ -82,16 +82,19 @@ def test_measure_drr_db_and_wet_mix_mapping() -> None:
     assert drr_far < 2.0
     assert drr_close > drr_far + 10.0
 
-    # Wet mix decreases monotonically with DRR and stays bounded [0.12, 0.80]
+    # Wet mix decreases monotonically with DRR and stays bounded [0.06, 0.48] (studio aux-send)
     w_close = drr_to_wet_mix(drr_close, 0.25)
-    w_mid = drr_to_wet_mix(6.0, 0.50)
+    w_mid = drr_to_wet_mix(6.0, 0.40)
     w_far = drr_to_wet_mix(drr_far, 1.0)
-    assert 0.12 <= w_close < w_mid < w_far <= 0.80
-    assert w_mid == pytest.approx(0.35, abs=0.01)
+    assert 0.06 <= w_close < w_mid < w_far <= 0.48
+    assert w_mid == pytest.approx(0.22, abs=0.01)
+
+    # Dry-room gate caps reverb <= 10% on truly dry close-mic recordings
+    assert drr_to_wet_mix(14.0, 0.14) <= 0.10
 
     # Fallback when DRR is None
-    assert 0.12 <= drr_to_wet_mix(None, 1.2) <= 0.80
-    assert drr_to_wet_mix(None, None) == pytest.approx(0.35)
+    assert 0.06 <= drr_to_wet_mix(None, 1.2) <= 0.48
+    assert drr_to_wet_mix(None, None) == pytest.approx(0.22)
 
 
 def test_postprocess_rir_adaptive_tail_preserves_long_rt60() -> None:
@@ -395,10 +398,76 @@ def test_adaptive_auto_rir_pipeline_detects_shift_and_adapts_wet_mix(app_config:
     assert m_wet.estimated_rt60 == pytest.approx(1.05)
     assert m_dry.estimated_drr_db == pytest.approx(13.5)
     assert m_wet.estimated_drr_db == pytest.approx(1.0)
-    assert m_dry.effects.rir_wet_mix < 0.25
-    assert m_wet.effects.rir_wet_mix > 0.45
+    assert m_dry.effects.rir_wet_mix < 0.15
+    assert m_wet.effects.rir_wet_mix > 0.30
+    assert m_wet.effects.rir_wet_mix <= 0.48
     assert m_dry.s2r_rir_path and Path(m_dry.s2r_rir_path).exists()
     assert m_wet.s2r_rir_path and Path(m_wet.s2r_rir_path).exists()
+
+
+def test_parallel_aux_send_convolution_preserves_unity_loudness() -> None:
+    from videovoiceswap.audio.effects import convolve_with_rir
+
+    sr = 44100
+    rng = np.random.default_rng(12)
+    dry = (rng.standard_normal(sr * 2) * 0.2).astype(np.float32)
+    rir = _make_synthetic_rir(16000, rt60_s=0.45, duration_s=0.8, tail_gain=0.06, seed=19)
+    dry_rms = float(np.sqrt(np.mean(dry * dry)))
+
+    # Across all wet levels (0..1.0), parallel aux-send must maintain unity loudness (~0 dB)
+    for wet in (0.0, 0.22, 0.45, 1.0):
+        out = convolve_with_rir(dry, sr, rir, 16000, wet_mix=wet)
+        assert out.shape == dry.shape
+        ratio = float(np.sqrt(np.mean(out * out))) / dry_rms
+        assert 0.85 <= ratio <= 1.15, f"Unexpected loudness shift at wet={wet}: ratio={ratio}"
+
+
+def test_residual_reverb_compensation_prevents_double_echo(app_config: AppConfig) -> None:
+    """When swapped voice already matches source room ambience, added reverb is throttled."""
+    sr = 16000
+    n = sr * 6
+    t = np.arange(n, dtype=np.float64) / float(sr)
+    carrier = np.sin(2.0 * np.pi * 420.0 * t) + 0.5 * np.sin(2.0 * np.pi * 920.0 * t)
+    env = np.zeros(n, dtype=np.float64)
+    for start_ms in range(100, 5600, 480):
+        s = int(start_ms * sr / 1000)
+        e = min(n, s + int(0.22 * sr))
+        env[s:e] = np.hanning(e - s)
+    dry_sig = (carrier * env * 0.7).astype(np.float32)
+
+    room_rir = _make_synthetic_rir(sr, rt60_s=0.50, duration_s=1.0, tail_gain=0.09, seed=8)
+    room_sig = np.convolve(dry_sig, room_rir)[:n].astype(np.float32)
+    room_sig *= 0.7 / max(1e-6, float(np.max(np.abs(room_sig))))
+
+    src_p = save_audio(app_config.tmp_dir / "src_room.wav", room_sig, sr)
+    swp_dry_p = save_audio(app_config.tmp_dir / "swp_clean_dry.wav", dry_sig, sr)
+    swp_wet_p = save_audio(app_config.tmp_dir / "swp_already_wet.wav", room_sig, sr)
+
+    mm = ModelManager(app_config)
+    res_from_dry = run_adaptive_auto_rir_pipeline(
+        config=app_config,
+        model_manager=mm,
+        source_audio_path=src_p,
+        swapped_audio_path=swp_dry_p,
+        default_room_dim=[6.0, 4.0, 2.8],
+        acoustic_tracking=AcousticTrackingParams(enabled=True, auto_adapt_wet_mix=True),
+        s2r_runner=_ShiftMockS2RRunner(sr),  # type: ignore[arg-type]
+    )
+    res_from_wet = run_adaptive_auto_rir_pipeline(
+        config=app_config,
+        model_manager=mm,
+        source_audio_path=src_p,
+        swapped_audio_path=swp_wet_p,
+        default_room_dim=[6.0, 4.0, 2.8],
+        acoustic_tracking=AcousticTrackingParams(enabled=True, auto_adapt_wet_mix=True),
+        s2r_runner=_ShiftMockS2RRunner(sr),  # type: ignore[arg-type]
+    )
+    assert res_from_dry.markers and res_from_wet.markers
+    # Already-reverberant swapped voice must receive dramatically less added wet reverb
+    assert (
+        res_from_wet.markers[0].effects.rir_wet_mix
+        < res_from_dry.markers[0].effects.rir_wet_mix * 0.5
+    )
 
 
 def test_step2_acoustics_and_preview_bundle_dry_and_auto(

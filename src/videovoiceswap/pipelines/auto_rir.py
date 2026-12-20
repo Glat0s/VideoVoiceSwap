@@ -11,13 +11,17 @@ from pathlib import Path
 
 import numpy as np
 
-from videovoiceswap.audio.io import load_audio, save_audio
+from videovoiceswap.audio.io import load_audio, resample_audio, save_audio
 from videovoiceswap.config import AppConfig
 from videovoiceswap.domain.markers import RirMarker, RirMode, SegmentEffects, SimulatedRirParams
 from videovoiceswap.domain.params import AcousticTrackingParams, SceneDetectParams
 from videovoiceswap.models.acoustic_tracker import AcousticProfile, analyze_acoustic_trajectory
 from videovoiceswap.models.manager import LogCallback, ModelManager, ProgressCallback
-from videovoiceswap.models.rt60 import drr_to_wet_mix, estimate_rt60_blind_array
+from videovoiceswap.models.rt60 import (
+    drr_to_wet_mix,
+    estimate_rt60_blind_array,
+    estimate_speech_drr_proxy,
+)
 from videovoiceswap.models.scenedetect import SCENEDETECT_AVAILABLE, detect_scene_cuts
 from videovoiceswap.models.speech2rir import Speech2RIRRunner, calibrate_rir_to_target_rt60
 
@@ -63,16 +67,29 @@ def build_segment_bounds(
     return bounds
 
 
+def _measure_swapped_baseline(swapped_path: Path) -> tuple[float | None, float | None]:
+    """Quickly measure swapped voice's own baseline (RT60, DRR) for double-reverb prevention."""
+    try:
+        swp, swp_sr = load_audio(swapped_path, mono=True)
+        rt60 = estimate_rt60_blind_array(swp, swp_sr)
+        swp_8k = resample_audio(swp, swp_sr, 8000) if swp_sr != 8000 else swp
+        drr = estimate_speech_drr_proxy(swp_8k, fs=8000)
+        return rt60, drr
+    except Exception:
+        return None, None
+
+
 def run_global_s2r_pipeline(
     *,
     config: AppConfig,
     model_manager: ModelManager,
     source_audio_path: Path,
+    swapped_audio_path: Path | None = None,
     s2r_runner: Speech2RIRRunner | None = None,
     progress_callback: ProgressCallback | None = None,
     log_callback: LogCallback | None = None,
 ) -> tuple[Path, float | None]:
-    """Estimate a single global Speech2RIR impulse response + Schroeder RT60 from source audio."""
+    """Estimate a single calibrated global Speech2RIR impulse response + RT60 from source audio."""
 
     def _progress(val: int, desc: str) -> None:
         if progress_callback:
@@ -80,6 +97,11 @@ def run_global_s2r_pipeline(
 
     _progress(5, "Loading source audio for Speech2RIR...")
     audio, sr = load_audio(source_audio_path, mono=True)
+
+    swapped_rt60: float | None = None
+    swapped_drr: float | None = None
+    if swapped_audio_path is not None and swapped_audio_path.exists():
+        swapped_rt60, swapped_drr = _measure_swapped_baseline(swapped_audio_path)
 
     runner = s2r_runner
     managed = False
@@ -97,12 +119,37 @@ def run_global_s2r_pipeline(
         results = runner.estimate_rir_batch([audio], sr)
         res = results[0]
 
-        # Calibrate global Speech2RIR tail to fast MLE RT60 to eliminate neural noise floor
+        # Calibrate global Speech2RIR tail to fast MLE RT60 (compensating residual swapped reverb)
         fast_rt60 = estimate_rt60_blind_array(audio, sr)
         eff_rt60 = fast_rt60 if fast_rt60 is not None else res.estimated_rt60
+        cal_target = eff_rt60
+        swp_is_reverberant = (
+            swapped_rt60 is not None
+            and np.isfinite(swapped_rt60)
+            and (
+                (
+                    swapped_drr is not None
+                    and np.isfinite(swapped_drr)
+                    and swapped_drr < 8.0
+                    and swapped_rt60 > 0.20
+                )
+                or (swapped_drr is None and swapped_rt60 > 0.35)
+                or swapped_rt60 > 0.45
+            )
+        )
+        if cal_target is not None and swp_is_reverberant:
+            assert swapped_rt60 is not None
+            if cal_target <= swapped_rt60 + 0.06:
+                cal_target = max(0.12, cal_target * 0.60)
+            else:
+                swp_excess = max(0.0, swapped_rt60 - 0.18)
+                cal_target = float(
+                    np.sqrt(max(0.01, cal_target * cal_target - swp_excess * swp_excess))
+                )
+
         rir_wf = (
-            calibrate_rir_to_target_rt60(res.rir_waveform, res.sample_rate, eff_rt60)
-            if eff_rt60 is not None
+            calibrate_rir_to_target_rt60(res.rir_waveform, res.sample_rate, cal_target)
+            if cal_target is not None
             else res.rir_waveform
         )
 
@@ -218,7 +265,8 @@ def run_adaptive_auto_rir_pipeline(
     scene_detect_params: SceneDetectParams | None = None,
     acoustic_tracking: AcousticTrackingParams | None = None,
     preseparated_vocals_path: Path | None = None,
-    base_wet_mix: float = 0.35,
+    swapped_audio_path: Path | None = None,
+    base_wet_mix: float = 0.22,
     s2r_runner: Speech2RIRRunner | None = None,
     progress_callback: ProgressCallback | None = None,
     log_callback: LogCallback | None = None,
@@ -280,6 +328,22 @@ def run_adaptive_auto_rir_pipeline(
     if cancel_event and cancel_event.is_set():
         raise InterruptedError("Auto-RIR cancelled by user.")
 
+    # Measure swapped voice's own baseline (RT60, DRR) (~5 ms GPU) so we never double-reverb
+    swapped_baseline_rt60: float | None = None
+    swapped_baseline_drr: float | None = None
+    if swapped_audio_path is not None and swapped_audio_path.exists():
+        swapped_baseline_rt60, swapped_baseline_drr = _measure_swapped_baseline(swapped_audio_path)
+        if (
+            swapped_baseline_rt60 is not None
+            and swapped_baseline_drr is not None
+            and swapped_baseline_drr < 8.0
+            and swapped_baseline_rt60 > 0.20
+        ):
+            _log(
+                f"Swapped voice already has room ambience (RT60≈{swapped_baseline_rt60:.2f}s, "
+                f"DRR≈{swapped_baseline_drr:+.1f}dB) — compensating reverb to avoid double-echo."
+            )
+
     runner = s2r_runner
     managed = False
     if runner is None:
@@ -308,6 +372,8 @@ def run_adaptive_auto_rir_pipeline(
                 tracking,
                 hard_cuts_s=effective_cuts if want_scenes and effective_cuts else None,
                 base_wet_mix=base_wet_mix,
+                swapped_baseline_rt60=swapped_baseline_rt60,
+                swapped_baseline_drr_db=swapped_baseline_drr,
                 progress_callback=lambda v, d: _progress(26 + int(v * 0.68), d),
                 cancel_event=cancel_event,
             )

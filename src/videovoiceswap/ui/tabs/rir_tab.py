@@ -220,13 +220,13 @@ class RirTab(QWidget):
         gw_lbl = QLabel("Room Reverb Blend:")
         gw_lbl.setToolTip(
             "Controls how strongly the estimated static room echo is blended with the voice.\n"
-            "25%-45% sounds most natural for spoken dialogue."
+            "15%-30% sounds most natural for spoken dialogue in parallel aux-send mode."
         )
         self.s2r_wet_slider = QSlider(Qt.Orientation.Horizontal)
         self.s2r_wet_slider.setRange(0, 100)
-        self.s2r_wet_slider.setValue(35)
+        self.s2r_wet_slider.setValue(22)
         self.s2r_wet_slider.setToolTip(gw_lbl.toolTip())
-        self.s2r_wet_label = QLabel("35%")
+        self.s2r_wet_label = QLabel("22%")
         gw_row.addWidget(gw_lbl)
         gw_row.addWidget(self.s2r_wet_slider, 1)
         gw_row.addWidget(self.s2r_wet_label)

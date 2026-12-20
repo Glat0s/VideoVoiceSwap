@@ -10,9 +10,9 @@ from pathlib import Path
 
 import numpy as np
 import pyroomacoustics as pra
+import scipy.signal as scipy_signal
 from pedalboard import (
     Compressor,
-    Convolution,
     Gain,
     HighpassFilter,
     HighShelfFilter,
@@ -86,30 +86,76 @@ def convolve_with_rir(
     sr: int,
     rir_waveform: np.ndarray,
     rir_sr: int,
-    wet_mix: float = 1.0,
+    wet_mix: float = 0.25,
 ) -> np.ndarray:
-    """Convolve audio with an RIR waveform in memory and blend dry/wet."""
-    if audio.size == 0:
-        return audio.astype(np.float32, copy=False)
+    """Apply natural unity-loudness parallel aux-send RIR convolution in memory.
+
+    Separates the early reflections + diffuse tail (>2.5 ms) from the direct spike,
+    L2-normalizes the reverberant IR so loudness is invariant to sample rate and IR length,
+    convolves via fast overlap-add FFT (``scipy.signal.oaconvolve``), and blends in
+    constant-energy parallel aux-send mode ``(dry + wet * reverb) / sqrt(1 + wet^2)``.
+    """
+    dry = np.asarray(audio, dtype=np.float32)
+    if dry.size == 0:
+        return dry
 
     wet = float(np.clip(wet_mix, 0.0, 1.0))
-    if wet <= 0.0:
-        return audio.astype(np.float32, copy=True)
+    if wet <= 0.0 or sr <= 0:
+        return dry.copy()
 
-    rir = np.asarray(rir_waveform, dtype=np.float32)
+    rir = np.asarray(rir_waveform, dtype=np.float32).squeeze()
     if rir.ndim > 1:
         rir = np.mean(rir, axis=1, dtype=np.float32)
-    if rir_sr != sr:
+    if rir.size == 0 or not np.all(np.isfinite(rir)):
+        return dry.copy()
+    if rir_sr != sr and rir_sr > 0:
         rir = resample_audio(rir, rir_sr, sr)
 
-    pb_in, was_2d = _to_pedalboard_layout(audio)
-    board = Pedalboard([Convolution(rir, sample_rate=sr)])
-    convolved = _from_pedalboard_layout(board(pb_in, sample_rate=sr), was_2d)
+    # Align direct-sound peak to sample 0
+    peak_idx = int(np.argmax(np.abs(rir)))
+    if peak_idx > 0:
+        rir = rir[peak_idx:]
 
-    min_len = min(audio.shape[0], convolved.shape[0])
-    dry = audio[:min_len].astype(np.float32, copy=False)
-    wet_sig = convolved[:min_len]
-    mixed = (1.0 - wet) * dry + wet * wet_sig
+    # Strip the direct spike (0..2.5 ms) so the parallel aux send carries ONLY room
+    # reflections + tail (zero comb-filtering or phase cancellation with dry voice).
+    dir_samples = min(rir.size, max(1, int(round(0.0025 * sr))))
+    if rir.size <= dir_samples + 4:
+        return dry.copy()
+
+    reverb_ir = rir.astype(np.float32, copy=True)
+    reverb_ir[:dir_samples] = 0.0
+    ramp_len = min(reverb_ir.size - dir_samples, max(4, int(round(0.0015 * sr))))
+    if ramp_len > 0:
+        reverb_ir[dir_samples : dir_samples + ramp_len] *= (
+            np.sin(np.linspace(0.0, np.pi / 2.0, ramp_len, dtype=np.float32)) ** 2
+        )
+
+    rev_norm = float(np.linalg.norm(reverb_ir))
+    if rev_norm <= 1e-7:
+        return dry.copy()
+    reverb_ir /= rev_norm
+
+    n_samples = dry.shape[0]
+    if dry.ndim == 1:
+        wet_tail = scipy_signal.oaconvolve(dry, reverb_ir, mode="full")[:n_samples].astype(
+            np.float32, copy=False
+        )
+    else:
+        wet_tail = np.empty_like(dry, dtype=np.float32)
+        for ch in range(dry.shape[1]):
+            wet_tail[:, ch] = scipy_signal.oaconvolve(dry[:, ch], reverb_ir, mode="full")[
+                :n_samples
+            ].astype(np.float32, copy=False)
+
+    # Gently align wet tail RMS to dry RMS so tonal RIR resonances stay predictable
+    dry_rms = float(np.sqrt(np.mean(dry * dry)))
+    wet_rms = float(np.sqrt(np.mean(wet_tail * wet_tail)))
+    if dry_rms > 1e-5 and wet_rms > 1e-5:
+        wet_tail = wet_tail * float(np.clip(dry_rms / wet_rms, 0.4, 2.0))
+
+    # Constant-energy parallel aux-send mix preserves unity vocal loudness (0 dB shift)
+    norm_factor = float(1.0 / np.sqrt(1.0 + wet * wet))
+    mixed = (dry + wet * wet_tail) * norm_factor
     return mixed.astype(np.float32, copy=False)
 
 

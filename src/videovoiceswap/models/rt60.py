@@ -6,6 +6,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
+import scipy.signal as scipy_signal
 import torch
 
 from videovoiceswap.audio.io import load_audio, resample_audio
@@ -88,34 +89,54 @@ def measure_drr_db_from_rir(rir: np.ndarray, sr: int, direct_ms: float = 4.0) ->
     return float(np.clip(drr_db, -15.0, 30.0))
 
 
+def _bandpass_speech(audio: np.ndarray, fs: int) -> np.ndarray:
+    """Zero-phase 300-3400 Hz speech-band filter to reject hum, rumble, and music bleed."""
+    arr = np.asarray(audio, dtype=np.float64)
+    if arr.size < 48 or fs < 1200:
+        return arr.astype(np.float32, copy=False)
+    nyq = 0.5 * float(fs)
+    lo = 300.0 / nyq
+    hi = min(3400.0, 0.45 * float(fs)) / nyq
+    if not (0.0 < lo < hi < 1.0):
+        return arr.astype(np.float32, copy=False)
+    sos = scipy_signal.butter(4, [lo, hi], btype="bandpass", output="sos")
+    return scipy_signal.sosfiltfilt(sos, arr).astype(np.float32, copy=False)
+
+
 def drr_to_wet_mix(
     drr_db: float | None,
     rt60_s: float | None = None,
     *,
-    base_wet: float = 0.35,
+    base_wet: float = 0.22,
 ) -> float:
-    """Map acoustic DRR (dB) and optional RT60 (s) to a natural RIR wet/dry mix [0.12, 0.80].
+    """Map acoustic DRR (dB) and optional RT60 (s) to natural studio aux-send reverb [0.06, 0.48].
 
-    - Close-miked / high DRR (>= +14 dB) -> subtle ~12-16% wet reverb.
-    - Normal room distance (~+6 dB) -> balanced `base_wet` (~35%).
-    - Distant / diffuse speaker (<= -4 dB) -> rich ~63-80% wet reverb.
+    Calibrated for unity-RMS parallel aux-send convolution:
+    - Close-miked / dry studio (DRR >= +14 dB, RT60 < 0.20s) -> subtle ~6-10% reverb.
+    - Normal indoor room (DRR ≈ +6 dB, RT60 ≈ 0.35-0.45s) -> natural `base_wet` (~20-24%).
+    - Live room / mid-far speaker (DRR ≈ 0..+2 dB) -> ~28-34% reverb.
+    - Distant / reverberant hall (DRR <= -4 dB, RT60 >= 1.0s) -> rich ~40-48% reverb.
     """
     has_drr = drr_db is not None and np.isfinite(drr_db)
     has_rt60 = rt60_s is not None and np.isfinite(rt60_s)
 
     if has_drr:
         assert drr_db is not None
-        wet = base_wet + (6.0 - float(drr_db)) * 0.028
+        wet = base_wet + (6.0 - float(drr_db)) * 0.016
         if has_rt60:
             assert rt60_s is not None
-            wet += float(np.clip((float(rt60_s) - 0.5) * 0.08, -0.06, 0.10))
+            wet += float(np.clip((float(rt60_s) - 0.40) * 0.08, -0.04, 0.08))
     elif has_rt60:
         assert rt60_s is not None
-        wet = base_wet + float(np.clip((float(rt60_s) - 0.5) * 0.20, -0.15, 0.30))
+        wet = base_wet + float(np.clip((float(rt60_s) - 0.40) * 0.16, -0.10, 0.22))
     else:
         wet = base_wet
 
-    return float(np.clip(round(wet, 3), 0.12, 0.80))
+    # Automatic dry-room gate: don't force audible echo onto truly dry close-mic recordings
+    if has_rt60 and rt60_s is not None and rt60_s < 0.18 and (not has_drr or (drr_db or 0.0) >= 10.0):
+        wet = min(wet, 0.10)
+
+    return float(np.clip(round(wet, 3), 0.06, 0.48))
 
 
 @torch.inference_mode()
@@ -126,13 +147,14 @@ def fast_blind_rt60_frames(
     frame_s: float = 0.20,
     hop_s: float = 0.05,
     bisect_steps: int = 16,
+    bandpass: bool = True,
     device: torch.device | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Vectorized PyTorch (GPU/CPU) Löllmann MLE blind RT60 estimator per overlapping frame.
+    """Vectorized PyTorch (GPU/CPU) noise-robust Löllmann MLE blind RT60 per overlapping frame.
 
-    Solves ``sum(n * exp(u * n) * x_n^2) / sum(exp(u * n) * x_n^2) = (L - 1) / 2``
-    with log-sum-exp stabilization in 16 exact bisection steps (<0.002s RT60 precision,
-    zero divergence, >100x faster than iterative CPU BlindRT60).
+    Conditions the track with a 300-3400 Hz speech bandpass filter and subtracts the
+    estimated stationary background noise floor in power domain so room tone and music
+    beds do not artificially inflate RT60.
 
     Returns ``(frame_center_times_s, frame_rt60_s, frame_rms)``.
     """
@@ -145,24 +167,37 @@ def fast_blind_rt60_frames(
         empty = np.array([], dtype=np.float32)
         return empty, empty, empty
 
+    if bandpass:
+        arr = _bandpass_speech(arr, fs)
+
     dev = device or get_best_device()
     x = torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32)).to(dev)
     frames = x.unfold(0, frame_len, hop_len)  # (F, L)
-    rms = torch.sqrt(torch.mean(frames * frames, dim=1))
+    frame_power = torch.mean(frames * frames, dim=1)
+    rms = torch.sqrt(frame_power)
+
+    # Estimate stationary noise floor (5th percentile of frame power, gently capped so
+    # real reverberant tails in live rooms are never mistaken for background noise)
+    n_frames = frames.shape[0]
+    noise_power = 0.0
+    if n_frames >= 10:
+        p05 = float(torch.quantile(frame_power, 0.05).item())
+        p90 = float(torch.quantile(frame_power, 0.90).item())
+        noise_power = min(p05, p90 * 0.10)
 
     c60 = float(6.0 * np.log(10.0))  # 13.815510558
     u_min = c60 / (float(fs) * 4.0)
     u_max = c60 / (float(fs) * 0.05)
 
-    n_frames = frames.shape[0]
     n_idx = torch.arange(frame_len, device=dev, dtype=torch.float32)
     target_mean_n = 0.5 * float(frame_len - 1)
     rt60_out = torch.full((n_frames,), float("nan"), device=dev, dtype=torch.float32)
 
     chunk_sz = 2048
+    noise_sub = 0.50 * noise_power
     for s in range(0, n_frames, chunk_sz):
         e = min(n_frames, s + chunk_sz)
-        x2 = frames[s:e] * frames[s:e] + 1e-12
+        x2 = torch.clamp(frames[s:e] * frames[s:e] - noise_sub, min=1e-12)
         log_x2 = torch.log(x2)
         bsz = e - s
 
@@ -189,12 +224,14 @@ def fast_blind_rt60_frames(
     return times, rt60_out.cpu().numpy(), rms.cpu().numpy()
 
 
-def estimate_speech_drr_proxy(audio_8k: np.ndarray, *, fs: int = 8000) -> float | None:
-    """Estimate pause-invariant Direct-to-Reverberant Ratio (dB) from 40ms speech offset drops.
+def estimate_speech_drr_proxy(
+    audio_8k: np.ndarray, *, fs: int = 8000, bandpass: bool = True
+) -> float | None:
+    """Estimate noise-robust Direct-to-Reverberant Ratio (dB) from 40ms speech offset drops.
 
-    Measures the steepness of energy drops immediately following active speech peaks over 40 ms:
-    close-miked/dry speech drops sharply (+6..+24 dB DRR); distant/reverberant speech smears
-    into the 40 ms tail (-10..+1 dB DRR), independent of pause durations.
+    Operates on the 300-3400 Hz speech band after stationary noise-floor subtraction,
+    measuring the steepest downward syllable-offset energy drops (p85) so continuous
+    speech and room tone do not falsely bias normal rooms toward negative DRR.
     """
     arr = np.asarray(audio_8k, dtype=np.float64)
     if arr.ndim > 1:
@@ -206,6 +243,9 @@ def estimate_speech_drr_proxy(audio_8k: np.ndarray, *, fs: int = 8000) -> float 
     if n < win + (step + 4) * hop or fs <= 0:
         return None
 
+    if bandpass:
+        arr = _bandpass_speech(arr, fs).astype(np.float64)
+
     x2 = arr * arr
     cs = np.concatenate(([0.0], np.cumsum(x2)))
     starts = np.arange(0, n - win + 1, hop)
@@ -214,18 +254,25 @@ def estimate_speech_drr_proxy(audio_8k: np.ndarray, *, fs: int = 8000) -> float 
     if peak_p <= 1e-10:
         return None
 
-    env_db = 10.0 * np.log10(np.maximum(env_p / peak_p, 1e-6))
+    # Subtract stationary background noise floor before computing log envelope
+    bg_p = min(float(np.percentile(env_p, 8)), peak_p * 0.20)
+    env_clean = np.maximum(env_p - 0.85 * bg_p, 1e-12)
+    peak_clean = float(np.max(env_clean))
+    if peak_clean <= 1e-10:
+        return None
+
+    env_db = 10.0 * np.log10(np.maximum(env_clean / peak_clean, 1e-6))
     if env_db.size <= step + 2:
         return None
 
-    active_starts = (env_db[:-step] > -18.0) & (env_db[1 : -step + 1] < env_db[:-step])
+    active_starts = (env_db[:-step] > -16.0) & (env_db[1 : -step + 1] < env_db[:-step])
     drops = env_db[:-step] - env_db[step:]
     falling = drops[active_starts & (drops > 0.5)]
     if falling.size < 3:
         return None
 
-    drop_40ms = float(np.percentile(falling, 80))
-    return float(np.clip((drop_40ms - 8.5) * 1.15, -10.0, 24.0))
+    drop_40ms = float(np.percentile(falling, 85))
+    return float(np.clip((drop_40ms - 7.0) * 1.10, -10.0, 24.0))
 
 
 def select_active_speech_window(
@@ -310,7 +357,7 @@ def estimate_rt60_blind_array(
         floor = max(1e-4, peak_rms * float(10.0 ** (-35.0 / 20.0)))
         valid = rt60_frames[np.isfinite(rt60_frames) & (rms_frames >= floor * 0.5)]
         if valid.size >= 3:
-            rt60_val = float(np.percentile(valid, 35))
+            rt60_val = float(np.percentile(valid, 25))
         elif BLIND_RT60_AVAILABLE and BlindRT60 is not None:
             estimator = BlindRT60(fs=work_sr)
             rt60_val = float(estimator.estimate(window, work_sr))

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import scipy.signal as scipy_signal
 import torch
 import torch.nn as nn
 import torchaudio
@@ -177,20 +178,24 @@ def calibrate_rir_to_target_rt60(
     sr: int,
     target_rt60: float,
     *,
+    target_drr_db: float | None = None,
     max_rir_len_s: float = 2.0,
 ) -> np.ndarray:
     """Shape a predicted Speech2RIR tail to match a measured physical RT60 cleanly.
 
-    Preserves Speech2RIR's direct peak and early reflections (0..20 ms) so authentic room
-    coloration is kept, suppresses flat neural decoder noise floors, extends short neural
-    RIRs smoothly when ``target_rt60`` is longer than the raw buffer, and guarantees exact
-    decay matching ``target_rt60``.
+    Improvements over naive neural RIR playback:
+    1. Keeps the direct impulse sharp (0..2.5 ms) and tames noisy neural early reflections
+       (2.5..25 ms) so the room never sounds hollow or comb-filtered.
+    2. Extends short neural RIRs via decorrelated, spectrally-matched diffuse noise
+       instead of repeating tail slices (eliminating periodic slapback/flutter echo).
+    3. Applies exact Sabine exponential decay matching ``target_rt60`` plus progressive
+       high-frequency air/wall absorption damping so sibilants decay warmly.
     """
     arr = np.asarray(rir, dtype=np.float32).squeeze()
     if arr.ndim != 1 or arr.size < max(16, int(0.02 * sr)) or not np.all(np.isfinite(arr)):
         return np.array([1.0], dtype=np.float32)
 
-    rt60 = float(np.clip(target_rt60, 0.08, 3.0))
+    rt60 = float(np.clip(target_rt60, 0.08, 2.5))
     peak = float(np.max(np.abs(arr)))
     if peak <= 1e-7:
         return np.array([1.0], dtype=np.float32)
@@ -199,63 +204,124 @@ def calibrate_rir_to_target_rt60(
     peak_idx = int(np.argmax(np.abs(arr)))
     arr = (arr[peak_idx:] / peak).astype(np.float32, copy=True)
 
+    direct_end = min(arr.size - 1, max(4, int(round(0.0025 * sr))))
+    early_end = min(arr.size - 1, max(direct_end + 8, int(round(0.025 * sr))))
+
     # Target RIR duration (~1.35 * RT60 captures > -80 dB decay cleanly)
     target_len = max(
         int(0.25 * sr),
         min(int(max_rir_len_s * sr), int(round(rt60 * 1.35 * sr))),
     )
     if arr.size < target_len:
-        # Smoothly synthesize diffuse late tail extension using mirrored/phase-varied tail texture
+        # Synthesize a decorrelated, spectrally-matched diffuse late tail (zero slapback!)
         rng = np.random.default_rng(1337)
-        tail_src_start = min(arr.size - 1, int(0.03 * sr))
-        src_tail = arr[tail_src_start:]
-        if src_tail.size < 64:
-            src_tail = rng.standard_normal(max(256, target_len - arr.size)).astype(np.float32) * 0.05
-        # Tile reversed/alternating copies with slight random sign flips to prevent periodicity
-        ext_parts: list[np.ndarray] = [arr]
-        total = arr.size
-        flip = True
-        while total < target_len:
-            seg = src_tail[::-1].copy() if flip else src_tail.copy()
-            flip = not flip
-            # Soft decorrelation via random low-level sign/envelope modulation
-            seg *= (0.85 + 0.30 * rng.random(seg.size)).astype(np.float32)
-            ext_parts.append(seg)
-            total += seg.size
-        arr = np.concatenate(ext_parts)[:target_len]
+        src_tail = arr[early_end:].astype(np.float64)
+        ext_len = target_len - arr.size
+        xfade = min(arr.size - early_end, max(16, int(round(0.015 * sr))))
+        synth_len = ext_len + xfade
+        white = rng.standard_normal(synth_len)
+
+        if src_tail.size >= 64:
+            # Match smoothed magnitude spectrum of Speech2RIR's natural room tail
+            n_fft = 256
+            hop = 128
+            n_frames = max(1, (src_tail.size - n_fft) // hop + 1)
+            win_h = np.hanning(n_fft)
+            mag_acc = np.zeros(n_fft // 2 + 1, dtype=np.float64)
+            for f_i in range(n_frames):
+                seg = src_tail[f_i * hop : f_i * hop + n_fft]
+                if seg.size < n_fft:
+                    seg = np.pad(seg, (0, n_fft - seg.size))
+                mag_acc += np.abs(np.fft.rfft(seg * win_h))
+            mag_env = mag_acc / float(n_frames)
+            mag_env /= max(1e-9, float(np.sqrt(np.mean(mag_env * mag_env))))
+
+            # Apply spectral envelope to decorrelated white noise in frequency domain
+            w_spec = np.fft.rfft(white)
+            freqs_src = np.linspace(0.0, 1.0, mag_env.size)
+            freqs_dst = np.linspace(0.0, 1.0, w_spec.size)
+            shaped_env = np.interp(freqs_dst, freqs_src, mag_env)
+            diffuse = np.fft.irfft(w_spec * shaped_env, n=synth_len)
+            tail_rms = float(np.sqrt(np.mean(src_tail[-min(src_tail.size, 512) :] ** 2)))
+            diff_rms = float(np.sqrt(np.mean(diffuse * diffuse)))
+            if diff_rms > 1e-9 and tail_rms > 1e-9:
+                diffuse *= tail_rms / diff_rms
+        else:
+            diffuse = white * 0.03
+
+        out_buf = np.empty(target_len, dtype=np.float32)
+        out_buf[: arr.size] = arr
+        if xfade > 0:
+            t_xf = np.linspace(0.0, np.pi / 2.0, xfade, dtype=np.float64)
+            out_buf[arr.size - xfade : arr.size] = (
+                arr[-xfade:].astype(np.float64) * (np.cos(t_xf) ** 2)
+                + diffuse[:xfade] * (np.sin(t_xf) ** 2)
+            ).astype(np.float32)
+            out_buf[arr.size :] = diffuse[xfade:].astype(np.float32)
+        else:
+            out_buf[arr.size :] = diffuse[:ext_len].astype(np.float32)
+        arr = out_buf
     else:
         arr = arr[:target_len].copy()
 
-    # Keep direct peak + early reflections (0..20ms) untouched; shape tail from 20ms onward
-    early_end = min(arr.size - 1, int(round(0.020 * sr)))
     if arr.size <= early_end + 16:
         return arr
 
-    # Compute smoothed local RMS envelope of the tail (20ms moving window)
+    # 1. Tame overly dense neural early reflections (2.5..25 ms) so dry voice stays crisp
+    early_slice = arr[direct_end:early_end].astype(np.float64)
+    early_rms = float(np.sqrt(np.mean(early_slice * early_slice))) if early_slice.size else 0.0
+    max_early_rms = 0.055 if rt60 <= 0.65 else 0.075
+    if early_rms > max_early_rms:
+        early_slice *= max_early_rms / early_rms
+        arr[direct_end:early_end] = early_slice.astype(np.float32)
+        early_rms = max_early_rms
+
+    # 2. Compute smoothed local RMS envelope of the late tail (20 ms moving window)
     win = max(16, int(round(0.020 * sr)))
     tail = arr[early_end:].astype(np.float64)
     kernel = np.ones(win, dtype=np.float64) / float(win)
     cur_env = np.sqrt(np.maximum(np.convolve(tail * tail, kernel, mode="same"), 1e-12))
 
-    # Anchor target decay envelope smoothly to the early-reflection energy right at 20ms
-    anchor = float(np.clip(cur_env[0], 0.03, 0.22))
+    # Anchor diffuse tail smoothly to realistic indoor levels (prevents bloated neural noise)
+    raw_anchor = min(float(cur_env[0]), early_rms if early_rms > 1e-5 else float(cur_env[0]))
+    anchor = float(np.clip(raw_anchor, 0.015, 0.060))
     t_tail = np.arange(tail.size, dtype=np.float64) / float(sr)
     # Exact Sabine/Schroeder amplitude decay: -60 dB at t = rt60 -> exp(-6.907755 * t / rt60)
     target_env = anchor * np.exp(-6.907755278982137 * t_tail / rt60)
 
-    # Shape tail smoothly while capping gain so quiet noise is never amplified
-    gain = np.clip(target_env / np.maximum(cur_env, 1e-6), 0.0, 2.5)
-    # 5ms cosine ramp at early_end so gain transitions smoothly from 1.0 -> gain
+    gain = np.clip(target_env / np.maximum(cur_env, 1e-6), 0.0, 2.0)
     ramp = min(tail.size, max(8, int(round(0.005 * sr))))
     alpha = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, ramp)))
     gain[:ramp] = (1.0 - alpha) + alpha * gain[:ramp]
-
     shaped_tail = tail * gain
-    # Smooth 20ms cosine fade-out at the very end to guarantee zero end-of-buffer click
+
+    # 3. Progressive high-frequency air/wall absorption damping on late tail (warmer, natural room)
+    if shaped_tail.size >= 48 and sr >= 4000:
+        fc_hz = min(2800.0, 0.35 * float(sr))
+        sos_lp = scipy_signal.butter(2, fc_hz / (0.5 * float(sr)), btype="lowpass", output="sos")
+        warm_tail = scipy_signal.sosfiltfilt(sos_lp, shaped_tail)
+        t_damp = max(0.12, 0.55 * rt60)
+        damp_mix = 0.85 * (1.0 - np.exp(-t_tail / t_damp))
+        shaped_tail = (1.0 - damp_mix) * shaped_tail + damp_mix * warm_tail
+
+    # Smooth 20 ms cosine fade-out at the very end to guarantee zero end-of-buffer click
     fade = min(shaped_tail.size, max(16, int(round(0.020 * sr))))
     shaped_tail[-fade:] *= np.cos(np.linspace(0.0, np.pi / 2.0, fade)) ** 2
-
     arr[early_end:] = shaped_tail.astype(np.float32)
+
+    # 4. Enforce clean direct-to-reverb balance inside the RIR without altering tail RT60 slope
+    e_dir = float(np.sum(arr[:direct_end].astype(np.float64) ** 2))
+    e_rev = float(np.sum(arr[direct_end:].astype(np.float64) ** 2))
+    if e_dir > 1e-12 and e_rev > 1e-12:
+        desired_drr = (
+            float(np.clip(target_drr_db, 1.0, 10.0))
+            if target_drr_db is not None and np.isfinite(target_drr_db)
+            else float(np.clip(7.5 - 5.0 * rt60, 1.5, 9.5))
+        )
+        desired_ratio = 10.0 ** (desired_drr / 10.0)
+        scale_rev = float(np.clip(np.sqrt(e_dir / (e_rev * desired_ratio)), 0.25, 1.5))
+        arr[direct_end:] = (arr[direct_end:].astype(np.float64) * scale_rev).astype(np.float32)
+
     final_peak = float(np.max(np.abs(arr)))
     return (arr / max(final_peak, 1e-7)).astype(np.float32, copy=False)
 

@@ -81,7 +81,7 @@ class SegmentEffects:
     compressor_ratio: float = 3.0
     low_shelf_db: float = 0.0
     high_shelf_db: float = 0.0
-    rir_wet_mix: float = 0.35  # 0.0 (dry) .. 1.0 (fully wet); 35% sounds natural for speech
+    rir_wet_mix: float = 0.22  # 0.0 (dry) .. 1.0 (wet aux send); 22% matches a natural room
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -99,7 +99,7 @@ class SegmentEffects:
             compressor_ratio=float(data.get("compressor_ratio", 3.0)),
             low_shelf_db=float(data.get("low_shelf_db", 0.0)),
             high_shelf_db=float(data.get("high_shelf_db", 0.0)),
-            rir_wet_mix=float(data.get("rir_wet_mix", 0.35)),
+            rir_wet_mix=float(data.get("rir_wet_mix", 0.22)),
         )
 
 

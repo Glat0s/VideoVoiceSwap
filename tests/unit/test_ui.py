@@ -107,7 +107,7 @@ def test_final_mix_apply_fx_to_all_and_reset(qtbot: Any) -> None:
     assert m2.effects.highpass_enabled is True
 
     tab._reset_selected_fx()
-    assert m1.effects.rir_wet_mix == pytest.approx(0.35)
+    assert m1.effects.rir_wet_mix == pytest.approx(0.22)
     assert m1.effects.highpass_enabled is False
 
 
