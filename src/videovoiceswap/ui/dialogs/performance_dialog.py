@@ -231,11 +231,12 @@ class PerformanceDialog(QDialog):
         load_group = QGroupBox("When Loading a Source Video")
         load_layout = QVBoxLayout(load_group)
 
-        self.auto_rt60_cb = QCheckBox("Auto-estimate source room RT60 on video load (BlindRT60)")
+        self.auto_rt60_cb = QCheckBox("Auto-estimate source room RT60 on video load (Fast GPU MLE)")
         self.auto_rt60_cb.setChecked(auto_cfg.auto_estimate_rt60_on_load)
         self.auto_rt60_cb.setToolTip(
-            "Runs fast 16 kHz BlindRT60 automatically when opening a video.\n"
-            "Disable for faster video loading (you can still click 'Estimate Source RT60' in Step 2 anytime)."
+            "Runs fast vectorized GPU/CPU RT60 estimation (~5 ms) when opening a video so Step 2 "
+            "immediately shows your room acoustic status.\n"
+            "Disable if you prefer zero analysis on video load."
         )
         load_layout.addWidget(self.auto_rt60_cb)
 
@@ -293,14 +294,25 @@ class PerformanceDialog(QDialog):
         wf_layout.addWidget(self.auto_scenes_cb)
 
         self.auto_acoustics_cb = QCheckBox(
-            "Auto-match room acoustics (Speech2RIR) during One-Click Auto Pipeline"
+            "Auto-match room acoustics (Adaptive RT60 + Speech2RIR) in One-Click Auto Pipeline"
         )
         self.auto_acoustics_cb.setChecked(auto_cfg.auto_match_acoustics_in_auto_pipeline)
         self.auto_acoustics_cb.setToolTip(
-            "Runs Speech2RIR automatically in One-Click Auto Process to blend converted vocals into the room.\n"
+            "Runs Adaptive Acoustic Shift Tracking + calibrated Speech2RIR automatically in One-Click "
+            "Auto Process to blend converted vocals smoothly into the room.\n"
             "Disable to skip RIR estimation and export dry swapped vocals directly."
         )
         wf_layout.addWidget(self.auto_acoustics_cb)
+
+        self.auto_acoustics_after_swap_cb = QCheckBox(
+            "Auto-match room acoustics right after Step 1 Voice Swap finishes (Recommended)"
+        )
+        self.auto_acoustics_after_swap_cb.setChecked(auto_cfg.auto_match_acoustics_after_swap)
+        self.auto_acoustics_after_swap_cb.setToolTip(
+            "When you finish Step 1 (Swap Voice), automatically runs fast Adaptive Room Acoustics "
+            "Tracking in Step 2 so the RT60(t) curve and matched acoustic zones are ready immediately."
+        )
+        wf_layout.addWidget(self.auto_acoustics_after_swap_cb)
 
         self.auto_advance_tabs_cb = QCheckBox(
             "Auto-switch to the next workflow tab when a step completes"
@@ -383,6 +395,7 @@ class PerformanceDialog(QDialog):
             self.auto_match_loudness_cb,
             self.auto_scenes_cb,
             self.auto_acoustics_cb,
+            self.auto_acoustics_after_swap_cb,
             self.auto_advance_tabs_cb,
         ):
             cb.setChecked(enabled)
@@ -410,6 +423,7 @@ class PerformanceDialog(QDialog):
             auto_clean_target_voice=self.auto_clean_target_cb.isChecked(),
             auto_detect_scenes_in_auto_pipeline=self.auto_scenes_cb.isChecked(),
             auto_match_acoustics_in_auto_pipeline=self.auto_acoustics_cb.isChecked(),
+            auto_match_acoustics_after_swap=self.auto_acoustics_after_swap_cb.isChecked(),
             auto_reduce_source_echo=self.auto_reduce_echo_cb.isChecked(),
             auto_match_loudness=self.auto_match_loudness_cb.isChecked(),
             auto_advance_tabs=self.auto_advance_tabs_cb.isChecked(),

@@ -1,4 +1,4 @@
-"""Step 2 tab: Swapped audio waveform, environment/RT60, scene detection, and Speech2RIR."""
+"""Step 2 tab: Intuitive automatic room acoustics matching, RT60(t) overlay, and manual overrides."""
 
 from __future__ import annotations
 
@@ -27,17 +27,18 @@ from PySide6.QtWidgets import (
 
 from videovoiceswap.domain.markers import RirMarker, RirMode
 from videovoiceswap.domain.params import (
+    AcousticsMode,
     AcousticTrackingParams,
     EnvironmentPreset,
     SceneDetectParams,
 )
 from videovoiceswap.models.acoustic_tracker import AcousticProfile
-from videovoiceswap.ui.theme import format_timecode
+from videovoiceswap.ui.theme import describe_distance, describe_rt60, format_timecode
 from videovoiceswap.ui.widgets.waveform import VisualMarker, WaveformWidget
 
 
 class RirTab(QWidget):
-    """Step 2: Match room acoustics automatically via Speech2RIR or simulated room markers."""
+    """Step 2: Match room acoustics automatically with plain-English controls & expert overrides."""
 
     playRequested = Signal()
     pauseRequested = Signal()
@@ -45,6 +46,8 @@ class RirTab(QWidget):
     abSourceRequested = Signal()
     seekRequested = Signal(float)
     environmentChanged = Signal(EnvironmentPreset)
+    acousticsModeChanged = Signal(AcousticsMode)
+    wetIntensityChanged = Signal(float)
     calculateRt60Requested = Signal()
     globalS2rToggled = Signal(bool)
     detectSceneCutsRequested = Signal()
@@ -66,8 +69,11 @@ class RirTab(QWidget):
         self._scenedetect_available = scenedetect_available
         self._video_fps: float | None = None
         self._acoustic_profile: AcousticProfile | None = None
+        self._source_rt60: float | None = None
+        self._syncing_mode = False
         self._build_ui()
         self._connect_signals()
+        self._apply_mode_visibility()
 
     def _build_ui(self) -> None:
         root = QHBoxLayout(self)
@@ -75,14 +81,13 @@ class RirTab(QWidget):
         splitter = QSplitter(Qt.Orientation.Horizontal)
         root.addWidget(splitter)
 
-        # --- Left: Swapped Audio Waveform + A/B Source Comparison ---
-        wf_group = QGroupBox("Swapped Audio Timeline (Pre-Acoustics)")
+        # --- Left: Swapped Audio Waveform + Acoustic Curve + A/B Comparison ---
+        wf_group = QGroupBox("Swapped Audio Timeline & Live Room Echo Curve")
         wf_layout = QVBoxLayout(wf_group)
 
         tip = QLabel(
-            "Tip: Click 'Auto Match Room Acoustics' to track speaker movement, room RT60 & distance "
-            "(DRR) on GPU and overlay the amber RT60(t) curve. Hover over the waveform to inspect live "
-            "RT60/DRR, or click 'A/B: Listen Source' to compare."
+            "Room Acoustics automatically matches your new voice to the video's real room echo and "
+            "speaker distance. Hover the amber curve to inspect echo levels, or click 'A/B: Listen Source'."
         )
         tip.setProperty("role", "hint")
         tip.setWordWrap(True)
@@ -97,7 +102,7 @@ class RirTab(QWidget):
 
         ctrl = QHBoxLayout()
         self.play_btn = QPushButton("Play Swapped")
-        self.play_btn.setToolTip("Play/pause the voice-swapped audio track.")
+        self.play_btn.setToolTip("Play/pause the voice-swapped audio track (Space).")
         self.pause_btn = QPushButton("Pause")
         self.stop_btn = QPushButton("Stop")
         self.ab_source_btn = QPushButton("A/B: Listen Source")
@@ -119,207 +124,279 @@ class RirTab(QWidget):
 
         splitter.addWidget(wf_group)
 
-        # --- Right: Environment + Speech2RIR / Scene / Manual Controls ---
-        right_group = QGroupBox("Step 2: Room Acoustics & RIR")
+        # --- Right: Streamlined Step 2 Room Acoustics Controls ---
+        right_group = QGroupBox("Step 2: Room Acoustics (Automatic & Easy)")
         right_layout = QVBoxLayout(right_group)
+        right_layout.setSpacing(6)
 
-        # Room / Environment bar (contextual — right where acoustics are configured!)
-        env_grid = QGridLayout()
-        env_grid.addWidget(QLabel("Environment:"), 0, 0)
-        self.environment_combo = QComboBox()
-        for preset in EnvironmentPreset:
-            self.environment_combo.addItem(preset.value, preset.value)
-        self.environment_combo.setToolTip(
-            "Sets default simulated room size. Choose 'Outside' for open-air videos without indoor reverb."
+        # 1. Plain-English Acoustic Status Card + Re-measure button
+        summary_row = QHBoxLayout()
+        self.room_summary_label = QLabel("Load a video & run Step 1 to auto-match room acoustics.")
+        self.room_summary_label.setProperty("role", "acoustic_card")
+        self.room_summary_label.setWordWrap(True)
+        self.room_summary_label.setToolTip(
+            "Plain-English summary of the detected room echo (RT60) and speaker movement zones."
         )
-        env_grid.addWidget(self.environment_combo, 0, 1)
-
-        env_grid.addWidget(QLabel("Room (X,Y,Z m):"), 0, 2)
-        self.room_dim_edit = QLineEdit("6,4,2.8")
-        self.room_dim_edit.setToolTip(
-            "Default room dimensions in meters (Length, Width, Height) for simulated ShoeBox RIRs."
-        )
-        env_grid.addWidget(self.room_dim_edit, 0, 3)
-
-        self.calc_rt60_btn = QPushButton("Estimate Source RT60")
+        self.calc_rt60_btn = QPushButton("Re-scan")
         self.calc_rt60_btn.setToolTip(
-            "Measures reverberation decay time (RT60) of the original video audio using fast 16 kHz BlindRT60."
+            "Quickly re-measure the original video's room reverberation (RT60) on GPU/CPU."
         )
-        env_grid.addWidget(self.calc_rt60_btn, 1, 0, 1, 2)
-        env_grid.addWidget(QLabel("Source RT60 (s):"), 1, 2)
-        self.rt60_display_edit = QLineEdit()
-        self.rt60_display_edit.setReadOnly(True)
-        self.rt60_display_edit.setPlaceholderText("Auto / N/A")
-        self.rt60_display_edit.setToolTip(
-            "Estimated reverberation time (RT60 in seconds) of the original video."
-        )
-        env_grid.addWidget(self.rt60_display_edit, 1, 3)
-        right_layout.addLayout(env_grid)
+        summary_row.addWidget(self.room_summary_label, 1)
+        summary_row.addWidget(self.calc_rt60_btn)
+        right_layout.addLayout(summary_row)
 
+        # 2. Single Plain-English Acoustics Mode Selector
+        mode_row = QHBoxLayout()
+        mode_lbl = QLabel("Acoustics Mode:")
+        mode_lbl.setToolTip("Choose how room reverb should match your video.")
+        self.acoustics_mode_combo = QComboBox()
+        for mode in AcousticsMode:
+            self.acoustics_mode_combo.addItem(mode.display_name, mode.value)
+        if not self._s2r_available:
+            self.acoustics_mode_combo.setCurrentIndex(
+                self.acoustics_mode_combo.findData(AcousticsMode.MANUAL.value)
+            )
+        self.acoustics_mode_combo.setToolTip(
+            "• Auto: Track Speaker Movement & Rooms (Recommended): Automatically detects when the\n"
+            "  speaker moves closer/farther or changes rooms, adapts reverb strength, and morphs smoothly.\n"
+            "• Auto: Single Static Room: Fast single-room acoustic match for fixed-camera talking heads.\n"
+            "• Outdoor / Dry Voice: Applies no room reverb (best for outdoor clips or clean studio voiceover).\n"
+            "• Manual / Custom Room Zones: Draw your own custom room segments on the waveform."
+        )
+        mode_row.addWidget(mode_lbl)
+        mode_row.addWidget(self.acoustics_mode_combo, 1)
+        right_layout.addLayout(mode_row)
+
+        # Backward-compatible hidden-synced global checkbox (also shown in Advanced tab)
         self.use_global_s2r_cb = QCheckBox(
             "Single Static Room (Global Speech2RIR)"
             if self._s2r_available
             else "Speech2RIR Unavailable"
         )
         self.use_global_s2r_cb.setEnabled(self._s2r_available)
-        self.use_global_s2r_cb.setToolTip(
-            "Check this if the entire video is recorded in ONE unchanging room.\n"
-            "Leave unchecked for multi-scene videos to use per-scene Speech2RIR or manual markers."
-        )
-        right_layout.addWidget(self.use_global_s2r_cb)
+        self.use_global_s2r_cb.setVisible(False)
 
+        # 3. Two Focused Tabs: "Easy Auto Setup" (default) vs "Manual & Advanced"
         self.mode_tabs = QTabWidget()
 
-        # Mode Tab 0: Auto-Segmented & Manual
-        seg_tab = QWidget()
-        seg_layout = QVBoxLayout(seg_tab)
+        # --- Tab 0: Easy Auto Setup ---
+        easy_tab = QWidget()
+        easy_layout = QVBoxLayout(easy_tab)
+        easy_layout.setSpacing(6)
 
+        self.auto_rir_btn = QPushButton("Auto-Match Room Acoustics Now (Fast GPU)")
+        self.auto_rir_btn.setEnabled(False)
+        self.auto_rir_btn.setProperty("variant", "primary")
+        self.auto_rir_btn.setToolTip(
+            "Automatically analyzes room echo & speaker distance across the video in seconds,\n"
+            "splits on speaker movement and camera cuts, plots the amber RT60(t) curve, and\n"
+            "builds calibrated Speech2RIR zones with smooth 400 ms reverb morphing."
+        )
+        easy_layout.addWidget(self.auto_rir_btn)
+
+        # Adaptive Reverb Strength multiplier slider (visible in Auto Adaptive mode)
+        self._adaptive_wet_widget = QWidget()
+        aw_row = QHBoxLayout(self._adaptive_wet_widget)
+        aw_row.setContentsMargins(0, 0, 0, 0)
+        aw_lbl = QLabel("Reverb Strength:")
+        aw_lbl.setToolTip(
+            "Master scale over the auto-detected room reverb strength across all zones.\n"
+            "100% = Natural automatic match · 0% = Dry · 150% = Extra room ambience."
+        )
+        self.wet_intensity_slider = QSlider(Qt.Orientation.Horizontal)
+        self.wet_intensity_slider.setRange(0, 150)
+        self.wet_intensity_slider.setValue(100)
+        self.wet_intensity_slider.setToolTip(aw_lbl.toolTip())
+        self.wet_intensity_label = QLabel("100% (Auto)")
+        aw_row.addWidget(aw_lbl)
+        aw_row.addWidget(self.wet_intensity_slider, 1)
+        aw_row.addWidget(self.wet_intensity_label)
+        easy_layout.addWidget(self._adaptive_wet_widget)
+
+        # Static Room Blend slider (visible in Single Static Room mode)
+        self._global_wet_widget = QWidget()
+        gw_row = QHBoxLayout(self._global_wet_widget)
+        gw_row.setContentsMargins(0, 0, 0, 0)
+        gw_lbl = QLabel("Room Reverb Blend:")
+        gw_lbl.setToolTip(
+            "Controls how strongly the estimated static room echo is blended with the voice.\n"
+            "25%-45% sounds most natural for spoken dialogue."
+        )
+        self.s2r_wet_slider = QSlider(Qt.Orientation.Horizontal)
+        self.s2r_wet_slider.setRange(0, 100)
+        self.s2r_wet_slider.setValue(35)
+        self.s2r_wet_slider.setToolTip(gw_lbl.toolTip())
+        self.s2r_wet_label = QLabel("35%")
+        gw_row.addWidget(gw_lbl)
+        gw_row.addWidget(self.s2r_wet_slider, 1)
+        gw_row.addWidget(self.s2r_wet_label)
+        easy_layout.addWidget(self._global_wet_widget)
+
+        # Two simple checkboxes for Easy Auto mode
+        self._easy_toggles_widget = QWidget()
+        et_layout = QVBoxLayout(self._easy_toggles_widget)
+        et_layout.setContentsMargins(0, 0, 0, 0)
+        et_layout.setSpacing(4)
+        self.smooth_morph_cb = QCheckBox("Smoothly morph reverb when speaker moves (400 ms)")
+        self.smooth_morph_cb.setChecked(True)
+        self.smooth_morph_cb.setToolTip(
+            "Convolves each zone with warm-up audio context and crossfades smoothly across\n"
+            "boundaries so reverb tails never cut off abruptly when a speaker walks."
+        )
+        self.auto_scene_cuts_cb = QCheckBox("Also split on video camera/scene cuts (PySceneDetect)")
+        self.auto_scene_cuts_cb.setChecked(self._scenedetect_available)
+        self.auto_scene_cuts_cb.setEnabled(self._scenedetect_available)
+        self.auto_scene_cuts_cb.setToolTip(
+            "Automatically runs PySceneDetect during Auto-Match so camera switches between\n"
+            "different rooms get instant clean acoustic boundaries (no extra clicks needed)."
+        )
+        et_layout.addWidget(self.smooth_morph_cb)
+        et_layout.addWidget(self.auto_scene_cuts_cb)
+        easy_layout.addWidget(self._easy_toggles_widget)
+
+        # Dry mode friendly note (visible only in Outdoor / Dry mode)
+        self._dry_note_label = QLabel(
+            "Outdoor / Dry mode active: your converted voice will stay completely clean without "
+            "added room reverb. Click the button below to proceed straight to Final Mix & Export."
+        )
+        self._dry_note_label.setProperty("role", "hint")
+        self._dry_note_label.setWordWrap(True)
+        easy_layout.addWidget(self._dry_note_label)
+
+        # Detected / Active Acoustic Zones List
+        self._zones_header_lbl = QLabel("Detected Acoustic Zones (double-click to listen):")
+        easy_layout.addWidget(self._zones_header_lbl)
+        self.rir_list = QListWidget()
+        self.rir_list.setMinimumHeight(80)
+        self.rir_list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        self.rir_list.setToolTip(
+            "Room acoustic zones applied across your video. Double-click any zone to jump & listen."
+        )
+        easy_layout.addWidget(self.rir_list, 1)
+
+        self._zone_btns_widget = QWidget()
+        rm_row = QHBoxLayout(self._zone_btns_widget)
+        rm_row.setContentsMargins(0, 0, 0, 0)
+        self.remove_btn = QPushButton("Remove Selected")
+        self.remove_btn.setToolTip("Delete highlighted acoustic zone(s).")
+        self.clear_btn = QPushButton("Clear All")
+        self.clear_btn.setToolTip("Remove all acoustic zones.")
+        rm_row.addWidget(self.remove_btn)
+        rm_row.addWidget(self.clear_btn)
+        easy_layout.addWidget(self._zone_btns_widget)
+
+        self.mode_tabs.addTab(easy_tab, "Easy Auto Setup")
+
+        # --- Tab 1: Manual & Advanced ---
+        adv_tab = QWidget()
+        adv_layout = QVBoxLayout(adv_tab)
+        adv_layout.setSpacing(6)
+
+        # Tracking fine-tuning
+        track_grp = QGroupBox("Adaptive Tracking Tuning")
+        track_lay = QVBoxLayout(track_grp)
+        track_lay.setSpacing(4)
         self.auto_acoustic_shifts_cb = QCheckBox("Auto-Track Room & Distance Shifts (RT60 + DRR)")
         self.auto_acoustic_shifts_cb.setChecked(True)
         self.auto_acoustic_shifts_cb.setToolTip(
-            "Automatically scans active speech windows on GPU with Speech2RIR to detect when the\n"
-            "speaker moves closer/farther from the mic or changes acoustic positions, even within\n"
-            "the same room. Merges cleanly with video scene cuts when 'Use Scene Cuts' is enabled."
+            "Detects sustained RT60 & speaker-distance (DRR) changes automatically.\n"
+            "Uncheck to fall back to fixed-interval chunking below."
         )
-        seg_layout.addWidget(self.auto_acoustic_shifts_cb)
-
-        track_opts = QHBoxLayout()
-        self.auto_wet_mix_cb = QCheckBox("Auto Wet Mix (DRR)")
+        self.auto_wet_mix_cb = QCheckBox("Auto-adapt Reverb Mix from Mic Distance (DRR)")
         self.auto_wet_mix_cb.setChecked(True)
         self.auto_wet_mix_cb.setToolTip(
-            "Adapts each segment's reverb wet mix from its measured Direct-to-Reverberant Ratio:\n"
-            "close-miked positions get subtler reverb (~15-25%), distant positions get richer room\n"
-            "reverb (~50-75%)."
+            "Close-miked positions automatically receive subtler reverb (~15-30%);\n"
+            "distant/reverberant positions receive richer room reverb (~50-75%)."
         )
-        self.smooth_morph_cb = QCheckBox("Smooth Morph (400ms)")
-        self.smooth_morph_cb.setChecked(True)
-        self.smooth_morph_cb.setToolTip(
-            "Convolves each segment with warm-up audio context and blends adjacent acoustic zones\n"
-            "via equal-power 400 ms crossfades so reverb tails ring smoothly as a speaker walks."
-        )
-        track_opts.addWidget(self.auto_wet_mix_cb)
-        track_opts.addWidget(self.smooth_morph_cb)
-        seg_layout.addLayout(track_opts)
-
         sens_row = QHBoxLayout()
-        sens_row.addWidget(QLabel("Shift Sensitivity:"))
+        sens_row.addWidget(QLabel("Movement Sensitivity:"))
         self.shift_sensitivity_slider = QSlider(Qt.Orientation.Horizontal)
         self.shift_sensitivity_slider.setRange(1, 10)
         self.shift_sensitivity_slider.setValue(5)
         self.shift_sensitivity_slider.setToolTip(
-            "Controls how readily acoustic shifts trigger a new segment:\n"
-            "• 1-3 (Conservative): Only major room changes\n"
-            "• 4-6 (Balanced): Room changes + clear near/far speaker movement\n"
-            "• 7-10 (Responsive): Tracks subtle walking/off-axis turns"
+            "1-3: Only major room changes · 4-6: Balanced (default) · 7-10: Tracks subtle movement."
         )
         self.shift_sensitivity_label = QLabel("5 (Balanced)")
         sens_row.addWidget(self.shift_sensitivity_slider, 1)
         sens_row.addWidget(self.shift_sensitivity_label)
-        seg_layout.addLayout(sens_row)
 
-        auto_row1 = QHBoxLayout()
-        auto_row1.addWidget(QLabel("Fixed Segment (s):"))
+        fb_row = QHBoxLayout()
+        fb_row.addWidget(QLabel("Fixed Fallback Chunk (s):"))
         self.auto_seg_dur_edit = QLineEdit("20.0")
         dur_val = QDoubleValidator(1.0, 300.0, 1)
         dur_val.setNotation(QDoubleValidator.Notation.StandardNotation)
         self.auto_seg_dur_edit.setValidator(dur_val)
         self.auto_seg_dur_edit.setEnabled(False)
         self.auto_seg_dur_edit.setToolTip(
-            "Fallback chunk duration in seconds when Auto-Track Acoustic Shifts & Scene Cuts are off."
+            "Chunk duration in seconds used only if Auto-Track Acoustic Shifts is unchecked."
         )
-        auto_row1.addWidget(self.auto_seg_dur_edit)
-        self.use_scene_cuts_cb = QCheckBox("Use Scene Cuts")
-        self.use_scene_cuts_cb.setEnabled(False)
-        self.use_scene_cuts_cb.setToolTip(
-            "Include detected video scene cuts as hard acoustic boundaries (enabled after Detect Scene Cuts)."
-        )
-        auto_row1.addWidget(self.use_scene_cuts_cb)
-        seg_layout.addLayout(auto_row1)
+        fb_row.addWidget(self.auto_seg_dur_edit)
+        track_lay.addWidget(self.auto_acoustic_shifts_cb)
+        track_lay.addWidget(self.auto_wet_mix_cb)
+        track_lay.addLayout(sens_row)
+        track_lay.addLayout(fb_row)
+        adv_layout.addWidget(track_grp)
 
-        auto_btns = QHBoxLayout()
-        self.detect_scenes_btn = QPushButton("Detect Scene Cuts")
+        # Manual Simulated Room Controls
+        man_grp = QGroupBox("Manual Simulated Room Zones (Drag Waveform to Mark)")
+        man_grid = QGridLayout(man_grp)
+        man_grid.setVerticalSpacing(4)
+        man_grid.addWidget(QLabel("Room Preset:"), 0, 0)
+        self.environment_combo = QComboBox()
+        for preset in EnvironmentPreset:
+            self.environment_combo.addItem(preset.value, preset.value)
+        self.environment_combo.setToolTip(
+            "Default room size preset for manually added simulated ShoeBox zones."
+        )
+        man_grid.addWidget(self.environment_combo, 0, 1)
+
+        man_grid.addWidget(QLabel("Size (X,Y,Z m):"), 0, 2)
+        self.room_dim_edit = QLineEdit("6,4,2.8")
+        self.room_dim_edit.setToolTip(
+            "Simulated room dimensions in meters (Length, Width, Height)."
+        )
+        man_grid.addWidget(self.room_dim_edit, 0, 3)
+
+        man_grid.addWidget(QLabel("Source RT60 (s):"), 1, 0)
+        self.rt60_display_edit = QLineEdit()
+        self.rt60_display_edit.setReadOnly(True)
+        self.rt60_display_edit.setPlaceholderText("Auto / N/A")
+        self.rt60_display_edit.setToolTip(
+            "Measured reverberation decay time (RT60 in seconds) of the original video."
+        )
+        man_grid.addWidget(self.rt60_display_edit, 1, 1)
+
+        man_grid.addWidget(QLabel("Manual RT60 (s):"), 1, 2)
+        self.manual_rt60_edit = QLineEdit("0.5")
+        self.manual_rt60_edit.setToolTip("Target RT60 (seconds) for manually added zones.")
+        man_grid.addWidget(self.manual_rt60_edit, 1, 3)
+
+        self.use_est_rt60_cb = QCheckBox("Use Source RT60")
+        self.use_est_rt60_cb.setToolTip("Automatically use the measured Source RT60 value.")
+        self.add_rir_marker_btn = QPushButton("+ Add Dragged Selection")
+        self.add_rir_marker_btn.setToolTip(
+            "Add a manual simulated room zone covering your current waveform selection."
+        )
+        man_grid.addWidget(self.use_est_rt60_cb, 2, 0, 1, 2)
+        man_grid.addWidget(self.add_rir_marker_btn, 2, 2, 1, 2)
+        adv_layout.addWidget(man_grp)
+
+        # Scene Cut Detection Tuning
+        sd_grp = QGroupBox("Video Scene Cut Detection (PySceneDetect)")
+        sd_grid = QGridLayout(sd_grp)
+        sd_grid.setVerticalSpacing(4)
+        self.detect_scenes_btn = QPushButton("Detect Scene Cuts Now")
         self.detect_scenes_btn.setEnabled(self._scenedetect_available)
         self.detect_scenes_btn.setToolTip(
-            "Scans the video with PySceneDetect to locate camera/room cuts for accurate per-scene acoustics."
+            "Pre-scan the video for visual camera cuts (normally runs automatically in Easy Auto)."
         )
-        self.auto_rir_btn = QPushButton("Auto Match Room Acoustics (GPU)")
-        self.auto_rir_btn.setEnabled(False)
-        self.auto_rir_btn.setProperty("variant", "primary")
-        self.auto_rir_btn.setToolTip(
-            "Scans active speech windows in a single batched GPU Speech2RIR pass, detects RT60 &\n"
-            "DRR distance shifts, plots RT60(t) on the waveform, and creates adaptive RIR segments."
-        )
-        auto_btns.addWidget(self.detect_scenes_btn)
-        auto_btns.addWidget(self.auto_rir_btn, 1)
-        seg_layout.addLayout(auto_btns)
+        self.use_scene_cuts_cb = QCheckBox("Use Detected Cuts")
+        self.use_scene_cuts_cb.setEnabled(False)
+        self.use_scene_cuts_cb.setToolTip("Include already-detected scene cuts as hard boundaries.")
+        sd_grid.addWidget(self.detect_scenes_btn, 0, 0, 1, 2)
+        sd_grid.addWidget(self.use_scene_cuts_cb, 0, 2)
 
-        # Manual Simulated RIR inline row
-        man_row = QHBoxLayout()
-        man_row.addWidget(QLabel("Manual RT60 (s):"))
-        self.manual_rt60_edit = QLineEdit("0.5")
-        self.manual_rt60_edit.setToolTip(
-            "Target simulated reverberation time (seconds) for manual markers."
-        )
-        self.use_est_rt60_cb = QCheckBox("Use Source")
-        self.use_est_rt60_cb.setToolTip(
-            "Use the estimated Source RT60 value for new manual markers."
-        )
-        self.add_rir_marker_btn = QPushButton("+ Add Selection")
-        self.add_rir_marker_btn.setToolTip(
-            "Add a simulated room marker for the region currently dragged on the swapped waveform."
-        )
-        man_row.addWidget(self.manual_rt60_edit)
-        man_row.addWidget(self.use_est_rt60_cb)
-        man_row.addWidget(self.add_rir_marker_btn)
-        seg_layout.addLayout(man_row)
-
-        seg_layout.addWidget(QLabel("RIR Markers (double-click to jump):"))
-        self.rir_list = QListWidget()
-        self.rir_list.setMinimumHeight(80)
-        self.rir_list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
-        self.rir_list.setToolTip("Acoustic markers applied to each section. Double-click to seek.")
-        seg_layout.addWidget(self.rir_list, 1)
-
-        rm_row = QHBoxLayout()
-        self.remove_btn = QPushButton("Remove Selected")
-        self.remove_btn.setToolTip("Delete highlighted RIR markers.")
-        self.clear_btn = QPushButton("Clear All")
-        self.clear_btn.setToolTip("Remove all RIR markers.")
-        rm_row.addWidget(self.remove_btn)
-        rm_row.addWidget(self.clear_btn)
-        seg_layout.addLayout(rm_row)
-        self.mode_tabs.addTab(seg_tab, "Per-Scene & Manual")
-
-        # Mode Tab 1: Global Speech2RIR
-        glob_tab = QWidget()
-        glob_layout = QVBoxLayout(glob_tab)
-        mix_row = QHBoxLayout()
-        mix_row.addWidget(QLabel("Room Blend (Wet %):"))
-        self.s2r_wet_slider = QSlider(Qt.Orientation.Horizontal)
-        self.s2r_wet_slider.setRange(0, 100)
-        self.s2r_wet_slider.setValue(35)
-        self.s2r_wet_slider.setToolTip(
-            "Controls how strongly the estimated room acoustics are blended with the dry voice.\n"
-            "25%-45% sounds most natural for dialogue."
-        )
-        self.s2r_wet_label = QLabel("35%")
-        mix_row.addWidget(self.s2r_wet_slider, 1)
-        mix_row.addWidget(self.s2r_wet_label)
-        glob_layout.addLayout(mix_row)
-        glob_note = QLabel(
-            "Estimates one room impulse response from the source video and applies it globally."
-        )
-        glob_note.setProperty("role", "hint")
-        glob_note.setWordWrap(True)
-        glob_layout.addWidget(glob_note)
-        glob_layout.addStretch(1)
-        self.mode_tabs.addTab(glob_tab, "Global Room")
-        self.mode_tabs.setTabEnabled(1, False)
-
-        # Mode Tab 2: Scene Detection Tuning (contextual!)
-        sd_tab = QWidget()
-        sd_grid = QGridLayout(sd_tab)
-        sd_grid.addWidget(QLabel("Detector Algorithm:"), 0, 0)
+        sd_grid.addWidget(QLabel("Detector:"), 1, 0)
         self.sd_detector_combo = QComboBox()
         self.sd_detector_combo.addItems(
             [
@@ -329,52 +406,41 @@ class RirTab(QWidget):
                 "HistogramDetector (Faster)",
             ]
         )
-        self.sd_detector_combo.setToolTip(
-            "PySceneDetect algorithm. ContentDetector is most accurate."
-        )
-        sd_grid.addWidget(self.sd_detector_combo, 0, 1, 1, 2)
+        sd_grid.addWidget(self.sd_detector_combo, 1, 1, 1, 2)
 
-        self.sd_auto_downscale_cb = QCheckBox("Auto Downscale Video (Recommended)")
+        self.sd_auto_downscale_cb = QCheckBox("Auto Downscale (Faster)")
         self.sd_auto_downscale_cb.setChecked(True)
-        self.sd_auto_downscale_cb.setToolTip(
-            "Automatically downscales HD/4K frames during scene detection for major speedups."
-        )
-        sd_grid.addWidget(self.sd_auto_downscale_cb, 1, 0, 1, 2)
         self.sd_manual_downscale_edit = QLineEdit("1")
-        self.sd_manual_downscale_edit.setToolTip(
-            "Manual downscale factor (>= 1) if Auto Downscale is off."
-        )
-        sd_grid.addWidget(self.sd_manual_downscale_edit, 1, 2)
+        sd_grid.addWidget(self.sd_auto_downscale_cb, 2, 0, 1, 2)
+        sd_grid.addWidget(self.sd_manual_downscale_edit, 2, 2)
 
-        sd_grid.addWidget(QLabel("Sample 1 frame every (s):"), 2, 0)
+        sd_grid.addWidget(QLabel("Sample Every (s):"), 3, 0)
         self.sd_interval_edit = QLineEdit("0.5")
         ival = QDoubleValidator(0.01, 3600.0, 2)
         ival.setNotation(QDoubleValidator.Notation.StandardNotation)
         self.sd_interval_edit.setValidator(ival)
-        self.sd_interval_edit.setToolTip(
-            "Interval in seconds between analyzed frames (0.5s is fast & accurate)."
-        )
-        sd_grid.addWidget(self.sd_interval_edit, 2, 1)
         self.sd_frame_skip_label = QLabel("Skip: 0")
-        sd_grid.addWidget(self.sd_frame_skip_label, 2, 2)
+        sd_grid.addWidget(self.sd_interval_edit, 3, 1)
+        sd_grid.addWidget(self.sd_frame_skip_label, 3, 2)
 
-        sd_grid.addWidget(QLabel("Cut Threshold:"), 3, 0)
+        sd_grid.addWidget(QLabel("Cut Threshold:"), 4, 0)
         self.sd_threshold_edit = QLineEdit("27.0")
-        self.sd_threshold_edit.setToolTip(
-            "Sensitivity threshold for ContentDetector (lower = more cuts)."
-        )
-        sd_grid.addWidget(self.sd_threshold_edit, 3, 1, 1, 2)
-        sd_grid.setRowStretch(4, 1)
-        self.mode_tabs.addTab(sd_tab, "Scene Options")
+        sd_grid.addWidget(self.sd_threshold_edit, 4, 1, 1, 2)
+        adv_layout.addWidget(sd_grp)
+        adv_layout.addStretch(1)
 
+        self.mode_tabs.addTab(adv_tab, "Manual & Advanced")
         right_layout.addWidget(self.mode_tabs, 1)
 
-        self.apply_preview_btn = QPushButton("Step 2: Render Final Mix Preview →")
+        # 4. Express Step 2 -> Step 3 Button
+        self.apply_preview_btn = QPushButton("Step 2: Apply Acoustics & Open Final Mix →")
         self.apply_preview_btn.setProperty("variant", "express")
         self.apply_preview_btn.setToolTip(
-            "Renders all RIR acoustics in parallel across CPU cores and opens Step 3 (Final Mix & Export)."
+            "Applies your matched room acoustics with smooth 400 ms reverb morphing\n"
+            "(auto-matching first if needed) and opens Step 3 (Final Mix & Export)."
         )
         right_layout.addWidget(self.apply_preview_btn)
+
         right_scroll = QScrollArea()
         right_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         right_scroll.setWidgetResizable(True)
@@ -400,11 +466,13 @@ class RirTab(QWidget):
         self.waveform.selectionChanged.connect(self._update_timecode)
         self.waveform.hoverPositionChanged.connect(lambda _t: self._update_timecode())
 
+        self.acoustics_mode_combo.currentIndexChanged.connect(self._on_acoustics_mode_changed)
         self.environment_combo.currentIndexChanged.connect(self._on_env_changed)
         self.calc_rt60_btn.clicked.connect(self.calculateRt60Requested)
-        self.use_global_s2r_cb.toggled.connect(self.globalS2rToggled)
+        self.use_global_s2r_cb.toggled.connect(self._on_legacy_global_toggled)
         self.auto_acoustic_shifts_cb.toggled.connect(self._on_acoustic_tracking_toggled)
         self.shift_sensitivity_slider.valueChanged.connect(self._on_sensitivity_changed)
+        self.wet_intensity_slider.valueChanged.connect(self._on_wet_intensity_changed)
         self.s2r_wet_slider.valueChanged.connect(lambda v: self.s2r_wet_label.setText(f"{v}%"))
         self.use_est_rt60_cb.toggled.connect(
             lambda checked: self.manual_rt60_edit.setEnabled(not checked)
@@ -420,6 +488,90 @@ class RirTab(QWidget):
         self.sd_interval_edit.textChanged.connect(self._recalc_frame_skip)
         self.apply_preview_btn.clicked.connect(self.generatePreviewRequested)
 
+    # --- Mode & Plain-English Summary Management ---
+
+    def current_acoustics_mode(self) -> AcousticsMode:
+        raw = self.acoustics_mode_combo.currentData()
+        try:
+            return AcousticsMode(raw)
+        except ValueError:
+            return AcousticsMode.AUTO_ADAPTIVE
+
+    def set_acoustics_mode(self, mode: AcousticsMode) -> None:
+        idx = self.acoustics_mode_combo.findData(mode.value)
+        if idx >= 0 and idx != self.acoustics_mode_combo.currentIndex():
+            self.acoustics_mode_combo.setCurrentIndex(idx)
+        else:
+            self._apply_mode_visibility()
+
+    def _on_acoustics_mode_changed(self) -> None:
+        if self._syncing_mode:
+            return
+        mode = self.current_acoustics_mode()
+        self._syncing_mode = True
+        try:
+            self.use_global_s2r_cb.blockSignals(True)
+            self.use_global_s2r_cb.setChecked(mode == AcousticsMode.AUTO_STATIC)
+            self.use_global_s2r_cb.blockSignals(False)
+            if mode == AcousticsMode.MANUAL:
+                self.mode_tabs.setCurrentIndex(1)
+            else:
+                self.mode_tabs.setCurrentIndex(0)
+        finally:
+            self._syncing_mode = False
+        self._apply_mode_visibility()
+        self.acousticsModeChanged.emit(mode)
+        self.globalS2rToggled.emit(mode == AcousticsMode.AUTO_STATIC)
+
+    def _on_legacy_global_toggled(self, checked: bool) -> None:
+        if self._syncing_mode:
+            return
+        self._syncing_mode = True
+        try:
+            target = AcousticsMode.AUTO_STATIC if checked else AcousticsMode.AUTO_ADAPTIVE
+            idx = self.acoustics_mode_combo.findData(target.value)
+            if idx >= 0:
+                self.acoustics_mode_combo.setCurrentIndex(idx)
+        finally:
+            self._syncing_mode = False
+        self._apply_mode_visibility()
+        self.globalS2rToggled.emit(checked)
+
+    def _apply_mode_visibility(self) -> None:
+        mode = self.current_acoustics_mode()
+        is_adaptive = mode == AcousticsMode.AUTO_ADAPTIVE
+        is_static = mode == AcousticsMode.AUTO_STATIC
+        is_dry = mode == AcousticsMode.DRY
+
+        self.auto_rir_btn.setVisible(is_adaptive)
+        self._adaptive_wet_widget.setVisible(is_adaptive)
+        self._easy_toggles_widget.setVisible(is_adaptive)
+        self._global_wet_widget.setVisible(is_static)
+        self._dry_note_label.setVisible(is_dry)
+        show_zones = not is_static and not is_dry
+        self._zones_header_lbl.setVisible(show_zones)
+        self.rir_list.setVisible(show_zones)
+        self._zone_btns_widget.setVisible(show_zones)
+
+        if is_dry:
+            self.apply_preview_btn.setText("Step 2: Continue Dry to Final Mix →")
+        elif is_static:
+            self.apply_preview_btn.setText("Step 2: Apply Static Room & Open Final Mix →")
+        else:
+            self.apply_preview_btn.setText("Step 2: Apply Acoustics & Open Final Mix →")
+
+    def _on_wet_intensity_changed(self, value: int) -> None:
+        if value == 0:
+            txt = "0% (Dry)"
+        elif value == 100:
+            txt = "100% (Auto)"
+        elif value < 100:
+            txt = f"{value}% (Subtle)"
+        else:
+            txt = f"{value}% (Strong)"
+        self.wet_intensity_label.setText(txt)
+        self.wetIntensityChanged.emit(value / 100.0)
+
     def _on_acoustic_tracking_toggled(self, checked: bool) -> None:
         self.shift_sensitivity_slider.setEnabled(checked)
         self.auto_seg_dur_edit.setEnabled(not checked)
@@ -428,18 +580,46 @@ class RirTab(QWidget):
         tag = "Conservative" if value <= 3 else ("Balanced" if value <= 6 else "Responsive")
         self.shift_sensitivity_label.setText(f"{value} ({tag})")
 
+    def set_source_rt60_summary(self, rt60: float | None, *, skipped: bool = False) -> None:
+        self._source_rt60 = rt60
+        if rt60 is not None:
+            self.rt60_display_edit.setText(f"{rt60:.3f}")
+            desc = describe_rt60(rt60)
+            self.room_summary_label.setText(
+                f"Source Room: {desc} (RT60 ≈ {rt60:.2f}s) — Ready to auto-match"
+            )
+        elif skipped:
+            self.rt60_display_edit.setText("Skipped")
+            self.room_summary_label.setText(
+                "Source RT60 skipped on load — click Auto-Match or Re-scan anytime."
+            )
+        else:
+            self.rt60_display_edit.setText("N/A")
+            self.room_summary_label.setText(
+                "Ready — Auto-Match will analyze room echo & speaker distance automatically."
+            )
+
     def get_acoustic_tracking_params(self) -> AcousticTrackingParams:
         return AcousticTrackingParams.from_sensitivity(
             self.shift_sensitivity_slider.value(),
             enabled=self.auto_acoustic_shifts_cb.isChecked(),
             auto_adapt_wet_mix=self.auto_wet_mix_cb.isChecked(),
             smooth_morphing=self.smooth_morph_cb.isChecked(),
+            wet_intensity_scale=self.wet_intensity_slider.value() / 100.0,
+            auto_include_scene_cuts=self.auto_scene_cuts_cb.isChecked(),
         )
 
     def set_acoustic_tracking_params(self, params: AcousticTrackingParams) -> None:
         self.auto_acoustic_shifts_cb.setChecked(params.enabled)
         self.auto_wet_mix_cb.setChecked(params.auto_adapt_wet_mix)
         self.smooth_morph_cb.setChecked(params.smooth_morphing)
+        self.auto_scene_cuts_cb.setChecked(
+            params.auto_include_scene_cuts and self._scenedetect_available
+        )
+        self.wet_intensity_slider.blockSignals(True)
+        self.wet_intensity_slider.setValue(int(round(params.wet_intensity_scale * 100)))
+        self.wet_intensity_slider.blockSignals(False)
+        self._on_wet_intensity_changed(self.wet_intensity_slider.value())
         self.shift_sensitivity_slider.setValue(max(1, min(10, int(params.sensitivity))))
         self._on_acoustic_tracking_toggled(params.enabled)
         self._on_sensitivity_changed(self.shift_sensitivity_slider.value())
@@ -448,6 +628,8 @@ class RirTab(QWidget):
         self._acoustic_profile = profile
         if profile is None:
             self.waveform.set_acoustic_curve(None, None)
+            if self._source_rt60 is not None:
+                self.set_source_rt60_summary(self._source_rt60)
         else:
             self.waveform.set_acoustic_curve(
                 profile.times_s,
@@ -455,6 +637,21 @@ class RirTab(QWidget):
                 profile.drr_db,
                 profile.change_points_s,
             )
+            min_r, max_r, _, _ = profile.summary_ranges()
+            n_shifts = len(profile.change_points_s)
+            n_zones = n_shifts + 1
+            if min_r is not None and max_r is not None:
+                if abs(max_r - min_r) < 0.12:
+                    range_txt = f"{describe_rt60(min_r)} ({min_r:.2f}s)"
+                else:
+                    range_txt = (
+                        f"{describe_rt60(min_r)} ({min_r:.2f}s) → "
+                        f"{describe_rt60(max_r)} ({max_r:.2f}s)"
+                    )
+                shift_txt = f"{n_shifts} acoustic shift(s)" if n_shifts > 0 else "steady room"
+                self.room_summary_label.setText(
+                    f"Matched {n_zones} zone(s) ({shift_txt}) · {range_txt}"
+                )
         self._update_timecode()
 
     def _update_timecode(self, *_args: object) -> None:
@@ -476,9 +673,10 @@ class RirTab(QWidget):
             rt60_v, drr_v = self._acoustic_profile.sample_at(t_q)
             parts: list[str] = []
             if rt60_v is not None:
-                parts.append(f"RT60≈{rt60_v:.2f}s")
+                parts.append(f"{describe_rt60(rt60_v)} (RT60≈{rt60_v:.2f}s)")
             if drr_v is not None:
-                parts.append(f"DRR≈{drr_v:+.1f}dB")
+                dist = describe_distance(drr_v)
+                parts.append(f"{dist} · DRR≈{drr_v:+.1f}dB" if dist else f"DRR≈{drr_v:+.1f}dB")
             if parts:
                 ac_txt = "  |  " + " · ".join(parts)
         self.timecode_label.setText(f"Cursor: {cur} / {dur}  |  Selection: {sel_txt}{ac_txt}")
@@ -486,6 +684,8 @@ class RirTab(QWidget):
     def _on_env_changed(self) -> None:
         preset = self.current_environment()
         self.room_dim_edit.setText(",".join(f"{d:g}" for d in preset.default_room_dim))
+        if preset == EnvironmentPreset.OUTSIDE:
+            self.set_acoustics_mode(AcousticsMode.DRY)
         self.environmentChanged.emit(preset)
 
     def current_environment(self) -> EnvironmentPreset:
@@ -555,10 +755,15 @@ class RirTab(QWidget):
         for m in markers:
             t_span = f"{format_timecode(m.start_s)} – {format_timecode(m.end_s)}"
             if m.mode == RirMode.SPEECH2RIR and m.s2r_rir_path:
-                rt = f", RT60≈{m.estimated_rt60:.2f}s" if m.estimated_rt60 is not None else ""
-                drr = f", DRR {m.estimated_drr_db:+.1f}dB" if m.estimated_drr_db is not None else ""
+                room_desc = describe_rt60(m.estimated_rt60)
                 wet_pct = int(round(m.effects.rir_wet_mix * 100))
-                text = f"{t_span}  [S2R {wet_pct}%{rt}{drr}]"
+                details: list[str] = []
+                if m.estimated_rt60 is not None:
+                    details.append(f"{m.estimated_rt60:.2f}s")
+                if m.estimated_drr_db is not None:
+                    details.append(f"DRR {m.estimated_drr_db:+.1f}dB")
+                det_str = f" ({', '.join(details)})" if details else ""
+                text = f"{t_span}  ·  {room_desc} · Reverb {wet_pct}%{det_str}"
                 color = QColor(20, 184, 166, 90)
                 lbl = (
                     f"{wet_pct}% · {m.estimated_rt60:.2f}s"
@@ -566,11 +771,12 @@ class RirTab(QWidget):
                     else Path(m.s2r_rir_path).stem
                 )
             elif m.mode == RirMode.SIMULATED:
-                text = f"{t_span}  [Sim: RT60={m.simulated_rir.rt60:.2f}s]"
+                room_desc = describe_rt60(m.simulated_rir.rt60)
+                text = f"{t_span}  ·  Custom {room_desc} (RT60={m.simulated_rir.rt60:.2f}s)"
                 color = QColor(99, 102, 241, 90)
                 lbl = f"RT60 {m.simulated_rir.rt60:.2f}s"
             else:
-                text = f"{t_span}  [Dry]"
+                text = f"{t_span}  ·  Dry Voice (No Reverb)"
                 color = QColor(148, 163, 184, 70)
                 lbl = "Dry"
             self.rir_list.addItem(QListWidgetItem(text))

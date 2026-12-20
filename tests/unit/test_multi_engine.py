@@ -169,7 +169,14 @@ def test_swap_tab_and_final_mix_tab_engine_controls(qtbot: Any) -> None:
     swap.sub_tabs.setCurrentIndex(2)
     swap.show()
 
-    # Default is Seed-VC v2.0 -> AR style & intelligibility visible, pitch shift disabled
+    # Default is Seed-VC v1 Singing (44.1 kHz F0) -> pitch shift & auto F0 enabled, v2 AR hidden
+    assert swap.get_vc_params().engine == VCEngine.SEED_VC_V1_SINGING
+    assert swap.get_vc_params().f0_condition is True
+    assert swap.pitch_slider.isEnabled() is True
+    assert swap.convert_style_cb.isVisible() is False
+
+    # Switch to Seed-VC v2.0 -> AR style & intelligibility visible, pitch shift disabled
+    swap.set_vc_params(QualityPreset.HIGH_QUALITY.to_vc_params())
     assert swap.get_vc_params().engine == VCEngine.SEED_VC_V2
     assert swap.convert_style_cb.isVisible() is True
     assert swap.intelligibility_slider.isVisible() is True

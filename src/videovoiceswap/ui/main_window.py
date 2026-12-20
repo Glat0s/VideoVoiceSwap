@@ -42,6 +42,7 @@ from videovoiceswap.audio.waveform import WaveformEnvelope, compute_waveform_env
 from videovoiceswap.config import AppConfig
 from videovoiceswap.domain.markers import RirMarker, RirMode, SimulatedRirParams, VoiceMarker
 from videovoiceswap.domain.params import (
+    AcousticsMode,
     AutomationConfig,
     EnvironmentPreset,
     PerformanceConfig,
@@ -72,14 +73,15 @@ from videovoiceswap.pipelines.auto_rir import (
 from videovoiceswap.pipelines.export import run_final_export_pipeline
 from videovoiceswap.pipelines.preview import (
     PreviewResult,
+    Step2PreviewBundle,
     render_segment_preview,
-    run_full_preview_pipeline,
+    run_acoustics_and_preview_pipeline,
 )
 from videovoiceswap.pipelines.voice_swap import VoiceSwapResult, run_voice_swap_pipeline
 from videovoiceswap.ui.audio_player import AudioPlayerController
 from videovoiceswap.ui.dialogs.performance_dialog import PerformanceDialog
 from videovoiceswap.ui.tabs import FinalMixTab, RirTab, SetupPanel, SwapTab
-from videovoiceswap.ui.theme import DARK_STUDIO_QSS, format_timecode
+from videovoiceswap.ui.theme import DARK_STUDIO_QSS, describe_rt60, format_timecode
 from videovoiceswap.ui.worker import TaskWorker
 
 logger = logging.getLogger(__name__)
@@ -174,6 +176,7 @@ class MainWindow(QMainWindow):
         self.scene_cuts_s: list[float] = []
         self.voice_markers: list[VoiceMarker] = []
         self.rir_markers: list[RirMarker] = []
+        self._auto_rir_base_wets: list[float] = []
         self.final_mix_markers: list[RirMarker] = []
 
         self._s2r_available = Speech2RIRRunner.is_available(self.config)
@@ -401,6 +404,8 @@ class MainWindow(QMainWindow):
         self.rir_tab.abSourceRequested.connect(lambda: self.player.switch_ab("source"))
         self.rir_tab.seekRequested.connect(lambda t: self.player.seek("swapped", t))
         self.rir_tab.environmentChanged.connect(self._on_environment_changed)
+        self.rir_tab.acousticsModeChanged.connect(self._on_acoustics_mode_changed)
+        self.rir_tab.wetIntensityChanged.connect(self._on_rir_wet_intensity_changed)
         self.rir_tab.calculateRt60Requested.connect(self.run_rt60_estimation)
         self.rir_tab.globalS2rToggled.connect(self._on_global_s2r_toggled)
         self.rir_tab.detectSceneCutsRequested.connect(self.run_scene_detection)
@@ -697,12 +702,7 @@ class MainWindow(QMainWindow):
         self.swap_tab.refresh_markers(self.voice_markers)
 
         self.estimated_source_rt60 = est_rt60
-        if est_rt60 is not None:
-            self.rir_tab.rt60_display_edit.setText(f"{est_rt60:.3f}")
-        elif rt60_skipped:
-            self.rir_tab.rt60_display_edit.setText("Skipped")
-        else:
-            self.rir_tab.rt60_display_edit.setText("N/A")
+        self.rir_tab.set_source_rt60_summary(est_rt60, skipped=rt60_skipped)
 
         # Reset downstream state cleanly
         self.diarization_results.clear()
@@ -719,6 +719,7 @@ class MainWindow(QMainWindow):
         self.rir_tab.set_acoustic_profile(None)
         self.final_mix_tab.waveform.load_envelope(None)
         self.rir_markers.clear()
+        self._auto_rir_base_wets.clear()
         self.final_mix_markers.clear()
         self.rir_tab.refresh_markers(self.rir_markers)
         self.final_mix_tab.set_markers(self.final_mix_markers)
@@ -824,6 +825,10 @@ class MainWindow(QMainWindow):
         vc_eng = self.swap_tab.get_vc_params().resolved_engine().display_name
         sep_eng = self.final_mix_tab.get_demucs_params().separator.display_name
         self.log_status(f"Starting One-Click Auto Pipeline ({vc_eng} · {sep_eng})...")
+        auto_acoustics = (
+            self.config.automation.auto_match_acoustics_in_auto_pipeline
+            and self.rir_tab.current_acoustics_mode() != AcousticsMode.DRY
+        )
         self._start_worker(
             run_one_click_auto_pipeline,
             config=self.config,
@@ -842,7 +847,7 @@ class MainWindow(QMainWindow):
             acoustic_tracking=self.rir_tab.get_acoustic_tracking_params(),
             auto_clean_target=self.setup_panel.auto_clean_target_cb.isChecked(),
             auto_detect_scenes=self.config.automation.auto_detect_scenes_in_auto_pipeline,
-            auto_match_acoustics=self.config.automation.auto_match_acoustics_in_auto_pipeline,
+            auto_match_acoustics=auto_acoustics,
             on_success=self._on_auto_pipeline_done,
         )
 
@@ -858,6 +863,7 @@ class MainWindow(QMainWindow):
 
         self.scene_cuts_s = res.scene_cuts_s
         self.rir_markers = list(res.rir_markers)
+        self._capture_auto_rir_base_wets(self.rir_markers)
         self.rir_tab.refresh_markers(self.rir_markers)
 
         self.final_preview_audio_path = res.preview_result.preview_audio_path
@@ -1013,6 +1019,7 @@ class MainWindow(QMainWindow):
         self.final_mix_tab.waveform.load_envelope(None)
         self.output_path_edit.setText(str(self.swapped_audio_path))
         self.rir_markers.clear()
+        self._auto_rir_base_wets.clear()
         self.final_mix_markers.clear()
         self.rir_tab.refresh_markers(self.rir_markers)
         self.final_mix_tab.set_markers(self.final_mix_markers)
@@ -1032,6 +1039,17 @@ class MainWindow(QMainWindow):
         if self.config.automation.auto_advance_tabs:
             self.step_tabs.setCurrentIndex(1)
         self.log_status(f"Voice swap finished: {self.swapped_audio_path.name}")
+
+        # Seamlessly auto-match room acoustics in Step 2 so beginners arrive to ready-to-play zones
+        if (
+            self.config.automation.auto_match_acoustics_after_swap
+            and self._s2r_available
+            and self.source_audio_path is not None
+            and self.source_audio_path.exists()
+            and self.rir_tab.current_acoustics_mode() == AcousticsMode.AUTO_ADAPTIVE
+        ):
+            self.log_status("Auto-matching room acoustics in Step 2 (Fast Adaptive RT60 + DRR)...")
+            self.run_auto_rir()
 
     # --- Step 2: RT60, Scene Detection, Speech2RIR & Manual RIR ---
 
@@ -1054,11 +1072,10 @@ class MainWindow(QMainWindow):
 
     def _on_rt60_done(self, rt60: float | None) -> None:
         self.estimated_source_rt60 = rt60
+        self.rir_tab.set_source_rt60_summary(rt60)
         if rt60 is not None:
-            self.rir_tab.rt60_display_edit.setText(f"{rt60:.3f}")
-            self.log_status(f"Estimated source RT60: {rt60:.3f}s")
+            self.log_status(f"Estimated source RT60: {rt60:.3f}s ({describe_rt60(rt60)})")
         else:
-            self.rir_tab.rt60_display_edit.setText("N/A")
             self.log_status("Could not reliably estimate source RT60.", True)
 
     def _on_environment_changed(self, preset: EnvironmentPreset) -> None:
@@ -1066,16 +1083,44 @@ class MainWindow(QMainWindow):
             self.rir_tab.use_global_s2r_cb.setChecked(False)
         self._update_rir_controls_enabled()
 
+    def _on_acoustics_mode_changed(self, mode: AcousticsMode) -> None:
+        if mode == AcousticsMode.DRY:
+            self.rir_markers.clear()
+            self._auto_rir_base_wets.clear()
+            self.acoustic_profile = None
+            self.rir_tab.set_acoustic_profile(None)
+            self.rir_tab.refresh_markers(self.rir_markers)
+        self._update_rir_controls_enabled()
+
+    def _capture_auto_rir_base_wets(self, markers: list[RirMarker]) -> None:
+        scale = max(0.05, self.rir_tab.wet_intensity_slider.value() / 100.0)
+        self._auto_rir_base_wets = [min(1.0, m.effects.rir_wet_mix / scale) for m in markers]
+
+    def _on_rir_wet_intensity_changed(self, scale: float) -> None:
+        if not self.rir_markers or len(self._auto_rir_base_wets) != len(self.rir_markers):
+            return
+        changed = False
+        for m, base_w in zip(self.rir_markers, self._auto_rir_base_wets, strict=True):
+            if m.mode == RirMode.SPEECH2RIR:
+                m.effects.rir_wet_mix = round(max(0.0, min(1.0, base_w * scale)), 3)
+                changed = True
+        if changed:
+            self.rir_tab.refresh_markers(self.rir_markers)
+            if self.final_mix_markers:
+                self.final_mix_tab.set_markers(self.final_mix_markers)
+
     def _update_rir_controls_enabled(self) -> None:
-        is_outside = self.rir_tab.current_environment() == EnvironmentPreset.OUTSIDE
+        mode = self.rir_tab.current_acoustics_mode()
+        is_outside = (
+            mode == AcousticsMode.DRY
+            or self.rir_tab.current_environment() == EnvironmentPreset.OUTSIDE
+        )
         s2r_ok = self._s2r_available and not is_outside
-        global_s2r = self.rir_tab.use_global_s2r_cb.isChecked() and s2r_ok
+        global_s2r = mode == AcousticsMode.AUTO_STATIC and s2r_ok
 
         self.rir_tab.use_global_s2r_cb.setEnabled(s2r_ok)
-        self.rir_tab.mode_tabs.setTabEnabled(0, not global_s2r)
-        self.rir_tab.mode_tabs.setTabEnabled(1, global_s2r)
         self.rir_tab.auto_rir_btn.setEnabled(
-            (not global_s2r) and s2r_ok and self.swapped_audio_path is not None
+            mode == AcousticsMode.AUTO_ADAPTIVE and s2r_ok and self.swapped_audio_path is not None
         )
         self.rir_tab.use_scene_cuts_cb.setEnabled(
             (not global_s2r) and s2r_ok and len(self.scene_cuts_s) > 0
@@ -1084,10 +1129,13 @@ class MainWindow(QMainWindow):
     def _on_global_s2r_toggled(self, checked: bool) -> None:
         self._update_rir_controls_enabled()
         if checked:
-            self.rir_tab.mode_tabs.setCurrentIndex(1)
             self.rir_markers.clear()
+            self._auto_rir_base_wets.clear()
             self.rir_tab.refresh_markers(self.rir_markers)
-            if self.source_audio_path:
+            if self.source_audio_path and (
+                self.estimated_global_rir_path is None
+                or not self.estimated_global_rir_path.exists()
+            ):
                 self._start_worker(
                     run_global_s2r_pipeline,
                     config=self.config,
@@ -1095,8 +1143,6 @@ class MainWindow(QMainWindow):
                     source_audio_path=self.source_audio_path,
                     on_success=self._on_global_s2r_done,
                 )
-        else:
-            self.rir_tab.mode_tabs.setCurrentIndex(0)
 
     def _on_global_s2r_done(self, result: tuple[Path, float | None]) -> None:
         rir_path, est_rt60 = result
@@ -1104,6 +1150,9 @@ class MainWindow(QMainWindow):
         if est_rt60 is not None:
             self.estimated_source_rt60 = est_rt60
             self.rir_tab.rt60_display_edit.setText(f"{est_rt60:.3f}")
+            self.rir_tab.room_summary_label.setText(
+                f"Static Room Matched: {describe_rt60(est_rt60)} (RT60 ≈ {est_rt60:.2f}s)"
+            )
         self.log_status(f"Global Speech2RIR ready: {rir_path.name}")
 
     def run_scene_detection(self) -> None:
@@ -1143,16 +1192,25 @@ class MainWindow(QMainWindow):
             default_room_dim=room_dim,
             segment_duration_s=self.rir_tab.get_auto_segment_duration(),
             scene_cuts_s=list(self.scene_cuts_s),
-            use_scene_cuts=self.rir_tab.use_scene_cuts_cb.isChecked(),
+            use_scene_cuts=(
+                self.rir_tab.use_scene_cuts_cb.isChecked()
+                or self.rir_tab.auto_scene_cuts_cb.isChecked()
+            ),
+            input_video_path=self.input_video_path,
+            scene_detect_params=self.rir_tab.get_scene_detect_params(),
             acoustic_tracking=self.rir_tab.get_acoustic_tracking_params(),
             preseparated_vocals_path=self.separated_vocals_path,
             on_success=self._on_auto_rir_done,
         )
 
     def _on_auto_rir_done(self, result: AutoRirResult) -> None:
+        if result.scene_cuts_s:
+            self.scene_cuts_s = list(result.scene_cuts_s)
+            self._update_rir_controls_enabled()
         self.acoustic_profile = result.profile
         self.rir_tab.set_acoustic_profile(self.acoustic_profile)
         self.rir_markers = result.markers
+        self._capture_auto_rir_base_wets(self.rir_markers)
         self.rir_tab.refresh_markers(self.rir_markers)
         self.final_mix_markers = list(result.markers)
         self.final_mix_tab.set_markers(self.final_mix_markers)
@@ -1169,11 +1227,11 @@ class MainWindow(QMainWindow):
                 else ""
             )
             self.log_status(
-                f"Adaptive Acoustics: {len(result.markers)} segment(s) "
+                f"Adaptive Acoustics: {len(result.markers)} zone(s) "
                 f"({len(result.profile.change_points_s)} shift(s){rt_info}{drr_info})."
             )
         else:
-            self.log_status(f"Auto-RIR generated {len(result.markers)} segment marker(s).")
+            self.log_status(f"Auto-RIR generated {len(result.markers)} acoustic zone(s).")
 
     def add_manual_rir_marker(self) -> None:
         if not self.swapped_audio_path:
@@ -1215,32 +1273,61 @@ class MainWindow(QMainWindow):
         for row in rows:
             if 0 <= row < len(self.rir_markers):
                 self.rir_markers.pop(row)
+            if 0 <= row < len(self._auto_rir_base_wets):
+                self._auto_rir_base_wets.pop(row)
         self.rir_tab.refresh_markers(self.rir_markers)
 
     def clear_rir_markers(self) -> None:
         self.rir_markers.clear()
+        self._auto_rir_base_wets.clear()
         self.rir_tab.refresh_markers(self.rir_markers)
 
     # --- Step 3: Full Preview, Segment Audition & Final Export ---
 
     def run_full_preview(self) -> None:
-        if not self.swapped_audio_path:
+        if not self.swapped_audio_path or not self.source_audio_path:
             QMessageBox.warning(self, "No Swapped Audio", "Perform Voice Swap first.")
             return
+        try:
+            room_dim = self.rir_tab.parse_room_dim()
+        except ValueError:
+            room_dim = self.rir_tab.current_environment().default_room_dim
+
         self.player.release_track("final_mix")
+        mode = self.rir_tab.current_acoustics_mode()
         tracking = self.rir_tab.get_acoustic_tracking_params()
         self._start_worker(
-            run_full_preview_pipeline,
+            run_acoustics_and_preview_pipeline,
             config=self.config,
+            model_manager=self.model_manager,
+            source_audio_path=self.source_audio_path,
             swapped_audio_path=self.swapped_audio_path,
+            default_room_dim=room_dim,
             rir_markers=list(self.rir_markers),
-            use_global_s2r=self.rir_tab.use_global_s2r_cb.isChecked(),
+            use_global_s2r=(mode == AcousticsMode.AUTO_STATIC),
             global_s2r_rir_path=self.estimated_global_rir_path,
             global_s2r_wet_mix_pct=self.rir_tab.s2r_wet_slider.value(),
-            smooth_morphing=tracking.smooth_morphing,
-            morph_crossfade_ms=tracking.morph_crossfade_ms,
-            on_success=self._on_full_preview_done,
+            auto_match_if_empty=(mode == AcousticsMode.AUTO_ADAPTIVE and self._s2r_available),
+            dry_only=(mode == AcousticsMode.DRY),
+            segment_duration_s=self.rir_tab.get_auto_segment_duration(),
+            scene_cuts_s=list(self.scene_cuts_s),
+            use_scene_cuts=(
+                self.rir_tab.use_scene_cuts_cb.isChecked()
+                or self.rir_tab.auto_scene_cuts_cb.isChecked()
+            ),
+            input_video_path=self.input_video_path,
+            scene_detect_params=self.rir_tab.get_scene_detect_params(),
+            acoustic_tracking=tracking,
+            preseparated_vocals_path=self.separated_vocals_path,
+            on_success=self._on_step2_preview_bundle_done,
         )
+
+    def _on_step2_preview_bundle_done(self, bundle: Step2PreviewBundle) -> None:
+        if bundle.auto_rir is not None:
+            self._on_auto_rir_done(bundle.auto_rir)
+        if bundle.global_rir_path is not None:
+            self._on_global_s2r_done((bundle.global_rir_path, bundle.global_rt60))
+        self._on_full_preview_done(bundle.preview)
 
     def _on_full_preview_done(self, result: PreviewResult) -> None:
         old_preview = self.final_preview_audio_path
@@ -1281,8 +1368,15 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Missing Output Folder", "Select an output folder first.")
             return
 
-        markers_to_use = self.final_mix_markers if self.final_mix_markers else self.rir_markers
-        use_global_s2r = self.rir_tab.use_global_s2r_cb.isChecked() and not self.final_mix_markers
+        mode = self.rir_tab.current_acoustics_mode()
+        if mode == AcousticsMode.DRY and not self.final_mix_markers:
+            markers_to_use: list[RirMarker] = []
+            use_global_s2r = False
+        else:
+            markers_to_use = list(
+                self.final_mix_markers if self.final_mix_markers else self.rir_markers
+            )
+            use_global_s2r = mode == AcousticsMode.AUTO_STATIC and not self.final_mix_markers
         demucs_params = self.final_mix_tab.get_demucs_params()
         tracking = self.rir_tab.get_acoustic_tracking_params()
 
@@ -1359,9 +1453,17 @@ class MainWindow(QMainWindow):
         configure_torch_acceleration(self.config.performance)
         self.voice_markers = state.voice_markers
         self.rir_markers = state.rir_markers
+        self._capture_auto_rir_base_wets(self.rir_markers)
         self.final_mix_markers = list(state.rir_markers)
         self.scene_cuts_s = state.scene_cuts_s
         self.estimated_source_rt60 = state.estimated_source_rt60
+        self.rir_tab.set_source_rt60_summary(self.estimated_source_rt60)
+        if state.use_global_speech2rir:
+            self.rir_tab.set_acoustics_mode(AcousticsMode.AUTO_STATIC)
+        elif state.environment == EnvironmentPreset.OUTSIDE:
+            self.rir_tab.set_acoustics_mode(AcousticsMode.DRY)
+        else:
+            self.rir_tab.set_acoustics_mode(AcousticsMode.AUTO_ADAPTIVE)
         if state.output_dir_path:
             self.output_dir_path = Path(state.output_dir_path)
             self.setup_panel.output_dir_edit.setText(state.output_dir_path)

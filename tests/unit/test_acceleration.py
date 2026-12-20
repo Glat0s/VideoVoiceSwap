@@ -19,8 +19,10 @@ def test_quality_presets_provide_expected_defaults() -> None:
     assert hq.reduce_source_echo is True
 
     studio = QualityPreset.STUDIO_SINGING.to_vc_params()
+    assert list(QualityPreset)[0] == QualityPreset.STUDIO_SINGING
     assert studio.f0_condition is True
-    assert studio.diffusion_steps == 45
+    assert studio.diffusion_steps == 35
+    assert studio.auto_f0_adjust is True
 
     fast = QualityPreset.FAST_PREVIEW.to_vc_params()
     assert fast.diffusion_steps < hq.diffusion_steps

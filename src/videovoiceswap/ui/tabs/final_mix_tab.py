@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 
 from videovoiceswap.domain.markers import RirMarker, RirMode, SegmentEffects
 from videovoiceswap.domain.params import DemucsParams, SeparatorEngine
-from videovoiceswap.ui.theme import format_timecode
+from videovoiceswap.ui.theme import describe_rt60, format_timecode
 from videovoiceswap.ui.widgets.waveform import VisualMarker, WaveformWidget
 
 
@@ -382,16 +382,23 @@ class FinalMixTab(QWidget):
     def _format_marker(self, idx: int, m: RirMarker) -> str:
         span = f"{format_timecode(m.start_s)}–{format_timecode(m.end_s)}"
         if m.mode == RirMode.SPEECH2RIR and m.s2r_rir_path:
-            rt = f", RT60≈{m.estimated_rt60:.2f}s" if m.estimated_rt60 is not None else ""
-            drr = f", DRR {m.estimated_drr_db:+.1f}dB" if m.estimated_drr_db is not None else ""
-            tag = (
-                f"S2R {int(round(m.effects.rir_wet_mix * 100))}%{rt}{drr} "
-                f"({Path(m.s2r_rir_path).stem})"
-            )
+            room_desc = describe_rt60(m.estimated_rt60)
+            wet_pct = int(round(m.effects.rir_wet_mix * 100))
+            details: list[str] = []
+            if m.estimated_rt60 is not None:
+                details.append(f"{m.estimated_rt60:.2f}s")
+            if m.estimated_drr_db is not None:
+                details.append(f"DRR {m.estimated_drr_db:+.1f}dB")
+            det = f" ({', '.join(details)})" if details else f" ({Path(m.s2r_rir_path).stem})"
+            tag = f"{room_desc} · Reverb {wet_pct}%{det}"
         elif m.mode == RirMode.SIMULATED:
-            tag = f"Sim RT60={m.simulated_rir.rt60:.2f}s ({int(m.effects.rir_wet_mix * 100)}%)"
+            room_desc = describe_rt60(m.simulated_rir.rt60)
+            tag = (
+                f"Custom {room_desc} RT60={m.simulated_rir.rt60:.2f}s "
+                f"({int(round(m.effects.rir_wet_mix * 100))}%)"
+            )
         else:
-            tag = "Dry"
+            tag = "Dry (No Reverb)"
         return f"Seg {idx + 1} [{span}] · {tag} · {m.effects.volume_db:+.1f} dB"
 
     def _on_waveform_marker_clicked(self, start_s: float, end_s: float) -> None:

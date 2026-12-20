@@ -323,10 +323,20 @@ class SwapTab(QWidget):
 
         right_layout.addWidget(self.sub_tabs, 1)
 
+        self.active_vc_summary_label = QLabel()
+        self.active_vc_summary_label.setProperty("role", "summary_pill")
+        self.active_vc_summary_label.setWordWrap(True)
+        self.active_vc_summary_label.setToolTip(
+            "Currently active voice conversion engine & key settings. Change presets above or "
+            "open the 'VC Tuning' tab to customize."
+        )
+        right_layout.addWidget(self.active_vc_summary_label)
+
         self.swap_btn = QPushButton("Step 1: Swap Voice on Marked Segments")
         self.swap_btn.setProperty("variant", "primary")
         self.swap_btn.setToolTip(
-            "Runs Seed-VC voice conversion on all listed markers and opens Step 2 (Acoustics / RIR)."
+            "Converts all marked segments using the active VC engine and automatically advances "
+            "to Step 2 (Room Acoustics)."
         )
         right_layout.addWidget(self.swap_btn)
         right_scroll = QScrollArea()
@@ -365,7 +375,7 @@ class SwapTab(QWidget):
         self.apply_speaker_btn.clicked.connect(self._emit_apply_speaker)
         self.swap_btn.clicked.connect(self.swapVoiceRequested)
 
-        self.diffusion_slider.valueChanged.connect(lambda v: self.diffusion_label.setText(str(v)))
+        self.diffusion_slider.valueChanged.connect(self._on_vc_summary_changed)
         self.cfg_slider.valueChanged.connect(lambda v: self.cfg_label.setText(f"{v / 100.0:.2f}"))
         self.intelligibility_slider.valueChanged.connect(
             lambda v: self.intelligibility_label.setText(f"{v / 100.0:.2f}")
@@ -376,16 +386,37 @@ class SwapTab(QWidget):
         )
         self.engine_combo.currentIndexChanged.connect(self._on_engine_changed)
         self.f0_checkbox.toggled.connect(self._on_f0_checkbox_toggled)
+        self.auto_f0_checkbox.toggled.connect(self._update_vc_summary)
+        self.isolate_vocals_cb.toggled.connect(self._update_vc_summary)
+        self.convert_style_cb.toggled.connect(self._update_vc_summary)
 
-        # Initialize default engine (Seed-VC v2.0) and contextual controls
+        # Initialize default engine (Seed-VC v1 44.1 kHz Singing) and contextual controls
         self.set_vc_params(VCParams())
+
+    def _on_vc_summary_changed(self, v: int) -> None:
+        self.diffusion_label.setText(str(v))
+        self._update_vc_summary()
+
+    def _update_vc_summary(self, *_args: object) -> None:
+        eng = self.current_engine()
+        steps = self.diffusion_slider.value()
+        tags: list[str] = [f"{steps} steps"]
+        if eng.supports_singing_f0:
+            tags.append(
+                "Singing/F0 Auto-Pitch" if self.auto_f0_checkbox.isChecked() else "Singing/F0"
+            )
+        if self.isolate_vocals_cb.isChecked():
+            tags.append("Vocal Isolation")
+        if eng == VCEngine.SEED_VC_V2 and self.convert_style_cb.isChecked():
+            tags.append("AR Style")
+        self.active_vc_summary_label.setText(f"Active: {eng.display_name} · {' · '.join(tags)}")
 
     def current_engine(self) -> VCEngine:
         raw = self.engine_combo.currentData()
         try:
             return VCEngine(raw)
         except ValueError:
-            return VCEngine.SEED_VC_V2
+            return VCEngine.SEED_VC_V1_SINGING
 
     def _on_engine_changed(self) -> None:
         eng = self.current_engine()
@@ -406,6 +437,7 @@ class SwapTab(QWidget):
 
         self.auto_f0_checkbox.setEnabled(supports_f0)
         self.pitch_slider.setEnabled(supports_f0)
+        self._update_vc_summary()
 
     def _on_f0_checkbox_toggled(self, checked: bool) -> None:
         eng = self.current_engine()
@@ -479,6 +511,7 @@ class SwapTab(QWidget):
         self.match_loudness_cb.setChecked(params.match_source_loudness)
         self.reduce_echo_cb.setChecked(params.reduce_source_echo)
         self.echo_rt60_edit.setText(f"{params.source_echo_rt60_threshold:g}")
+        self._update_vc_summary()
 
     def refresh_markers(self, markers: list[VoiceMarker]) -> None:
         self.marker_list.clear()

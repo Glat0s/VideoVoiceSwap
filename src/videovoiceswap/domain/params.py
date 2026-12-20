@@ -69,15 +69,29 @@ class SeparatorEngine(StrEnum):
 
 
 class QualityPreset(StrEnum):
-    """One-click voice conversion quality presets."""
+    """One-click voice conversion quality & speed presets."""
 
-    HIGH_QUALITY = "High Quality Speech (Seed-VC v2.0)"
-    PRO_SINGING = "Pro Singing / Vocals (YingMusic-SVC 44.1 kHz)"
-    STUDIO_SINGING = "Studio / Singing (Seed-VC v1 44.1 kHz F0)"
-    UNIFIED_VEVO2 = "Unified Speech & Singing (Vevo2 24 kHz)"
-    FAST_PREVIEW = "Fast Preview (Seed-VC v1 22 kHz)"
+    STUDIO_SINGING = "Recommended: Seed-VC v1 Singing (44.1 kHz F0)"
+    PRO_SINGING = "Pro Singing / Loud Music (YingMusic-SVC 44.1 kHz)"
+    HIGH_QUALITY = "Clean Dialogue Speech (Seed-VC v2.0 22 kHz)"
+    UNIFIED_VEVO2 = "Unified Speech & Singing (Vevo2 FM 24 kHz)"
+    FAST_PREVIEW = "Fast Draft Preview (Seed-VC v1 22 kHz)"
 
     def to_vc_params(self) -> VCParams:
+        if self == QualityPreset.STUDIO_SINGING:
+            return VCParams(
+                engine=VCEngine.SEED_VC_V1_SINGING,
+                diffusion_steps=35,
+                length_adjust=1.0,
+                inference_cfg_rate=0.70,
+                f0_condition=True,
+                auto_f0_adjust=True,
+                pitch_shift=0,
+                reduce_source_echo=True,
+                source_echo_rt60_threshold=0.65,
+                match_source_loudness=True,
+                isolate_vocals_before_vc=False,
+            )
         if self == QualityPreset.PRO_SINGING:
             return VCParams(
                 engine=VCEngine.YINGMUSIC_SVC,
@@ -88,20 +102,6 @@ class QualityPreset(StrEnum):
                 auto_f0_adjust=True,
                 pitch_shift=0,
                 reduce_source_echo=False,
-                source_echo_rt60_threshold=0.65,
-                match_source_loudness=True,
-                isolate_vocals_before_vc=True,
-            )
-        if self == QualityPreset.STUDIO_SINGING:
-            return VCParams(
-                engine=VCEngine.SEED_VC_V1_SINGING,
-                diffusion_steps=45,
-                length_adjust=1.0,
-                inference_cfg_rate=0.70,
-                f0_condition=True,
-                auto_f0_adjust=True,
-                pitch_shift=0,
-                reduce_source_echo=True,
                 source_echo_rt60_threshold=0.65,
                 match_source_loudness=True,
                 isolate_vocals_before_vc=True,
@@ -148,6 +148,25 @@ class QualityPreset(StrEnum):
         )
 
 
+class AcousticsMode(StrEnum):
+    """Plain-English room acoustics mode selector for Step 2."""
+
+    AUTO_ADAPTIVE = "auto_adaptive"
+    AUTO_STATIC = "auto_static"
+    DRY = "dry"
+    MANUAL = "manual"
+
+    @property
+    def display_name(self) -> str:
+        labels = {
+            AcousticsMode.AUTO_ADAPTIVE: "Auto: Track Speaker Movement & Rooms (Recommended)",
+            AcousticsMode.AUTO_STATIC: "Auto: Single Static Room (Fast Global Match)",
+            AcousticsMode.DRY: "Outdoor / Dry Voice (No Reverb)",
+            AcousticsMode.MANUAL: "Manual / Custom Room Zones",
+        }
+        return labels[self]
+
+
 @dataclass(slots=True)
 class VCParams:
     """Parameters for zero-shot voice / singing voice conversion."""
@@ -155,13 +174,13 @@ class VCParams:
     diffusion_steps: int = 35
     length_adjust: float = 1.0
     inference_cfg_rate: float = 0.70
-    f0_condition: bool = False
+    f0_condition: bool = True
     auto_f0_adjust: bool = True
     pitch_shift: int = 0
     reduce_source_echo: bool = True
     source_echo_rt60_threshold: float = 0.65
     match_source_loudness: bool = True
-    engine: VCEngine = VCEngine.SEED_VC_V2
+    engine: VCEngine = VCEngine.SEED_VC_V1_SINGING
     convert_style: bool = False
     intelligibility_cfg_rate: float = 0.70
     isolate_vocals_before_vc: bool = False
@@ -181,13 +200,13 @@ class VCParams:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> VCParams:
-        f0 = bool(data.get("f0_condition", False))
+        f0 = bool(data.get("f0_condition", True))
         raw_engine = data.get("engine")
         if raw_engine is not None:
             try:
                 engine = VCEngine(raw_engine)
             except ValueError:
-                engine = VCEngine.SEED_VC_V1_SINGING if f0 else VCEngine.SEED_VC_V2
+                engine = VCEngine.SEED_VC_V1_SINGING if f0 else VCEngine.SEED_VC_V1_SPEECH
         else:
             engine = VCEngine.SEED_VC_V1_SINGING if f0 else VCEngine.SEED_VC_V1_SPEECH
         return cls(
@@ -329,6 +348,7 @@ class AutomationConfig:
     auto_clean_target_voice: bool = True
     auto_detect_scenes_in_auto_pipeline: bool = True
     auto_match_acoustics_in_auto_pipeline: bool = True
+    auto_match_acoustics_after_swap: bool = True
     auto_reduce_source_echo: bool = True
     auto_match_loudness: bool = True
     auto_advance_tabs: bool = True
@@ -349,6 +369,7 @@ class AutomationConfig:
             auto_match_acoustics_in_auto_pipeline=bool(
                 data.get("auto_match_acoustics_in_auto_pipeline", True)
             ),
+            auto_match_acoustics_after_swap=bool(data.get("auto_match_acoustics_after_swap", True)),
             auto_reduce_source_echo=bool(data.get("auto_reduce_source_echo", True)),
             auto_match_loudness=bool(data.get("auto_match_loudness", True)),
             auto_advance_tabs=bool(data.get("auto_advance_tabs", True)),
@@ -369,6 +390,8 @@ class AcousticTrackingParams:
     smooth_morphing: bool = True
     morph_crossfade_ms: float = 400.0
     sensitivity: int = 5  # 1 (fewest splits) .. 10 (most sensitive to speaker movement)
+    wet_intensity_scale: float = 1.0  # 0.0 (dry) .. 1.5 (extra reverb); 1.0 = natural auto match
+    auto_include_scene_cuts: bool = True
 
     @classmethod
     def from_sensitivity(
@@ -379,6 +402,8 @@ class AcousticTrackingParams:
         auto_adapt_wet_mix: bool = True,
         smooth_morphing: bool = True,
         morph_crossfade_ms: float = 400.0,
+        wet_intensity_scale: float = 1.0,
+        auto_include_scene_cuts: bool = True,
     ) -> AcousticTrackingParams:
         """Build balanced acoustic-shift thresholds from a 1..10 sensitivity slider."""
         lvl = max(1, min(10, int(level)))
@@ -404,6 +429,8 @@ class AcousticTrackingParams:
             smooth_morphing=smooth_morphing,
             morph_crossfade_ms=morph_crossfade_ms,
             sensitivity=lvl,
+            wet_intensity_scale=max(0.0, min(1.5, float(wet_intensity_scale))),
+            auto_include_scene_cuts=auto_include_scene_cuts,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -414,11 +441,13 @@ class AcousticTrackingParams:
         return cls(
             enabled=bool(data.get("enabled", True)),
             window_hop_s=max(0.5, float(data.get("window_hop_s", 1.5))),
-            rt60_change_threshold_s=max(0.03, float(data.get("rt60_change_threshold_s", 0.15))),
-            drr_change_threshold_db=max(0.5, float(data.get("drr_change_threshold_db", 3.0))),
+            rt60_change_threshold_s=max(0.03, float(data.get("rt60_change_threshold_s", 0.16))),
+            drr_change_threshold_db=max(0.5, float(data.get("drr_change_threshold_db", 2.4))),
             min_segment_s=max(1.0, float(data.get("min_segment_s", 3.0))),
             auto_adapt_wet_mix=bool(data.get("auto_adapt_wet_mix", True)),
             smooth_morphing=bool(data.get("smooth_morphing", True)),
             morph_crossfade_ms=max(20.0, float(data.get("morph_crossfade_ms", 400.0))),
             sensitivity=max(1, min(10, int(data.get("sensitivity", 5)))),
+            wet_intensity_scale=max(0.0, min(1.5, float(data.get("wet_intensity_scale", 1.0)))),
+            auto_include_scene_cuts=bool(data.get("auto_include_scene_cuts", True)),
         )

@@ -133,11 +133,13 @@ class SetupPanel(QWidget):
         for preset in QualityPreset:
             self.quality_combo.addItem(preset.value, preset.value)
         self.quality_combo.setToolTip(
-            "• High Quality Speech (Seed-VC v2.0): Ultra-clean 22 kHz dialogue conversion (35 steps).\n"
-            "• Pro Singing / Vocals (YingMusic-SVC 44.1 kHz): Flow-GRPO singing VC + BS-RoFormer lead vocal isolation.\n"
-            "• Studio / Singing (Seed-VC v1 44.1 kHz F0): 45 steps with RMVPE pitch tracking + BS-RoFormer isolation.\n"
-            "• Unified Speech & Singing (Vevo2 24 kHz): Independent Amphion flow-matching model for dialogue & vocals.\n"
-            "• Fast Preview (Seed-VC v1 22 kHz): 18 steps for rapid drafts."
+            "• Recommended: Seed-VC v1 Singing (44.1 kHz F0): Best balance of quality, expressive pitch/singing, "
+            "and fast RTX speed (35 steps, RMVPE F0 + auto pitch alignment).\n"
+            "• Pro Singing / Loud Music (YingMusic-SVC 44.1 kHz): Flow-GRPO singing VC + automatic BS-RoFormer "
+            "lead-vocal isolation for songs with heavy accompaniment.\n"
+            "• Clean Dialogue Speech (Seed-VC v2.0 22 kHz): Ultra-clean spoken dialogue & low accent bleed.\n"
+            "• Unified Speech & Singing (Vevo2 FM 24 kHz): Independent Amphion flow-matching model.\n"
+            "• Fast Draft Preview (Seed-VC v1 22 kHz): 18 steps for rapid previews."
         )
         self.perf_btn = QPushButton("GPU / Engine...")
         self.perf_btn.setToolTip(
@@ -168,9 +170,9 @@ class SetupPanel(QWidget):
         self.auto_process_btn.setToolTip(
             "Automatically executes the full best-quality pipeline in one click:\n"
             "1. Cleans target voice (if checked)\n"
-            "2. Converts marked sections with your chosen VC engine (+ optional BS-RoFormer lead-vocal isolation)\n"
-            "3. Detects scene changes & matches room acoustics with Speech2RIR\n"
-            "4. Preserves original background music & harmonies with BS-RoFormer / Demucs\n"
+            "2. Converts marked sections with your chosen VC engine (default: Seed-VC v1 44.1 kHz Singing)\n"
+            "3. Tracks speaker movement, room RT60 & distance shifts + camera cuts (Adaptive Speech2RIR)\n"
+            "4. Smoothly morphs room reverb (400 ms) & preserves original background music (BS-RoFormer)\n"
             "5. Exports a broadcast-limited 256k AAC MP4 (and populates all tabs for fine-tuning)"
         )
         express_layout.addWidget(self.auto_process_btn)
@@ -221,7 +223,7 @@ class SetupPanel(QWidget):
         try:
             preset = QualityPreset(raw)
         except ValueError:
-            preset = QualityPreset.HIGH_QUALITY
+            preset = QualityPreset.STUDIO_SINGING
         self.qualityPresetChanged.emit(preset)
 
     def current_quality_preset(self) -> QualityPreset:
@@ -229,7 +231,7 @@ class SetupPanel(QWidget):
         try:
             return QualityPreset(raw)
         except ValueError:
-            return QualityPreset.HIGH_QUALITY
+            return QualityPreset.STUDIO_SINGING
 
     def update_workflow_state(
         self,
@@ -269,7 +271,8 @@ class SetupPanel(QWidget):
             )
         elif not has_preview:
             self.next_hint_label.setText(
-                "Voice swapped! In Step 2, click 'Auto Match Room Acoustics' then 'Render Final Mix Preview'."
+                "Voice swapped! In Step 2, review the matched room acoustics (or tweak Reverb Strength) "
+                "and click 'Apply Acoustics & Open Final Mix →'."
             )
         elif not has_exported:
             self.next_hint_label.setText(

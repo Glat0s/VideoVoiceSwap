@@ -14,6 +14,32 @@ def format_timecode(seconds: float) -> str:
     return f"{mins:02d}:{rem:04.1f}"
 
 
+def describe_rt60(rt60_s: float | None) -> str:
+    """Convert raw RT60 decay seconds into a plain-English acoustic room description."""
+    if rt60_s is None:
+        return "Unknown"
+    if rt60_s < 0.25:
+        return "Dry / Close Studio"
+    if rt60_s < 0.50:
+        return "Normal Room"
+    if rt60_s < 0.85:
+        return "Live / Echoey Room"
+    return "Large Hall / Heavy Reverb"
+
+
+def describe_distance(drr_db: float | None) -> str:
+    """Convert raw DRR (dB) into a plain-English mic-distance descriptor."""
+    if drr_db is None:
+        return ""
+    if drr_db >= 7.0:
+        return "Close Mic"
+    if drr_db >= 1.5:
+        return "Mid Distance"
+    if drr_db >= -2.5:
+        return "Room Distance"
+    return "Far / Reverberant"
+
+
 DARK_STUDIO_QSS = """
 QMainWindow, QDialog {
     background-color: #14171F;
@@ -74,6 +100,23 @@ QLabel[role="hint"] {
     border-radius: 6px;
     color: #A8C5F0;
     padding: 6px 10px;
+    font-size: 12px;
+}
+QLabel[role="acoustic_card"] {
+    background-color: #162629;
+    border: 1px solid #235359;
+    border-radius: 6px;
+    color: #99F6E4;
+    padding: 7px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel[role="summary_pill"] {
+    background-color: #182032;
+    border: 1px solid #2C3A56;
+    border-radius: 5px;
+    color: #B6CCF5;
+    padding: 4px 8px;
     font-size: 12px;
 }
 QLabel[role="timecode"] {
