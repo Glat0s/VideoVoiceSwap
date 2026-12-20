@@ -151,11 +151,11 @@ class FinalMixTab(QWidget):
         rir_grid.addWidget(QLabel("RIR Wet Mix (%):"), 1, 0)
         self.wet_slider = QSlider(Qt.Orientation.Horizontal)
         self.wet_slider.setRange(0, 100)
-        self.wet_slider.setValue(35)
+        self.wet_slider.setValue(22)
         self.wet_slider.setToolTip(
-            "Dry/Wet reverb mix for this segment (0% = dry voice, 35% = natural room blend, 100% = full reverb)."
+            "Parallel aux-send reverb level (0% = dry voice, 18-28% = natural indoor room, 45%+ = large hall)."
         )
-        self.wet_label = QLabel("35%")
+        self.wet_label = QLabel("22%")
         rir_grid.addWidget(self.wet_slider, 1, 1)
         rir_grid.addWidget(self.wet_label, 1, 2)
 

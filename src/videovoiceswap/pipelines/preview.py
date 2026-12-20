@@ -200,6 +200,7 @@ def run_acoustics_and_preview_pipeline(
                 config=config,
                 model_manager=model_manager,
                 source_audio_path=source_audio_path,
+                swapped_audio_path=swapped_audio_path,
                 progress_callback=lambda v, d: _progress(int(v * 0.55), d),
                 log_callback=log_callback,
             )
@@ -232,6 +233,7 @@ def run_acoustics_and_preview_pipeline(
             scene_detect_params=scene_detect_params,
             acoustic_tracking=tracking,
             preseparated_vocals_path=preseparated_vocals_path,
+            swapped_audio_path=swapped_audio_path,
             progress_callback=lambda v, d: _progress(int(v * 0.60), d),
             log_callback=log_callback,
             cancel_event=cancel_event,

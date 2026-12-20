@@ -29,7 +29,7 @@ class ProjectState:
     default_room_dim: list[float] = field(default_factory=lambda: [6.0, 4.0, 2.8])
     estimated_source_rt60: float | None = None
     use_global_speech2rir: bool = False
-    global_s2r_wet_mix_pct: int = 35
+    global_s2r_wet_mix_pct: int = 22
     auto_rir_segment_duration_s: float = 20.0
     use_scene_cuts_for_auto_rir: bool = False
     scene_cuts_s: list[float] = field(default_factory=list)

@@ -303,7 +303,9 @@ def analyze_acoustic_trajectory(
     params: AcousticTrackingParams,
     *,
     hard_cuts_s: Sequence[float] | None = None,
-    base_wet_mix: float = 0.35,
+    base_wet_mix: float = 0.22,
+    swapped_baseline_rt60: float | None = None,
+    swapped_baseline_drr_db: float | None = None,
     max_windows: int = 480,
     progress_callback: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
@@ -416,7 +418,7 @@ def analyze_acoustic_trajectory(
         rt_sl = rtf[mask]
         rt_valid = rt_sl[np.isfinite(rt_sl) & (r_sl >= floor * 0.5)]
         if rt_valid.size >= 3:
-            raw_rt60[i] = float(np.percentile(rt_valid, 35))
+            raw_rt60[i] = float(np.percentile(rt_valid, 25))
 
         s_idx8 = max(0, int(round(s_sec * fs_mle)))
         e_idx8 = min(audio_8k.size, int(round((s_sec + mle_win_s) * fs_mle)))
@@ -497,16 +499,55 @@ def analyze_acoustic_trajectory(
                 float(np.median(d_vals)) if d_vals.size > 0 else s2r_res.estimated_drr_db
             )
 
+            # Residual-reverb compensation: avoid stacking a second full reverb when the
+            # swapped voice already carries genuine room ambience (confirmed by low DRR < +8 dB
+            # OR high RT60 > 0.40s — preventing dry fast continuous speech from false-triggering).
+            effective_rt60 = med_rt60
+            wet_comp_factor = 1.0
+            swp_is_reverberant = (
+                swapped_baseline_rt60 is not None
+                and np.isfinite(swapped_baseline_rt60)
+                and (
+                    (
+                        swapped_baseline_drr_db is not None
+                        and np.isfinite(swapped_baseline_drr_db)
+                        and swapped_baseline_drr_db < 8.0
+                        and swapped_baseline_rt60 > 0.20
+                    )
+                    or (swapped_baseline_drr_db is None and swapped_baseline_rt60 > 0.35)
+                    or swapped_baseline_rt60 > 0.45
+                )
+            )
+            if med_rt60 is not None and swp_is_reverberant:
+                assert swapped_baseline_rt60 is not None
+                if med_rt60 <= swapped_baseline_rt60 + 0.06:
+                    effective_rt60 = max(0.12, med_rt60 * 0.60)
+                    wet_comp_factor = 0.30
+                else:
+                    swp_excess = max(0.0, swapped_baseline_rt60 - 0.18)
+                    effective_rt60 = float(
+                        np.sqrt(max(0.01, med_rt60 * med_rt60 - swp_excess * swp_excess))
+                    )
+                    wet_comp_factor = float(
+                        np.clip(effective_rt60 / max(med_rt60, 0.15), 0.35, 1.0)
+                    )
+
             rir_wf = (
-                calibrate_rir_to_target_rt60(s2r_res.rir_waveform, s2r_res.sample_rate, med_rt60)
-                if med_rt60 is not None
+                calibrate_rir_to_target_rt60(
+                    s2r_res.rir_waveform,
+                    s2r_res.sample_rate,
+                    effective_rt60,
+                    target_drr_db=med_drr,
+                )
+                if effective_rt60 is not None
                 else s2r_res.rir_waveform
             )
-            wet = (
+            raw_wet = (
                 drr_to_wet_mix(med_drr, med_rt60, base_wet=base_wet_mix)
                 if params.auto_adapt_wet_mix
                 else float(base_wet_mix)
             )
+            wet = round(max(0.04, raw_wet * wet_comp_factor), 3) if params.auto_adapt_wet_mix else raw_wet
             plans.append(
                 AcousticSegmentPlan(
                     start_s=seg_start,

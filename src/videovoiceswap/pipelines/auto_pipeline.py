@@ -142,6 +142,7 @@ def run_one_click_auto_pipeline(
                 use_scene_cuts=len(scene_cuts) > 0,
                 acoustic_tracking=tracking,
                 preseparated_vocals_path=swap_res.separated_vocals_path,
+                swapped_audio_path=swap_res.swapped_audio_path,
                 progress_callback=lambda v, d: _progress(
                     60 + int(v * 0.12), f"Auto 3/5 Acoustics: {d}"
                 ),
@@ -166,7 +167,7 @@ def run_one_click_auto_pipeline(
         rir_markers=rir_markers,
         use_global_s2r=False,
         global_s2r_rir_path=None,
-        global_s2r_wet_mix_pct=35,
+        global_s2r_wet_mix_pct=22,
         smooth_morphing=tracking.smooth_morphing,
         morph_crossfade_ms=tracking.morph_crossfade_ms,
         progress_callback=lambda v, d: _progress(72 + int(v * 0.08), f"Auto 4/5 Mix: {d}"),
@@ -184,7 +185,7 @@ def run_one_click_auto_pipeline(
         rir_markers=rir_markers,
         use_global_s2r=False,
         global_s2r_rir_path=None,
-        global_s2r_wet_mix_pct=35,
+        global_s2r_wet_mix_pct=22,
         demucs_params=demucs_params,
         preseparated_background_path=swap_res.separated_background_path,
         smooth_morphing=tracking.smooth_morphing,

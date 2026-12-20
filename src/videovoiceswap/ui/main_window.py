@@ -1141,6 +1141,7 @@ class MainWindow(QMainWindow):
                     config=self.config,
                     model_manager=self.model_manager,
                     source_audio_path=self.source_audio_path,
+                    swapped_audio_path=self.swapped_audio_path,
                     on_success=self._on_global_s2r_done,
                 )
 
@@ -1200,6 +1201,7 @@ class MainWindow(QMainWindow):
             scene_detect_params=self.rir_tab.get_scene_detect_params(),
             acoustic_tracking=self.rir_tab.get_acoustic_tracking_params(),
             preseparated_vocals_path=self.separated_vocals_path,
+            swapped_audio_path=self.swapped_audio_path,
             on_success=self._on_auto_rir_done,
         )
 
