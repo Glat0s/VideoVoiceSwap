@@ -31,8 +31,28 @@ from videovoiceswap.ui.widgets.video_preview import VideoPreviewPanel
 from videovoiceswap.ui.widgets.waveform import WaveformWidget
 
 
-def test_mel_spectrogram_handles_tiny_inputs_without_reflect_pad_crash() -> None:
+def test_mel_spectrogram_handles_tiny_inputs_without_reflect_pad_crash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Regression test for `padding (768, 768) at dimension 2 of input [1, 1, 744]`."""
+    import importlib.util
+    import sys
+    import types
+
+    monkeypatch.syspath_prepend(str(AppConfig().app_root))
+    if importlib.util.find_spec("librosa") is None:
+        fake_librosa = types.ModuleType("librosa")
+        fake_filters = types.ModuleType("librosa.filters")
+
+        def _fake_mel(*, sr: int, n_fft: int, n_mels: int, **_kw: Any) -> np.ndarray:
+            del sr
+            return np.ones((n_mels, n_fft // 2 + 1), dtype=np.float32) / float(n_fft // 2 + 1)
+
+        fake_filters.mel = _fake_mel  # type: ignore[attr-defined]
+        fake_librosa.filters = fake_filters  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "librosa", fake_librosa)
+        monkeypatch.setitem(sys.modules, "librosa.filters", fake_filters)
+
     from modules.audio import mel_spectrogram
 
     for n_samples in (744, 256, 64):
