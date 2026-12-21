@@ -14,6 +14,7 @@ from videovoiceswap.audio.effects import (
     apply_master_limiter,
     apply_segment_effects,
     convolve_with_rir,
+    promote_mono_to_stereo,
     render_adaptive_rir_track,
 )
 from videovoiceswap.audio.io import load_audio, save_audio
@@ -60,8 +61,18 @@ def run_full_preview_pipeline(
             progress_callback(max(0, min(100, int(val))), desc)
 
     _progress(5, "Loading swapped audio for preview...")
-    base_audio, sr = load_audio(swapped_audio_path, mono=True)
+    base_audio, sr = load_audio(swapped_audio_path, mono=False)
     duration_s = float(base_audio.shape[0]) / float(sr) if sr > 0 else 0.0
+
+    # Promote mono voice-swap track to stereo when RIR reverb or stereo panning is active so
+    # decorrelated stereo diffuse tails bloom naturally instead of collapsing to mono center.
+    need_stereo = use_global_s2r or any(
+        m.mode != RirMode.DRY
+        and (m.effects.stereo_width > 0.01 or abs(m.effects.stereo_pan) > 0.02)
+        for m in rir_markers
+    )
+    if need_stereo and base_audio.ndim == 1:
+        base_audio = promote_mono_to_stereo(base_audio)
 
     active_markers: list[RirMarker] = []
     if use_global_s2r:
@@ -124,10 +135,16 @@ def render_segment_preview(
     """Render a single segment with its current RIR + Pedalboard FX for fast auditioning."""
     seg_audio, sr = load_audio(
         swapped_audio_path,
-        mono=True,
+        mono=False,
         offset_s=marker.start_s,
         duration_s=marker.duration_s,
     )
+    if (
+        seg_audio.ndim == 1
+        and marker.mode != RirMode.DRY
+        and (marker.effects.stereo_width > 0.01 or abs(marker.effects.stereo_pan) > 0.02)
+    ):
+        seg_audio = promote_mono_to_stereo(seg_audio)
     processed = apply_master_limiter(apply_segment_effects(seg_audio, sr, marker), sr)
     out_path = config.tmp_dir / f"preview_segment_{segment_index}_{uuid.uuid4().hex[:8]}.wav"
     return save_audio(out_path, processed, sr)

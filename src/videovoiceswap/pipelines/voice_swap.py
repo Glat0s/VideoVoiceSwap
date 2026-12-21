@@ -18,7 +18,7 @@ from videovoiceswap.audio.stitching import match_length, stitch_segments_into_ba
 from videovoiceswap.audio.waveform import WaveformEnvelope, compute_waveform_envelope
 from videovoiceswap.config import AppConfig
 from videovoiceswap.domain.markers import VoiceMarker
-from videovoiceswap.domain.params import SeparatorEngine, VCEngine, VCParams
+from videovoiceswap.domain.params import DereverbMethod, SeparatorEngine, VCEngine, VCParams
 from videovoiceswap.models.clearvoice import ClearVoiceRunner
 from videovoiceswap.models.manager import LogCallback, ModelManager, ProgressCallback
 from videovoiceswap.models.rt60 import estimate_rt60_blind_array
@@ -26,6 +26,7 @@ from videovoiceswap.models.seed_vc import SeedVCRunner
 from videovoiceswap.models.seed_vc_v2 import SeedVCV2Runner
 from videovoiceswap.models.separator import separate_vocals_and_background
 from videovoiceswap.models.vevo2 import Vevo2FMRunner
+from videovoiceswap.models.wpe import wpe_dereverberate
 from videovoiceswap.models.yingmusic_svc import YingMusicSVCRunner
 
 logger = logging.getLogger(__name__)
@@ -219,57 +220,80 @@ def run_voice_swap_pipeline(
             work_audio = seg_audio
             work_sr = source_sr
 
-            # Optional echo reduction gated by fast BlindRT60 (lazy ClearVoice load, in-memory GPU SE).
+            # Optional echo reduction gated by fast EUSIPCO 2018 subband RT60:
+            # Auto picks singing-safe WPE linear prediction for F0/singing engines
+            # (zero neural hallucination) and ClearVoice SE for speech-only engines.
             se_used = False
-            if params.reduce_source_echo:
+            dereverb_mode = params.resolved_dereverb_method()
+            if dereverb_mode != DereverbMethod.OFF:
                 est_rt60 = estimate_rt60_blind_array(seg_audio, source_sr)
                 if est_rt60 is not None and params.source_echo_rt60_threshold < est_rt60 <= 3.5:
-                    if cv_runner is None and ClearVoiceRunner.is_available(config):
-                        cv_runner = ClearVoiceRunner(config)
-                        seg_base_int = int(seg_base)
+                    se_span = seg_span * 0.15
 
-                        def _se_load_prog(_v: int, d: str, _sb: int = seg_base_int) -> None:
-                            _progress(_sb, f"SE Load: {d}")
+                    def _se_run_prog(
+                        val: int,
+                        desc: str,
+                        *,
+                        _sb: float = seg_base,
+                        _sp: float = se_span,
+                        _i: int = idx,
+                    ) -> None:
+                        _progress(
+                            int(_sb + (val / 100.0) * _sp),
+                            f"Seg {_i + 1}/{total_markers}: {desc}",
+                        )
 
-                        cv_runner.load(progress_callback=_se_load_prog)
-                        model_manager.set("clearvoice", cv_runner)
-                        managed_cv = True
-                    if cv_runner is not None:
+                    if dereverb_mode == DereverbMethod.WPE:
                         _log(
                             f"Seg {idx + 1}: RT60={est_rt60:.2f}s > "
-                            f"{params.source_echo_rt60_threshold:.2f}s -> applying ClearVoice SE (GPU)."
+                            f"{params.source_echo_rt60_threshold:.2f}s -> applying WPE linear dereverb "
+                            "(singing-safe, preserves vocal harmonics)."
                         )
-                        se_span = seg_span * 0.15
-
-                        def _se_run_prog(
-                            val: int,
-                            desc: str,
-                            *,
-                            _sb: float = seg_base,
-                            _sp: float = se_span,
-                            _i: int = idx,
-                        ) -> None:
-                            _progress(
-                                int(_sb + (val / 100.0) * _sp),
-                                f"Seg {_i + 1}/{total_markers}: {desc}",
-                            )
-
                         try:
-                            work_audio, work_sr = cv_runner.enhance_array(
+                            work_audio = wpe_dereverberate(
                                 seg_audio,
                                 source_sr,
                                 progress_callback=_se_run_prog,
                                 cancel_event=cancel_event,
                             )
+                            work_sr = source_sr
                             se_used = True
                         except InterruptedError:
                             raise
                         except Exception as exc:
-                            _log(f"ClearVoice SE failed on seg {idx + 1}: {exc}", True)
+                            _log(f"WPE dereverb failed on seg {idx + 1}: {exc}", True)
+                    else:
+                        if cv_runner is None and ClearVoiceRunner.is_available(config):
+                            cv_runner = ClearVoiceRunner(config)
+                            seg_base_int = int(seg_base)
+
+                            def _se_load_prog(_v: int, d: str, _sb: int = seg_base_int) -> None:
+                                _progress(_sb, f"SE Load: {d}")
+
+                            cv_runner.load(progress_callback=_se_load_prog)
+                            model_manager.set("clearvoice", cv_runner)
+                            managed_cv = True
+                        if cv_runner is not None:
+                            _log(
+                                f"Seg {idx + 1}: RT60={est_rt60:.2f}s > "
+                                f"{params.source_echo_rt60_threshold:.2f}s -> applying ClearVoice SE (GPU)."
+                            )
+                            try:
+                                work_audio, work_sr = cv_runner.enhance_array(
+                                    seg_audio,
+                                    source_sr,
+                                    progress_callback=_se_run_prog,
+                                    cancel_event=cancel_event,
+                                )
+                                se_used = True
+                            except InterruptedError:
+                                raise
+                            except Exception as exc:
+                                _log(f"ClearVoice SE failed on seg {idx + 1}: {exc}", True)
                 elif est_rt60 is not None and est_rt60 > 3.5:
                     _log(
                         f"Seg {idx + 1}: RT60={est_rt60:.2f}s (>3.5s likely music/ambience) -> "
-                        "skipping ClearVoice SE to preserve natural vocal tone."
+                        "skipping echo cleanup to preserve natural vocal tone."
                     )
 
             vc_base = seg_base + (seg_span * 0.15 if se_used else 0.0)

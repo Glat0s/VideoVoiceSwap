@@ -81,23 +81,108 @@ def _from_pedalboard_layout(audio: np.ndarray, was_2d: bool) -> np.ndarray:
     return arr
 
 
+def _decorrelate_stereo_ir(
+    reverb_ir: np.ndarray,
+    sr: int,
+    stereo_width: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Generate a spectrally identical, decorrelated stereo L/R pair for late diffuse reverb.
+
+    Early reflections (<= 25 ms) remain coherent across L and R so stereo voice localization
+    stays focused; the late diffuse tail (> 25 ms) is orthogonalized via deterministic FFT
+    random-phase rotation (preserving exact power spectrum & Schroeder RT60) and blended with
+    inter-channel correlation ``rho = (1 - w^2) / (1 + w^2)``.
+    """
+    w = float(np.clip(stereo_width, 0.0, 1.0))
+    if w <= 0.01 or reverb_ir.size < max(64, int(round(0.04 * sr))):
+        return reverb_ir, reverb_ir
+
+    early_end = min(reverb_ir.size - 16, max(16, int(round(0.025 * sr))))
+    late = reverb_ir[early_end:].astype(np.float64)
+    if late.size < 32:
+        return reverb_ir, reverb_ir
+
+    # Measure smooth local RMS envelope of late tail so phase-rotated side tail keeps identical decay
+    env_win = max(16, int(round(0.020 * sr)))
+    kern = np.ones(env_win, dtype=np.float64) / float(env_win)
+    late_env = np.sqrt(np.maximum(np.convolve(late * late, kern, mode="same"), 1e-12))
+
+    # Deterministic all-pass phase-rotated side tail with identical magnitude spectrum & decay envelope
+    rng = np.random.default_rng(202509)
+    n_fft = 1 << int(np.ceil(np.log2(late.size)))
+    spec = np.fft.rfft(late, n=n_fft)
+    # Randomize phase smoothly above 250 Hz while keeping DC/Nyquist real
+    phases = rng.uniform(-np.pi, np.pi, size=spec.size)
+    phases[0] = 0.0
+    phases[-1] = 0.0
+    low_bins = max(1, int(round(250.0 * n_fft / max(1, sr))))
+    phases[:low_bins] *= np.linspace(0.0, 1.0, low_bins)
+    side_raw = np.fft.irfft(np.abs(spec) * np.exp(1j * phases), n=n_fft)[: late.size]
+
+    # Match temporal decay envelope of side_raw to late_env
+    side_env = np.sqrt(np.maximum(np.convolve(side_raw * side_raw, kern, mode="same"), 1e-12))
+    side_late = side_raw * (late_env / np.maximum(side_env, 1e-9))
+
+    # Smooth 8 ms transition at early/late boundary so stereo bloom opens seamlessly
+    xf = min(late.size, max(8, int(round(0.008 * sr))))
+    side_late[:xf] *= np.sin(np.linspace(0.0, np.pi / 2.0, xf)) ** 2
+
+    # Mid-Side stereo matrix: exact power preservation & controlled coherence rho = (1-w^2)/(1+w^2)
+    norm = float(1.0 / np.sqrt(1.0 + w * w))
+    ir_l = reverb_ir.astype(np.float64, copy=True)
+    ir_r = reverb_ir.astype(np.float64, copy=True)
+    ir_l[early_end:] = (late + w * side_late) * norm
+    ir_r[early_end:] = (late - w * side_late) * norm
+
+    # Re-normalize each channel to unit L2 norm
+    nl = float(np.linalg.norm(ir_l))
+    nr = float(np.linalg.norm(ir_r))
+    if nl > 1e-7:
+        ir_l /= nl
+    if nr > 1e-7:
+        ir_r /= nr
+    return ir_l.astype(np.float32, copy=False), ir_r.astype(np.float32, copy=False)
+
+
+def promote_mono_to_stereo(audio: np.ndarray, *, pan_balance: float = 0.0) -> np.ndarray:
+    """Promote 1D mono vocals to 2-channel stereo using a constant-power pan law."""
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.ndim == 2 and arr.shape[1] >= 2:
+        return arr
+    mono = arr.squeeze()
+    p = float(np.clip(pan_balance, -0.85, 0.85))
+    theta = 0.25 * np.pi * (1.0 + p)
+    # Scale by sqrt(2) so center pan (p=0) produces unity [1.0, 1.0] per channel
+    g_l = float(np.sqrt(2.0) * np.cos(theta))
+    g_r = float(np.sqrt(2.0) * np.sin(theta))
+    return np.stack([mono * g_l, mono * g_r], axis=1).astype(np.float32, copy=False)
+
+
 def convolve_with_rir(
     audio: np.ndarray,
     sr: int,
     rir_waveform: np.ndarray,
     rir_sr: int,
     wet_mix: float = 0.25,
+    *,
+    stereo_width: float = 0.70,
+    stereo_pan: float = 0.0,
+    force_stereo: bool = False,
 ) -> np.ndarray:
     """Apply natural unity-loudness parallel aux-send RIR convolution in memory.
 
     Separates the early reflections + diffuse tail (>2.5 ms) from the direct spike,
     L2-normalizes the reverberant IR so loudness is invariant to sample rate and IR length,
-    convolves via fast overlap-add FFT (``scipy.signal.oaconvolve``), and blends in
-    constant-energy parallel aux-send mode ``(dry + wet * reverb) / sqrt(1 + wet^2)``.
+    convolves via fast overlap-add FFT (``scipy.signal.oaconvolve``), applies decorrelated
+    stereo late tails (>25 ms) for stereo tracks, and blends in constant-energy parallel
+    aux-send mode ``(dry + wet * reverb) / sqrt(1 + wet^2)``.
     """
     dry = np.asarray(audio, dtype=np.float32)
     if dry.size == 0:
         return dry
+
+    if force_stereo and dry.ndim == 1:
+        dry = promote_mono_to_stereo(dry, pan_balance=stereo_pan)
 
     wet = float(np.clip(wet_mix, 0.0, 1.0))
     if wet <= 0.0 or sr <= 0:
@@ -138,6 +223,16 @@ def convolve_with_rir(
     n_samples = dry.shape[0]
     if dry.ndim == 1:
         wet_tail = scipy_signal.oaconvolve(dry, reverb_ir, mode="full")[:n_samples].astype(
+            np.float32, copy=False
+        )
+    elif dry.shape[1] == 2 and stereo_width > 0.01:
+        # True decorrelated stereo diffuse room reverb (Schwarz/Kellermann width preservation)
+        ir_l, ir_r = _decorrelate_stereo_ir(reverb_ir, sr, stereo_width)
+        wet_tail = np.empty_like(dry, dtype=np.float32)
+        wet_tail[:, 0] = scipy_signal.oaconvolve(dry[:, 0], ir_l, mode="full")[:n_samples].astype(
+            np.float32, copy=False
+        )
+        wet_tail[:, 1] = scipy_signal.oaconvolve(dry[:, 1], ir_r, mode="full")[:n_samples].astype(
             np.float32, copy=False
         )
     else:
@@ -243,12 +338,30 @@ def apply_segment_effects(
         processed = _from_pedalboard_layout(Pedalboard(pre_chain)(pb_in, sample_rate=sr), was_2d)
 
     # 2. Acoustic RIR strictly following explicit marker.mode
+    if processed.ndim == 2 and processed.shape[1] == 2 and abs(fx.stereo_pan) > 0.02:
+        p = float(np.clip(fx.stereo_pan, -0.65, 0.65))
+        theta = 0.25 * np.pi * (1.0 + p)
+        processed = np.stack(
+            [
+                processed[:, 0] * float(np.sqrt(2.0) * np.cos(theta)),
+                processed[:, 1] * float(np.sqrt(2.0) * np.sin(theta)),
+            ],
+            axis=1,
+        ).astype(np.float32, copy=False)
+
     if marker.mode == RirMode.SPEECH2RIR and marker.s2r_rir_path:
         rir_path = Path(marker.s2r_rir_path)
         if rir_path.exists():
             try:
                 rir_wf, rir_sr = load_audio(rir_path, mono=True)
-                processed = convolve_with_rir(processed, sr, rir_wf, rir_sr, wet_mix=fx.rir_wet_mix)
+                processed = convolve_with_rir(
+                    processed,
+                    sr,
+                    rir_wf,
+                    rir_sr,
+                    wet_mix=fx.rir_wet_mix,
+                    stereo_width=fx.stereo_width,
+                )
             except Exception as exc:
                 logger.warning("Failed to apply Speech2RIR %s: %s", rir_path, exc)
         else:
@@ -261,7 +374,14 @@ def apply_segment_effects(
                 sr,
                 max_order=sim_max_order,
             )
-            processed = convolve_with_rir(processed, sr, rir_wf, sr, wet_mix=fx.rir_wet_mix)
+            processed = convolve_with_rir(
+                processed,
+                sr,
+                rir_wf,
+                sr,
+                wet_mix=fx.rir_wet_mix,
+                stereo_width=fx.stereo_width,
+            )
         except Exception as exc:
             logger.warning("Simulated RIR generation failed: %s", exc)
     # RirMode.DRY applies no convolution

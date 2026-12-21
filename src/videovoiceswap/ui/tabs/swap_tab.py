@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from videovoiceswap.domain.markers import VoiceMarker
-from videovoiceswap.domain.params import VCEngine, VCParams
+from videovoiceswap.domain.params import DereverbMethod, VCEngine, VCParams
 from videovoiceswap.ui.theme import format_timecode
 from videovoiceswap.ui.widgets.waveform import VisualMarker, WaveformWidget
 
@@ -297,17 +297,32 @@ class SwapTab(QWidget):
             "Matches converted voice RMS loudness to the original dialogue segment so swapped sections "
             "blend naturally without sudden volume jumps."
         )
-        self.reduce_echo_cb = QCheckBox("Auto-Reduce Heavy Source Echo (ClearVoice SE)")
+        self.reduce_echo_cb = QCheckBox("Auto-Reduce Heavy Source Echo Before VC")
         self.reduce_echo_cb.setChecked(True)
         self.reduce_echo_cb.setToolTip(
-            "When a source segment has heavy reverberation (RT60 above threshold), automatically runs "
-            "ClearVoice dereverberation before VC so echo doesn't degrade voice quality."
+            "When a source segment has heavy reverberation (RT60 above threshold), automatically "
+            "dereverberates it before voice conversion so room echo doesn't degrade vocal clarity."
         )
+        dereverb_row = QHBoxLayout()
+        dereverb_row.addWidget(QLabel("Echo Cleanup Method:"))
+        self.dereverb_combo = QComboBox()
+        for dm in DereverbMethod:
+            if dm != DereverbMethod.OFF:
+                self.dereverb_combo.addItem(dm.display_name, dm.value)
+        self.dereverb_combo.setToolTip(
+            "Choose how heavy source room echo is cleaned before conversion:\n"
+            "• Auto (Recommended): Uses singing-safe WPE for F0/singing engines (preserves vibrato & "
+            "harmonics with zero neural hallucination) and ClearVoice SE for speech-only engines.\n"
+            "• WPE Linear Prediction: Pure statistical late-reverb removal; zero voice distortion.\n"
+            "• ClearVoice SE: Deep neural speech denoising + dereverberation for noisy rooms."
+        )
+        dereverb_row.addWidget(self.dereverb_combo, 1)
+
         thr_row = QHBoxLayout()
         thr_row.addWidget(QLabel("Echo Cleanup RT60 Threshold (s):"))
         self.echo_rt60_edit = QLineEdit("0.65")
         self.echo_rt60_edit.setToolTip(
-            "Segments with estimated RT60 above this value (default: 0.65s) get pre-cleaned via ClearVoice."
+            "Segments with estimated RT60 above this value (default: 0.65s) get pre-cleaned."
         )
         thr_row.addWidget(self.echo_rt60_edit)
 
@@ -317,6 +332,7 @@ class SwapTab(QWidget):
         vc_layout.addWidget(self.auto_f0_checkbox)
         vc_layout.addWidget(self.match_loudness_cb)
         vc_layout.addWidget(self.reduce_echo_cb)
+        vc_layout.addLayout(dereverb_row)
         vc_layout.addLayout(thr_row)
         vc_layout.addStretch(1)
         self.sub_tabs.addTab(vc_tab, "VC Tuning")
@@ -389,6 +405,7 @@ class SwapTab(QWidget):
         self.auto_f0_checkbox.toggled.connect(self._update_vc_summary)
         self.isolate_vocals_cb.toggled.connect(self._update_vc_summary)
         self.convert_style_cb.toggled.connect(self._update_vc_summary)
+        self.reduce_echo_cb.toggled.connect(self._on_reduce_echo_toggled)
 
         # Initialize default engine (Seed-VC v1 44.1 kHz Singing) and contextual controls
         self.set_vc_params(VCParams())
@@ -469,12 +486,21 @@ class SwapTab(QWidget):
         if speaker_id:
             self.applySpeakerRequested.emit(str(speaker_id))
 
+    def _on_reduce_echo_toggled(self, checked: bool) -> None:
+        self.dereverb_combo.setEnabled(checked)
+        self.echo_rt60_edit.setEnabled(checked)
+
     def get_vc_params(self) -> VCParams:
         try:
             thr = float(self.echo_rt60_edit.text())
         except ValueError:
             thr = 0.65
         engine = self.current_engine()
+        raw_dm = self.dereverb_combo.currentData()
+        try:
+            dereverb_method = DereverbMethod(raw_dm)
+        except ValueError:
+            dereverb_method = DereverbMethod.AUTO
         return VCParams(
             engine=engine,
             diffusion_steps=self.diffusion_slider.value(),
@@ -487,6 +513,7 @@ class SwapTab(QWidget):
             auto_f0_adjust=self.auto_f0_checkbox.isChecked(),
             pitch_shift=self.pitch_slider.value(),
             reduce_source_echo=self.reduce_echo_cb.isChecked(),
+            dereverb_method=dereverb_method,
             source_echo_rt60_threshold=thr,
             match_source_loudness=self.match_loudness_cb.isChecked(),
         )
@@ -510,6 +537,10 @@ class SwapTab(QWidget):
         self.auto_f0_checkbox.setChecked(params.auto_f0_adjust)
         self.match_loudness_cb.setChecked(params.match_source_loudness)
         self.reduce_echo_cb.setChecked(params.reduce_source_echo)
+        dm_idx = self.dereverb_combo.findData(params.dereverb_method.value)
+        if dm_idx >= 0:
+            self.dereverb_combo.setCurrentIndex(dm_idx)
+        self._on_reduce_echo_toggled(params.reduce_source_echo)
         self.echo_rt60_edit.setText(f"{params.source_echo_rt60_threshold:g}")
         self._update_vc_summary()
 

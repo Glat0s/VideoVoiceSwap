@@ -179,17 +179,19 @@ def calibrate_rir_to_target_rt60(
     target_rt60: float,
     *,
     target_drr_db: float | None = None,
+    subband_rt60: tuple[float | None, float | None, float | None] | None = None,
     max_rir_len_s: float = 2.0,
 ) -> np.ndarray:
-    """Shape a predicted Speech2RIR tail to match a measured physical RT60 cleanly.
+    """Shape a predicted Speech2RIR tail to match measured physical RT60 (and optional 3-band T60(f)).
 
     Improvements over naive neural RIR playback:
     1. Keeps the direct impulse sharp (0..2.5 ms) and tames noisy neural early reflections
        (2.5..25 ms) so the room never sounds hollow or comb-filtered.
     2. Extends short neural RIRs via decorrelated, spectrally-matched diffuse noise
        instead of repeating tail slices (eliminating periodic slapback/flutter echo).
-    3. Applies exact Sabine exponential decay matching ``target_rt60`` plus progressive
-       high-frequency air/wall absorption damping so sibilants decay warmly.
+    3. Applies exact Sabine exponential decay matching ``target_rt60`` — using measured
+       3-band (Low / Mid / High) decay times from EUSIPCO 2018 subband analysis when
+       available, or progressive high-frequency air/wall damping as fallback.
     """
     arr = np.asarray(rir, dtype=np.float32).squeeze()
     if arr.ndim != 1 or arr.size < max(16, int(0.02 * sr)) or not np.all(np.isfinite(arr)):
@@ -286,23 +288,73 @@ def calibrate_rir_to_target_rt60(
     raw_anchor = min(float(cur_env[0]), early_rms if early_rms > 1e-5 else float(cur_env[0]))
     anchor = float(np.clip(raw_anchor, 0.015, 0.060))
     t_tail = np.arange(tail.size, dtype=np.float64) / float(sr)
-    # Exact Sabine/Schroeder amplitude decay: -60 dB at t = rt60 -> exp(-6.907755 * t / rt60)
-    target_env = anchor * np.exp(-6.907755278982137 * t_tail / rt60)
-
-    gain = np.clip(target_env / np.maximum(cur_env, 1e-6), 0.0, 2.0)
     ramp = min(tail.size, max(8, int(round(0.005 * sr))))
     alpha = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, ramp)))
-    gain[:ramp] = (1.0 - alpha) + alpha * gain[:ramp]
-    shaped_tail = tail * gain
 
-    # 3. Progressive high-frequency air/wall absorption damping on late tail (warmer, natural room)
-    if shaped_tail.size >= 48 and sr >= 4000:
-        fc_hz = min(2800.0, 0.35 * float(sr))
-        sos_lp = scipy_signal.butter(2, fc_hz / (0.5 * float(sr)), btype="lowpass", output="sos")
-        warm_tail = scipy_signal.sosfiltfilt(sos_lp, shaped_tail)
-        t_damp = max(0.12, 0.55 * rt60)
-        damp_mix = 0.85 * (1.0 - np.exp(-t_tail / t_damp))
-        shaped_tail = (1.0 - damp_mix) * shaped_tail + damp_mix * warm_tail
+    # 3. Shape diffuse tail decay: measured 3-band T60(f) when available, else single-band + HF damping
+    valid_sb_count = (
+        sum(1 for v in subband_rt60 if v is not None and np.isfinite(v) and v > 0.02)
+        if subband_rt60 is not None
+        else 0
+    )
+    if valid_sb_count >= 2 and tail.size >= 64 and sr >= 8000:
+        assert subband_rt60 is not None
+        lo_raw, mid_raw, hi_raw = subband_rt60
+        rt_mid = (
+            float(np.clip(mid_raw, max(0.06, 0.50 * rt60), min(2.5, 1.35 * rt60)))
+            if mid_raw is not None and np.isfinite(mid_raw)
+            else rt60
+        )
+        rt_lo = (
+            float(np.clip(lo_raw, max(0.06, 0.45 * rt_mid), min(2.5, 1.45 * rt_mid)))
+            if lo_raw is not None and np.isfinite(lo_raw)
+            else rt_mid
+        )
+        rt_hi = (
+            float(np.clip(hi_raw, max(0.05, 0.35 * rt_mid), min(2.5, 1.25 * rt_mid)))
+            if hi_raw is not None and np.isfinite(hi_raw)
+            else min(rt_mid, max(0.08, 0.72 * rt_mid))
+        )
+
+        # Normalize raw tail envelope to flat unit RMS first, then apply 3-band Sabine decays
+        flat_gain = np.clip(anchor / np.maximum(cur_env, 1e-6), 0.0, 2.0)
+        flat_gain[:ramp] = (1.0 - alpha) + alpha * flat_gain[:ramp]
+        flat_tail = tail * flat_gain
+
+        nyq = 0.5 * float(sr)
+        f1 = min(800.0, 0.22 * float(sr)) / nyq
+        f2 = min(2200.0, 0.42 * float(sr)) / nyq
+        sos_lo = scipy_signal.butter(3, f1, btype="lowpass", output="sos")
+        sos_mi = scipy_signal.butter(3, [f1, f2], btype="bandpass", output="sos")
+        sos_hi = scipy_signal.butter(3, f2, btype="highpass", output="sos")
+
+        b_lo = scipy_signal.sosfiltfilt(sos_lo, flat_tail) * np.exp(
+            -6.907755278982137 * t_tail / rt_lo
+        )
+        b_mi = scipy_signal.sosfiltfilt(sos_mi, flat_tail) * np.exp(
+            -6.907755278982137 * t_tail / rt_mid
+        )
+        b_hi = scipy_signal.sosfiltfilt(sos_hi, flat_tail) * np.exp(
+            -6.907755278982137 * t_tail / rt_hi
+        )
+        shaped_tail = b_lo + b_mi + b_hi
+    else:
+        # Exact Sabine/Schroeder amplitude decay: -60 dB at t = rt60 -> exp(-6.907755 * t / rt60)
+        target_env = anchor * np.exp(-6.907755278982137 * t_tail / rt60)
+        gain = np.clip(target_env / np.maximum(cur_env, 1e-6), 0.0, 2.0)
+        gain[:ramp] = (1.0 - alpha) + alpha * gain[:ramp]
+        shaped_tail = tail * gain
+
+        # Fallback progressive high-frequency air/wall absorption damping on late tail
+        if shaped_tail.size >= 48 and sr >= 4000:
+            fc_hz = min(2800.0, 0.35 * float(sr))
+            sos_lp = scipy_signal.butter(
+                2, fc_hz / (0.5 * float(sr)), btype="lowpass", output="sos"
+            )
+            warm_tail = scipy_signal.sosfiltfilt(sos_lp, shaped_tail)
+            t_damp = max(0.12, 0.55 * rt60)
+            damp_mix = 0.85 * (1.0 - np.exp(-t_tail / t_damp))
+            shaped_tail = (1.0 - damp_mix) * shaped_tail + damp_mix * warm_tail
 
     # Smooth 20 ms cosine fade-out at the very end to guarantee zero end-of-buffer click
     fade = min(shaped_tail.size, max(16, int(round(0.020 * sr))))

@@ -12,11 +12,12 @@ import numpy as np
 from videovoiceswap.audio.effects import (
     apply_master_limiter,
     convolve_with_rir,
+    promote_mono_to_stereo,
     render_adaptive_rir_track,
 )
 from videovoiceswap.audio.io import load_audio, mix_audio_files, mux_audio_into_video, save_audio
 from videovoiceswap.config import AppConfig
-from videovoiceswap.domain.markers import RirMarker
+from videovoiceswap.domain.markers import RirMarker, RirMode
 from videovoiceswap.domain.params import DemucsParams, SeparatorEngine
 from videovoiceswap.models.manager import LogCallback, ProgressCallback
 from videovoiceswap.models.separator import separate_vocals_and_background
@@ -52,7 +53,14 @@ def run_final_export_pipeline(
             log_callback(msg, is_error)
 
     _progress(5, "Loading swapped audio for final mixdown...")
-    base_audio, sr = load_audio(swapped_audio_path, mono=True)
+    base_audio, sr = load_audio(swapped_audio_path, mono=False)
+    need_stereo = use_global_s2r or any(
+        m.mode != RirMode.DRY
+        and (m.effects.stereo_width > 0.01 or abs(m.effects.stereo_pan) > 0.02)
+        for m in rir_markers
+    )
+    if need_stereo and base_audio.ndim == 1:
+        base_audio = promote_mono_to_stereo(base_audio)
     rendered = base_audio
 
     if use_global_s2r:

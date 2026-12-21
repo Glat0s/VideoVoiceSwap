@@ -23,12 +23,18 @@ from videovoiceswap.models.diarization import PYANNOTE_AVAILABLE, run_speaker_di
 from videovoiceswap.models.manager import ModelManager, clear_vram, get_best_device
 from videovoiceswap.models.rt60 import (
     BLIND_RT60_AVAILABLE,
+    StereoAcousticCue,
+    SubbandRT60Result,
     drr_to_wet_mix,
     estimate_rt60_batch,
     estimate_rt60_blind_array,
     estimate_rt60_blind_file,
+    estimate_rt60_subband_array,
     estimate_speech_drr_proxy,
+    estimate_stereo_cdr_and_spatial,
     fast_blind_rt60_frames,
+    fast_blind_rt60_subband_frames,
+    fuse_drr_and_stereo_cdr,
     measure_drr_db_from_rir,
     measure_rt60_from_rir,
     select_active_speech_window,
@@ -45,6 +51,7 @@ from videovoiceswap.models.speech2rir import (
     postprocess_rir,
 )
 from videovoiceswap.models.vevo2 import Vevo2FMRunner
+from videovoiceswap.models.wpe import wpe_dereverberate
 from videovoiceswap.models.yingmusic_svc import YingMusicSVCRunner
 
 __all__ = [
@@ -65,6 +72,8 @@ __all__ = [
     "SeedVCV2Runner",
     "Speech2RIRInference",
     "Speech2RIRRunner",
+    "StereoAcousticCue",
+    "SubbandRT60Result",
     "Vevo2FMRunner",
     "YingMusicSVCRunner",
     "analyze_acoustic_trajectory",
@@ -78,8 +87,12 @@ __all__ = [
     "estimate_rt60_batch",
     "estimate_rt60_blind_array",
     "estimate_rt60_blind_file",
+    "estimate_rt60_subband_array",
     "estimate_speech_drr_proxy",
+    "estimate_stereo_cdr_and_spatial",
     "fast_blind_rt60_frames",
+    "fast_blind_rt60_subband_frames",
+    "fuse_drr_and_stereo_cdr",
     "get_autocast_dtype",
     "get_best_device",
     "get_vram_usage_gb",
@@ -91,4 +104,5 @@ __all__ = [
     "select_active_speech_window",
     "separate_background_track",
     "separate_vocals_and_background",
+    "wpe_dereverberate",
 ]

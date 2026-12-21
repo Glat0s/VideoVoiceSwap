@@ -2,69 +2,60 @@
 
 ![videovoiceswap](assets/videovoiceswap.png)
 
-Zero-shot video voice & singing voice conversion studio with **5 selectable SOTA conversion engines**, **BS-RoFormer 3-stem vocal separation**, room acoustics (RIR) matching, speaker diarization, scene cut detection, and broadcast-grade background preservation.
+Replace spoken voices and singing vocals in any video using just a short reference voice clip — while preserving the original background music, room acoustics, stereo ambience, and original video quality without re-encoding.
 
-## Multi-Engine Voice & Singing Conversion (v0.4)
+## How It Works
 
-Choose the best zero-shot engine for each video directly from the **Quality Preset** bar or **Step 1 → VC Tuning → VC Engine**:
+1. **Load Video & Reference Voice:** Pick a source video and a short sample (5–30 s) of the target voice. Choose a preset or let the default **Seed-VC v1 Singing (44.1 kHz)** handle speech and expressive vocals out of the box.
+2. **Swap Voice (Step 1):** Convert the whole video, drag-select specific sections, or automatically isolate a single speaker with speaker diarization. Background music and harmonies can be separated before conversion so accompaniment never bleeds into the new voice.
+3. **Match Room Acoustics & Export (Steps 2–3):** Automatically analyzes the original video's room reverberation, brightness, stereo width, and speaker movement, blends the converted voice back with the original background music/ambience, and exports an MP4 with lossless video pass-through.
 
-| Engine | Sample Rate | Best For | Verified RTX 4090 Speed (4s clip) |
+> Prefer zero tweaking? Click **One-Click Auto Export** after loading your files to run the entire pipeline automatically.
+
+## Voice & Singing Conversion Engines
+
+Choose the best zero-shot model for your video from the **Quality Preset** menu or **Step 1 → VC Tuning**:
+
+| Engine | Sample Rate | Best For | RTX 4090 Speed (4 s clip) |
 | :--- | :---: | :--- | :---: |
-| **[Seed-VC v1 F0 (v2 EMA)](https://github.com/Plachtaa/seed-vc)** *(Default)* | 44.1 kHz | **Best all-round speech & singing**: 44.1 kHz RMVPE pitch-conditioned expressive vocals & dialogue (`ft_ema_v2`, 35 steps) | **~7.5× Real-Time** (`0.53s`, 35 steps, CUDA Graph + BigVGAN 44k TRT) |
-| **[YingMusic-SVC](https://github.com/GiantAILab/YingMusic-SVC)** | 44.1 kHz | **Pro singing / loud music** (Flow-GRPO RL + F0-aware Dynamic Style Residual Adaptor + auto BS-RoFormer vocal isolation) | **8.5× Real-Time** (`0.47s` warm, 35 steps, CUDA Graph + BigVGAN 44k TRT) |
-| **[Seed-VC v2.0](https://github.com/Plachtaa/seed-vc)** | 22.05 kHz | Ultra-clean spoken dialogue, low accent bleed, optional **AR Accent & Style transfer** + **Intelligibility CFG** | **10.5× Real-Time** (`0.38s` warm, 35 steps, CUDA Graph + BigVGAN TRT) |
-| **[Vevo2 FM](https://github.com/open-mmlab/Amphion)** | 24.0 kHz | Independent Amphion **Unified Speech & Singing** Flow-Matching Transformer + CoCo Content-Style + Vocos | **3.5× Real-Time** (`1.13s` warm, 32 steps, FlashAttention-2 DiffLlama) |
-| **[Seed-VC v1 Speech](https://github.com/Plachtaa/seed-vc)** | 22.05 kHz | Rapid previews & fast dialogue drafts (18 steps) | **Up to 13.5× Real-Time** |
+| **[Seed-VC v1 F0](https://github.com/Plachtaa/seed-vc)** *(Default)* | 44.1 kHz | All-round speech, expressive dialogue, and singing with automatic pitch matching | ~7.5× Real-Time |
+| **[YingMusic-SVC](https://github.com/GiantAILab/YingMusic-SVC)** | 44.1 kHz | Dedicated singing and loud music tracks (auto-isolates lead vocals first) | ~8.5× Real-Time |
+| **[Seed-VC v2.0](https://github.com/Plachtaa/seed-vc)** | 22.05 kHz | Clean spoken dialogue with optional accent & speaking-style transfer | ~10.5× Real-Time |
+| **[Vevo2 FM](https://github.com/open-mmlab/Amphion)** | 24.0 kHz | Unified speech & singing conversion with natural prosody | ~3.5× Real-Time |
+| **[Seed-VC v1 Speech](https://github.com/Plachtaa/seed-vc)** | 22.05 kHz | Quick draft previews | Up to 13.5× Real-Time |
 
-> All checkpoints download automatically on first use from public Hugging Face repositories — **zero extra pip dependencies** or manual model downloads required.
+All model weights download automatically from Hugging Face on first use.
 
-## Features
+## Key Features
 
-- **Studio Dark UI, 1080p Responsive Layout & One-Click Auto Pipeline:** Guided step-by-step workflow (`Load Files → Voice Swap → Match Acoustics → Export`), rich hover tooltips, live timecodes, zoomable/pannable waveforms, A/B comparison, draggable splitters with scrollable panels (`minHint <= 680 px` for 1080p/HiDPI), on-demand **Automation & Workflow Preferences** (`Auto Options...`), and **One-Click Auto Swap, Match Acoustics & Export**.
-- **5 Curated Quality & Speed Presets:**
-  - *Recommended: Seed-VC v1 Singing (44.1 kHz F0)* — Default for balanced quality, singing/expressive pitch accuracy, and fast GPU throughput (35 steps + auto pitch match).
-  - *Pro Singing / Loud Music (YingMusic-SVC 44.1 kHz)* — Flow-GRPO singing VC + automatic BS-RoFormer lead-vocal isolation.
-  - *Clean Dialogue Speech (Seed-VC v2.0 22 kHz)* — Ultra-clean spoken dialogue with optional AR style conversion.
-  - *Unified Speech & Singing (Vevo2 FM 24 kHz)* — Amphion Vevo2 Flow-Matching + automatic RMVPE pitch range alignment.
-  - *Fast Draft Preview (Seed-VC v1 22 kHz)* — 18-step quick drafts.
-- **BS-RoFormer 3-Stem Studio Vocal Separation (`4.4× Real-Time` on RTX 4090) & Demucs Fallback:**
-  - Separates 44.1 kHz stereo audio into **`vocals` (lead)**, **`backing_vocal` (harmonies)**, and **`instrumental`** with near-lossless residual reconstruction (`6.1e-5` max error).
-  - **Optional Pre-VC Lead-Vocal Isolation (`Isolate Lead Vocals Before VC`)**: Strips music and backing harmonies *before* voice conversion so accompaniment never bleeds into the converted voice — and automatically caches the background stem (`backing_vocal + instrumental`) for **zero-cost reuse** during Final Export!
-  - Selectable between **BS-RoFormer 3-Stem (Recommended)** and **Demucs (`htdemucs`)** in Step 3.
-- **CUDA 13.2 + TensorRT 10 + Native CUDA Graphs:** Batched CFG, native `torch.cuda.CUDAGraph` step replay across Seed-VC v1, Seed-VC v2.0, and YingMusic-SVC, fused `F.rms_norm`, FlashAttention-2 SDPA across all transformer backbones (including Vevo2 DiffLlama and BS-RoFormer), BF16/TF32, and permanent `checkpoints/tensorrt_engines/` BigVGAN 22k/44k TensorRT 10 cache with zero-copy GPU IOBinding.
-- **Automatic VRAM Lifecycle:** Switching VC engines automatically unloads previous engine weights so VRAM never accumulates across experiments.
-- **Effortless Step 2 Room Acoustics & Adaptive Tracking (`RT60(t)` + `DRR(t)`):**
-  - Automatically matches room acoustics right after Step 1 finishes (toggleable in `Auto Options...`), presenting a plain-English acoustic summary (*Dry / Close Studio*, *Normal Room*, *Live Room*, *Large Hall*), a single **Acoustics Mode** selector (*Auto Track Speaker Movement*, *Single Static Room*, *Outdoor / Dry*, *Manual*), a live **Reverb Strength** master slider (`0%–150%`), and automatic PySceneDetect camera-cut splitting — with expert RT60/Room/Scene controls cleanly tucked into *Manual & Advanced*.
-  - Powered by vectorized GPU/CPU Löllmann MLE RT60 (`>100×` faster than legacy CPU `BlindRT60`) + pause-invariant 40 ms offset-drop DRR tracking, calibrated [Speech2RIR](https://github.com/anton-jeran/Speech2RIR), live amber `RT60(t)` waveform curve & hover readout, and seamless 400 ms equal-power overlap-add reverb morphing. Reuses pre-separated BS-RoFormer lead vocals when available.
-- **[PySceneDetect](https://github.com/Breakthrough/PySceneDetect):** Automatic scene cut detection for per-scene room acoustic matching.
-- **[ClearVoice](https://github.com/modelscope/ClearerVoice-Studio) (~8.5× Faster):** In-memory GPU `MossFormer2_SE_48K` speech enhancement for auto-cleaning noisy reference voices and reducing heavy source reverberation.
-- **[pyannote.audio 3.1](https://huggingface.co/pyannote/speaker-diarization-3.1):** Automatic speaker diarization (reads `HF_TOKEN` from `.env` or UI; includes `torchaudio >= 2.9` compatibility shim).
-- **Broadcast Mastering & Lossless Video Muxing:** Multi-core Pedalboard EQ/Compressor/RIR rendering, `-1 dBFS` true-peak limiting, and 256k AAC FFmpeg muxing without re-encoding video.
+- **Clean Music & Harmony Preservation:** Uses **BS-RoFormer 3-stem separation** (with Demucs as an alternative) to split lead vocals, backing harmonies, and instrumental music cleanly — keeping original music and ambience intact in the final mix.
+- **Automatic Room Acoustics & Movement Tracking:**
+  - Measures time-varying reverberation (`RT60`), room brightness/warmth across low/mid/high frequency bands, speaker distance (`DRR`), and stereo ambience directly from the source video.
+  - Detects when a speaker moves closer/farther or when a scene changes (via **PySceneDetect**), smoothly crossfading room acoustics without abrupt cuts.
+  - Renders true **stereo decorrelated room reverb** and speaker L/R balance while compensating for any ambience already present in the converted voice so results never sound overly echoey.
+- **Singing-Safe Echo Cleanup & Denoising:** Automatically reduces heavy source reverberation before voice conversion using **WPE linear-prediction dereverberation** for singing/expressive modes (preserving harmonics and vibrato without neural artifacts) and **ClearVoice SE** for noisy spoken dialogue.
+- **Multi-Speaker Diarization:** Optional **pyannote.audio 3.1** integration identifies individual speakers so you can replace just one person in a multi-speaker video.
+- **Fast GPU Acceleration:** Uses CUDA 13.2, BF16/TF32, CUDA Graphs, FlashAttention SDPA, and persistent TensorRT 10 vocoder caching (`checkpoints/tensorrt_engines/`) for rapid conversions, with automatic VRAM cleanup when switching engines.
+- **Broadcast-Ready Export:** Per-segment EQ/compression/reverb tuning, `-1 dBFS` true-peak master limiting, and 256 kbps AAC audio muxed cleanly into the original video stream via FFmpeg.
 
 ## Requirements
 
 - **Python 3.12**
-- **CUDA 13.2** (NVIDIA GPU recommended; CPU fallback supported)
+- **NVIDIA GPU with CUDA 13.2** recommended (CPU fallback supported)
 - **FFmpeg** installed and available on `PATH`
 
 ## Installation
 
-### Option A: Using `uv` (Recommended)
+### Using `uv` (Recommended)
 
 ```bash
 git clone https://github.com/Glat0s/VideoVoiceSwap.git
 cd VideoVoiceSwap
 uv sync --extra dev
-```
-
-Run the app:
-
-```bash
 uv run videovoiceswap
-# or: uv run python main_app.py
 ```
 
-### Option B: Using `pip` / Conda
+### Using `pip` / Conda
 
 ```bash
 conda create -n VideoVoiceSwap python=3.12 -y
@@ -74,40 +65,41 @@ pip install -e .
 python main_app.py
 ```
 
-> **Note on CUDA Drivers:** `requirements-cu132.txt` and `pyproject.toml` target PyTorch `cu132` wheels. If your NVIDIA driver is older than CUDA 13.2 requires, switch the index URL to `https://download.pytorch.org/whl/cu128` or `cpu`.
+> **Older NVIDIA Drivers:** If your driver does not support CUDA 13.2, replace the PyTorch wheel index URL in `requirements-cu132.txt` / `pyproject.toml` with `https://download.pytorch.org/whl/cu128` or `cpu`.
 
-### Hugging Face Token (Optional — for Speaker Diarization & Faster Downloads)
+### Optional: Hugging Face Token (Speaker Diarization)
 
-Copy `.env.example` to `.env` and set `HF_TOKEN=...` (required for gated [pyannote/speaker-diarization-3.1](https://hf.co/pyannote/speaker-diarization-3.1) / [pyannote/segmentation-3.0](https://hf.co/pyannote/segmentation-3.0), and recommended for higher Hugging Face Hub download speeds):
+Copy `.env.example` to `.env` and set `HF_TOKEN=...` if you want automatic multi-speaker diarization (requires accepting the terms for [pyannote/speaker-diarization-3.1](https://hf.co/pyannote/speaker-diarization-3.1) and [pyannote/segmentation-3.0](https://hf.co/pyannote/segmentation-3.0)). Setting a token also enables faster Hugging Face model downloads.
 
 ![hf-accept](assets/hf-accept.png)
 
-## Architecture
+## Scientific References
 
-```text
-src/videovoiceswap/
-├── config.py        # App paths, model configs, .env loading, temp session lifecycle
-├── domain/          # Pure dataclasses (VCEngine, SeparatorEngine, QualityPreset, markers, .vvs.json state)
-├── audio/           # FFmpeg/soundfile I/O, crossfade stitching, Pedalboard DSP, waveform bins
-├── models/          # Thread-safe ModelManager, Seed-VC v1/v2, YingMusic-SVC, Vevo2 FM, BS-RoFormer/Demucs, Speech2RIR, RT60, ClearVoice
-├── pipelines/       # Cancellable, Qt-free multi-engine voice swap, auto-RIR, preview, and export pipelines
-└── ui/              # Thin PySide6 views, QPixmap-cached WaveformWidget, AudioPlayerController
-modules/             # Vendored inference-only backbones (seed-vc v1/v2, astral_quantization, yingmusic, vevo2, bs_roformer, bigvgan, rmvpe)
-```
+VideoVoiceSwap builds on signal processing algorithms and open research models from the following publications:
+
+### Room Acoustics, Blind RT60/DRR & Dereverberation
+- **Closed-Form Subband Blind RT60 Estimation:** H. W. Löllmann, A. Brendel, and W. Kellermann, *"Efficient ML-Estimator for Blind Reverberation Time Estimation,"* Proc. 26th European Signal Processing Conference (**EUSIPCO 2018**), Rome, Italy, pp. 2195–2199. `DOI: 10.23919/EUSIPCO.2018.8553001`
+- **Subband Speech-Decay DRR Estimation:** T. de M. Prego, A. A. de Lima, R. Zambrano-López, and S. L. Netto, *"Blind Estimators for Reverberation Time and Direct-to-Reverberant Energy Ratio Using Subband Speech Decomposition,"* IEEE WASPAA, 2015.
+- **Stereo Coherent-to-Diffuse Power Ratio (CDR):** A. Schwarz and W. Kellermann, *"Coherent-to-Diffuse Power Ratio Estimation for Dereverberation,"* IEEE/ACM Trans. Audio, Speech, and Language Processing, vol. 23, no. 6, pp. 1006–1018, 2015; C. Zheng, A. Schwarz, W. Kellermann, and X. Li, *"Binaural Coherent-to-Diffuse-Ratio Estimation for Dereverberation Using an ITD Model,"* Proc. **EUSIPCO**.
+- **WPE Linear-Prediction Dereverberation:** T. Nakatani, T. Yoshioka, K. Kinoshita, M. Miyoshi, and B.-H. Juang, *"Speech Dereverberation Based on Variance-Normalized Delayed Linear Prediction,"* IEEE Trans. Audio, Speech, and Language Processing, vol. 18, no. 7, pp. 1717–1731, 2010; L. Drude et al., *"NARA-WPE: A Python Package for Weighted Prediction Error Dereverberation,"* ITG Speech Communication, 2018.
+- **Hallucination-Aware Enhancement Gating:** G. Close, T. Hain, and S. Goetze, *"Hallucination in Perceptual Metric-Driven Speech Enhancement Networks,"* Proc. 32nd European Signal Processing Conference (**EUSIPCO 2024**), Lyon, France.
+- **Neural Room Impulse Response Estimation:** A. Ratnarajah, I. An, Z. Tang, and D. Manocha, *"Speech2RIR: Estimating Room Impulse Responses from Reverberant Speech,"* ([anton-jeran/Speech2RIR](https://github.com/anton-jeran/Speech2RIR)).
+- **Energy Decay Integration:** M. R. Schroeder, *"New Method of Measuring Reverberation Time,"* Journal of the Acoustical Society of America, vol. 37, pp. 409–412, 1965.
+
+### Voice Conversion, Vocal Separation & Speech Processing
+- **Seed-VC (v1 & v2.0):** S. Liu, *"Zero-Shot Voice Conversion with Diffusion Transformers,"* ([Plachtaa/seed-vc](https://github.com/Plachtaa/seed-vc)).
+- **YingMusic-SVC:** GiantAILab, *"YingMusic-SVC: Zero-Shot Singing Voice Conversion,"* ([GiantAILab/YingMusic-SVC](https://github.com/GiantAILab/YingMusic-SVC)).
+- **Vevo2:** X. Zhang et al. (Amphion / OpenMMLab), *"Vevo2: Unified Zero-Shot Speech and Singing Voice Conversion,"* ([open-mmlab/Amphion](https://github.com/open-mmlab/Amphion)).
+- **BS-RoFormer:** W.-T. Lu, J.-C. Wang, Q. Kong, and Y.-N. Hung, *"Music Source Separation with Band-Split RoPE Transformer,"* IEEE ICASSP, 2024.
+- **ClearVoice SE (MossFormer2):** S. Zhao et al., *"MossFormer2: Combining Transformer and RNN-Free Recurrent Network for Enhanced Time-Domain Monaural Speech Separation,"* IEEE ICASSP, 2024 ([ClearerVoice-Studio](https://github.com/modelscope/ClearerVoice-Studio)).
+- **Speaker Diarization:** H. Bredin, *"pyannote.audio 2.1 Speaker Diarization Pipeline: Principle, Benchmark, and Recipe,"* INTERSPEECH, 2023.
 
 ## Development & Testing
 
 ```bash
-# Install pre-commit hooks
 uv run pre-commit install
-
-# Lint & format check
 uv run ruff check src tests
 uv run ruff format --check src tests
-
-# Type check
 uv run mypy src/videovoiceswap
-
-# Run unit & headless UI tests
 uv run pytest -m "not gpu and not slow"
 ```

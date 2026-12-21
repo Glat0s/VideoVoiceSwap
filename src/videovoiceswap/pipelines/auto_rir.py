@@ -20,6 +20,7 @@ from videovoiceswap.models.manager import LogCallback, ModelManager, ProgressCal
 from videovoiceswap.models.rt60 import (
     drr_to_wet_mix,
     estimate_rt60_blind_array,
+    estimate_rt60_subband_array,
     estimate_speech_drr_proxy,
 )
 from videovoiceswap.models.scenedetect import SCENEDETECT_AVAILABLE, detect_scene_cuts
@@ -119,8 +120,9 @@ def run_global_s2r_pipeline(
         results = runner.estimate_rir_batch([audio], sr)
         res = results[0]
 
-        # Calibrate global Speech2RIR tail to fast MLE RT60 (compensating residual swapped reverb)
-        fast_rt60 = estimate_rt60_blind_array(audio, sr)
+        # Calibrate global Speech2RIR tail to EUSIPCO 2018 subband RT60 (compensating residual reverb)
+        sb_res = estimate_rt60_subband_array(audio, sr)
+        fast_rt60 = sb_res.fullband_rt60
         eff_rt60 = fast_rt60 if fast_rt60 is not None else res.estimated_rt60
         cal_target = eff_rt60
         swp_is_reverberant = (
@@ -147,8 +149,25 @@ def run_global_s2r_pipeline(
                     np.sqrt(max(0.01, cal_target * cal_target - swp_excess * swp_excess))
                 )
 
+        sb_scale = (
+            float(cal_target / max(eff_rt60, 0.05))
+            if (cal_target is not None and eff_rt60 is not None and eff_rt60 > 0.05)
+            else 1.0
+        )
+        raw_sb = sb_res.as_triplet()
+        eff_sb = (
+            raw_sb[0] * sb_scale if raw_sb[0] is not None else None,
+            raw_sb[1] * sb_scale if raw_sb[1] is not None else None,
+            raw_sb[2] * sb_scale if raw_sb[2] is not None else None,
+        )
+
         rir_wf = (
-            calibrate_rir_to_target_rt60(res.rir_waveform, res.sample_rate, cal_target)
+            calibrate_rir_to_target_rt60(
+                res.rir_waveform,
+                res.sample_rate,
+                cal_target,
+                subband_rt60=eff_sb,
+            )
             if cal_target is not None
             else res.rir_waveform
         )
@@ -295,7 +314,8 @@ def run_adaptive_auto_rir_pipeline(
         _log("Using pre-separated BS-RoFormer lead vocals for clean acoustic analysis.")
 
     _progress(4, "Loading audio for adaptive acoustic analysis...")
-    audio, sr = load_audio(effective_audio_path, mono=True)
+    # Keep stereo channels when available so Schwarz/Kellermann CDR, width & pan are measured
+    audio, sr = load_audio(effective_audio_path, mono=False)
     duration_s = float(audio.shape[0]) / float(sr) if sr > 0 else 0.0
     if duration_s <= 0.0:
         _progress(100, "No audio to analyze.")
@@ -395,7 +415,11 @@ def run_adaptive_auto_rir_pipeline(
                             rt60=plan.median_rt60 if plan.median_rt60 is not None else 0.5,
                             room_dim=list(default_room_dim),
                         ),
-                        effects=SegmentEffects(rir_wet_mix=wet_mix),
+                        effects=SegmentEffects(
+                            rir_wet_mix=wet_mix,
+                            stereo_width=plan.stereo_width,
+                            stereo_pan=plan.stereo_pan,
+                        ),
                     )
                 )
 

@@ -148,6 +148,25 @@ class QualityPreset(StrEnum):
         )
 
 
+class DereverbMethod(StrEnum):
+    """Pre-conversion source echo / dereverberation strategy."""
+
+    AUTO = "auto"
+    WPE = "wpe"
+    CLEARVOICE = "clearvoice"
+    OFF = "off"
+
+    @property
+    def display_name(self) -> str:
+        labels = {
+            DereverbMethod.AUTO: "Auto (WPE for Singing / ClearVoice for Speech)",
+            DereverbMethod.WPE: "WPE Linear Prediction (Singing-Safe, Zero Hallucination)",
+            DereverbMethod.CLEARVOICE: "ClearVoice SE (Deep Denoise + Dereverb)",
+            DereverbMethod.OFF: "Off",
+        }
+        return labels[self]
+
+
 class AcousticsMode(StrEnum):
     """Plain-English room acoustics mode selector for Step 2."""
 
@@ -178,6 +197,7 @@ class VCParams:
     auto_f0_adjust: bool = True
     pitch_shift: int = 0
     reduce_source_echo: bool = True
+    dereverb_method: DereverbMethod = DereverbMethod.AUTO
     source_echo_rt60_threshold: float = 0.65
     match_source_loudness: bool = True
     engine: VCEngine = VCEngine.SEED_VC_V1_SINGING
@@ -193,9 +213,22 @@ class VCParams:
             return VCEngine.SEED_VC_V1_SPEECH
         return self.engine
 
+    def resolved_dereverb_method(self) -> DereverbMethod:
+        """Resolve AUTO to WPE for singing/F0 engines and ClearVoice SE for speech engines."""
+        if not self.reduce_source_echo or self.dereverb_method == DereverbMethod.OFF:
+            return DereverbMethod.OFF
+        if self.dereverb_method == DereverbMethod.AUTO:
+            return (
+                DereverbMethod.WPE
+                if self.resolved_engine().supports_singing_f0
+                else DereverbMethod.CLEARVOICE
+            )
+        return self.dereverb_method
+
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["engine"] = self.engine.value
+        d["dereverb_method"] = self.dereverb_method.value
         return d
 
     @classmethod
@@ -209,6 +242,11 @@ class VCParams:
                 engine = VCEngine.SEED_VC_V1_SINGING if f0 else VCEngine.SEED_VC_V1_SPEECH
         else:
             engine = VCEngine.SEED_VC_V1_SINGING if f0 else VCEngine.SEED_VC_V1_SPEECH
+        raw_dereverb = data.get("dereverb_method", DereverbMethod.AUTO.value)
+        try:
+            dereverb_method = DereverbMethod(raw_dereverb)
+        except ValueError:
+            dereverb_method = DereverbMethod.AUTO
         return cls(
             diffusion_steps=int(data.get("diffusion_steps", 35)),
             length_adjust=float(data.get("length_adjust", 1.0)),
@@ -217,6 +255,7 @@ class VCParams:
             auto_f0_adjust=bool(data.get("auto_f0_adjust", True)),
             pitch_shift=int(data.get("pitch_shift", 0)),
             reduce_source_echo=bool(data.get("reduce_source_echo", True)),
+            dereverb_method=dereverb_method,
             source_echo_rt60_threshold=float(data.get("source_echo_rt60_threshold", 0.65)),
             match_source_loudness=bool(data.get("match_source_loudness", True)),
             engine=engine,
