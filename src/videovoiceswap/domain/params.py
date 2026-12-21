@@ -392,6 +392,8 @@ class AutomationConfig:
     auto_match_loudness: bool = True
     auto_advance_tabs: bool = True
     auto_unload_models: bool = False
+    remember_last_files: bool = True
+    privacy_mask_paths: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -413,6 +415,8 @@ class AutomationConfig:
             auto_match_loudness=bool(data.get("auto_match_loudness", True)),
             auto_advance_tabs=bool(data.get("auto_advance_tabs", True)),
             auto_unload_models=bool(data.get("auto_unload_models", False)),
+            remember_last_files=bool(data.get("remember_last_files", True)),
+            privacy_mask_paths=bool(data.get("privacy_mask_paths", False)),
         )
 
 

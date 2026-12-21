@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import logging
+import os
 import shutil
 import time
 from pathlib import Path
@@ -17,6 +19,7 @@ from PySide6.QtGui import (
     QGuiApplication,
     QKeySequence,
     QShortcut,
+    QShowEvent,
 )
 from PySide6.QtWidgets import (
     QFileDialog,
@@ -95,6 +98,27 @@ from videovoiceswap.ui.worker import TaskWorker
 
 logger = logging.getLogger(__name__)
 
+_SECRET_PREFIX = "v1:"
+
+
+def _encode_stored_secret(secret: str) -> str:
+    """Base64-obfuscate a secret before storing in local per-user QSettings."""
+    if not secret:
+        return ""
+    encoded = base64.b64encode(secret.encode("utf-8")).decode("ascii")
+    return f"{_SECRET_PREFIX}{encoded}"
+
+
+def _decode_stored_secret(raw: object) -> str:
+    """Decode an obfuscated secret from QSettings safely (returns '' on invalid data)."""
+    if not isinstance(raw, str) or not raw:
+        return ""
+    payload = raw[len(_SECRET_PREFIX) :] if raw.startswith(_SECRET_PREFIX) else raw
+    try:
+        return base64.b64decode(payload.encode("ascii")).decode("utf-8").strip()
+    except Exception:
+        return ""
+
 
 def _extract_source_audio_task(
     video_path: Path,
@@ -154,12 +178,19 @@ def _clean_target_audio_task(
 class MainWindow(QMainWindow):
     """Production PySide6 studio window coordinating modular tabs, automation, and GPU."""
 
-    def __init__(self, config: AppConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: AppConfig | None = None,
+        *,
+        settings: QSettings | None = None,
+    ) -> None:
         super().__init__()
         self.config = config or AppConfig()
         self.config.ensure_dirs()
         self.model_manager = ModelManager(self.config)
-        self.settings = QSettings("VideoVoiceSwap", "VideoVoiceSwap")
+        self.settings = (
+            settings if settings is not None else QSettings("VideoVoiceSwap", "VideoVoiceSwap")
+        )
 
         self.setWindowTitle("VideoVoiceSwap Studio v0.5")
         self.setMinimumSize(900, 560)
@@ -169,10 +200,20 @@ class MainWindow(QMainWindow):
         # Session state
         self.input_video_path: Path | None = None
         self.target_voice_path: Path | None = None
+        self._target_voice_source_path: Path | None = None
+        self._target_voice_is_cleaned: bool = False
         self.output_dir_path: Path | None = None
         self.source_audio_path: Path | None = None
         self.source_audio_sr: int = 0
         self.source_audio_duration_s: float = 0.0
+        self._last_video_fps: float | None = None
+        self._last_output_display_path: Path | None = None
+        self._pending_restore_video_path: Path | None = None
+        self._restoring_video_active: bool = False
+        self._has_shown_once: bool = False
+        self._restored_hf_token: str = ""
+        self._restored_hf_token_source: str = ""
+        self._remember_hf_token: bool = True
         self.swapped_audio_path: Path | None = None
         self.separated_background_path: Path | None = None
         self.separated_vocals_path: Path | None = None
@@ -233,6 +274,23 @@ class MainWindow(QMainWindow):
         if isinstance(raw_auto, dict):
             self.config.automation = AutomationConfig.from_dict(raw_auto)
 
+        raw_rem = self.settings.value("remember_hf_token", True)
+        if isinstance(raw_rem, str):
+            self._remember_hf_token = raw_rem.lower() not in ("false", "0", "no")
+        else:
+            self._remember_hf_token = bool(raw_rem)
+
+        saved_token = _decode_stored_secret(self.settings.value("hf_token_b64", ""))
+        if saved_token:
+            self._restored_hf_token = saved_token
+            self._restored_hf_token_source = "saved"
+            self.config.hf_token = saved_token
+            if not os.environ.get("HF_TOKEN"):
+                os.environ["HF_TOKEN"] = saved_token
+        elif self.config.hf_token:
+            self._restored_hf_token = self.config.hf_token
+            self._restored_hf_token_source = "env"
+
     def _build_menu(self) -> None:
         file_menu = self.menuBar().addMenu("&File")
         save_act = QAction("Save Project (.vvs.json)...", self)
@@ -251,6 +309,16 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self._save_swapped_act)
 
         file_menu.addSeparator()
+        self._reload_last_video_act = QAction("Reload Last Source Video", self)
+        self._reload_last_video_act.setEnabled(False)
+        self._reload_last_video_act.triggered.connect(self.reload_last_video)
+        file_menu.addAction(self._reload_last_video_act)
+
+        clear_saved_act = QAction("Clear Remembered Files && HF Token", self)
+        clear_saved_act.triggered.connect(self.clear_remembered_session)
+        file_menu.addAction(clear_saved_act)
+
+        file_menu.addSeparator()
         quit_act = QAction("Exit", self)
         quit_act.triggered.connect(self.close)
         file_menu.addAction(quit_act)
@@ -263,6 +331,12 @@ class MainWindow(QMainWindow):
         auto_act = QAction("Automation & Workflow Preferences...", self)
         auto_act.triggered.connect(lambda: self.open_performance_dialog(initial_tab=1))
         settings_menu.addAction(auto_act)
+
+        self._privacy_act = QAction("Privacy Mode (Hide File Names && Paths)", self)
+        self._privacy_act.setCheckable(True)
+        self._privacy_act.setChecked(self.config.automation.privacy_mask_paths)
+        self._privacy_act.toggled.connect(self._on_privacy_mode_toggled)
+        settings_menu.addAction(self._privacy_act)
 
         settings_menu.addSeparator()
         vram_act = QAction("Free GPU VRAM", self)
@@ -287,7 +361,9 @@ class MainWindow(QMainWindow):
         self.step_tabs = QTabWidget()
         self.swap_tab = SwapTab(
             pyannote_available=PYANNOTE_AVAILABLE,
-            initial_hf_token=self.config.hf_token,
+            initial_hf_token=self._restored_hf_token,
+            hf_token_source=self._restored_hf_token_source,
+            remember_hf_token=self._remember_hf_token,
             parent=self,
         )
         self.rir_tab = RirTab(
@@ -433,9 +509,13 @@ class MainWindow(QMainWindow):
         self.setup_panel.openAutomationDialogRequested.connect(
             lambda: self.open_performance_dialog(initial_tab=1)
         )
+        self.setup_panel.privacyModeToggled.connect(self._on_privacy_mode_toggled)
         self.setup_panel.auto_clean_target_cb.toggled.connect(self._on_auto_clean_toggled)
 
         # Step 1: Swap Tab
+        self.swap_tab.hfTokenSaved.connect(self._on_hf_token_saved)
+        self.swap_tab.hfTokenCleared.connect(self._on_hf_token_cleared)
+        self.swap_tab.rememberHfTokenToggled.connect(self._on_remember_hf_token_toggled)
         self.swap_tab.playRequested.connect(lambda: self.player.play_track("source"))
         self.swap_tab.pauseRequested.connect(self.player.pause)
         self.swap_tab.stopRequested.connect(self.player.stop)
@@ -522,26 +602,202 @@ class MainWindow(QMainWindow):
             self.rir_tab._emit_remove_selected()
 
     def _restore_preferences_ui(self) -> None:
-        saved_out = self.settings.value("output_dir", "")
-        if isinstance(saved_out, str) and saved_out:
-            p = Path(saved_out)
-            if p.exists():
-                self.output_dir_path = p
-                self.setup_panel.output_dir_edit.setText(str(p))
-                self.setup_panel.open_output_btn.setEnabled(True)
         self._apply_automation_preferences_to_ui()
+
+        if self.config.automation.remember_last_files:
+            saved_out = self.settings.value("output_dir", "")
+            if isinstance(saved_out, str) and saved_out:
+                p = Path(saved_out)
+                if p.exists():
+                    self.output_dir_path = p
+                    self.setup_panel.open_output_btn.setEnabled(True)
+
+            saved_voice = self.settings.value("last_target_voice_path", "")
+            if isinstance(saved_voice, str) and saved_voice:
+                vp = Path(saved_voice)
+                if vp.is_file():
+                    self._load_target_audio_path(vp, is_restore=True)
+
+            saved_video = self.settings.value("last_video_path", "")
+            if isinstance(saved_video, str) and saved_video:
+                vid = Path(saved_video)
+                if vid.is_file():
+                    self._pending_restore_video_path = vid
+                    self.input_video_path = vid
+                    self._reload_last_video_act.setEnabled(True)
+
+        self._refresh_file_display_labels()
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        if not self._has_shown_once:
+            self._has_shown_once = True
+            pending = self._pending_restore_video_path
+            if (
+                pending is not None
+                and self.config.automation.remember_last_files
+                and self.source_audio_path is None
+                and (self._worker is None or not self._worker.isRunning())
+                and pending.is_file()
+            ):
+                self._pending_restore_video_path = None
+                QTimer.singleShot(50, lambda p=pending: self._load_video_path(p, is_restore=True))
 
     def _apply_automation_preferences_to_ui(self) -> None:
         auto = self.config.automation
         self.setup_panel.auto_clean_target_cb.blockSignals(True)
         self.setup_panel.auto_clean_target_cb.setChecked(auto.auto_clean_target_voice)
         self.setup_panel.auto_clean_target_cb.blockSignals(False)
+        self.setup_panel.set_privacy_mode(auto.privacy_mask_paths)
+        self._privacy_act.blockSignals(True)
+        self._privacy_act.setChecked(auto.privacy_mask_paths)
+        self._privacy_act.blockSignals(False)
         self.swap_tab.reduce_echo_cb.setChecked(auto.auto_reduce_source_echo)
         self.swap_tab.match_loudness_cb.setChecked(auto.auto_match_loudness)
+        self._refresh_file_display_labels()
 
     def _on_auto_clean_toggled(self, checked: bool) -> None:
         self.config.automation.auto_clean_target_voice = checked
         self.settings.setValue("automation_config", self.config.automation.to_dict())
+
+    def _on_privacy_mode_toggled(self, checked: bool) -> None:
+        self.config.automation.privacy_mask_paths = checked
+        self.settings.setValue("automation_config", self.config.automation.to_dict())
+        self.setup_panel.set_privacy_mode(checked)
+        self._privacy_act.blockSignals(True)
+        self._privacy_act.setChecked(checked)
+        self._privacy_act.blockSignals(False)
+        self._refresh_file_display_labels()
+        self.log_status(
+            "Privacy Mode enabled (file names and paths hidden in UI)."
+            if checked
+            else "Privacy Mode disabled (file names visible)."
+        )
+
+    def _safe_label(self, visible_text: str, masked_text: str) -> str:
+        return masked_text if self.config.automation.privacy_mask_paths else visible_text
+
+    def _refresh_file_display_labels(self) -> None:
+        privacy = self.config.automation.privacy_mask_paths
+        if self.input_video_path is not None:
+            if self.source_audio_path is not None and self.source_audio_duration_s > 0:
+                fps_txt = f"{self._last_video_fps:.2f} fps" if self._last_video_fps else "FPS N/A"
+                meta = f"({format_timecode(self.source_audio_duration_s)} · {fps_txt})"
+                label = (
+                    f"Source video (hidden)  {meta}"
+                    if privacy
+                    else f"{self.input_video_path.name}  {meta}"
+                )
+            else:
+                label = "Source video (hidden)" if privacy else self.input_video_path.name
+            self.setup_panel.video_edit.setText(label)
+            self.setup_panel.video_edit.setToolTip(
+                "Source video path hidden while Privacy Mode is active."
+                if privacy
+                else str(self.input_video_path)
+            )
+        else:
+            self.setup_panel.video_edit.clear()
+            self.setup_panel.video_edit.setToolTip("Currently loaded source video.")
+
+        tgt_display_path = self._target_voice_source_path or self.target_voice_path
+        if tgt_display_path is not None:
+            suffix = " (Cleaned)" if self._target_voice_is_cleaned else ""
+            t_label = (
+                f"Target voice (hidden){suffix}" if privacy else f"{tgt_display_path.name}{suffix}"
+            )
+            self.setup_panel.target_edit.setText(t_label)
+            self.setup_panel.target_edit.setToolTip(
+                "Target voice path hidden while Privacy Mode is active."
+                if privacy
+                else str(tgt_display_path)
+            )
+        else:
+            self.setup_panel.target_edit.clear()
+            self.setup_panel.target_edit.setToolTip(
+                "Reference voice used for zero-shot conversion. Cleaner clips give better timbre similarity."
+            )
+
+        if self.output_dir_path is not None:
+            self.setup_panel.output_dir_edit.setText(
+                "Output folder (hidden)" if privacy else str(self.output_dir_path)
+            )
+            self.setup_panel.output_dir_edit.setToolTip(
+                "Output folder path hidden while Privacy Mode is active."
+                if privacy
+                else str(self.output_dir_path)
+            )
+        else:
+            self.setup_panel.output_dir_edit.clear()
+
+        if self._last_output_display_path is not None:
+            self.output_path_edit.setText(
+                "Latest output saved (hidden)" if privacy else str(self._last_output_display_path)
+            )
+
+    def _on_hf_token_saved(self, token: str, remember: bool) -> None:
+        self.config.hf_token = token
+        os.environ["HF_TOKEN"] = token
+        self.settings.setValue("remember_hf_token", remember)
+        if remember:
+            self.settings.setValue("hf_token_b64", _encode_stored_secret(token))
+            self.log_status("Hugging Face token saved (kept hidden across restarts).")
+        else:
+            self.settings.remove("hf_token_b64")
+            self.log_status("Hugging Face token stored for this session only (kept hidden).")
+
+    def _on_hf_token_cleared(self) -> None:
+        self.settings.remove("hf_token_b64")
+        if self.config.hf_token and os.environ.get("HF_TOKEN") == self.config.hf_token:
+            os.environ.pop("HF_TOKEN", None)
+        self.config.hf_token = ""
+        self.log_status("Saved Hugging Face token cleared.")
+
+    def _on_remember_hf_token_toggled(self, remember: bool) -> None:
+        self._remember_hf_token = remember
+        self.settings.setValue("remember_hf_token", remember)
+        active = self.swap_tab.get_hf_token()
+        if remember and active:
+            self.settings.setValue("hf_token_b64", _encode_stored_secret(active))
+            self.swap_tab.set_stored_hf_token(active, source="saved")
+            self.log_status("Hugging Face token will be remembered across restarts (hidden).")
+        elif not remember:
+            self.settings.remove("hf_token_b64")
+            if active:
+                self.swap_tab.set_stored_hf_token(active, source="session")
+            self.log_status("Hugging Face token will not be persisted after closing.")
+
+    def reload_last_video(self) -> None:
+        saved_video = self.settings.value("last_video_path", "")
+        if not isinstance(saved_video, str) or not saved_video:
+            QMessageBox.information(self, "No Previous Video", "No previous source video is saved.")
+            return
+        p = Path(saved_video)
+        if not p.is_file():
+            QMessageBox.warning(
+                self, "Video Not Found", "The previously used source video file no longer exists."
+            )
+            self._reload_last_video_act.setEnabled(False)
+            return
+        self._load_video_path(p, is_restore=False)
+
+    def clear_remembered_session(self) -> None:
+        for key in (
+            "hf_token_b64",
+            "last_video_path",
+            "last_video_dir",
+            "last_target_voice_path",
+            "last_target_voice_dir",
+            "output_dir",
+        ):
+            self.settings.remove(key)
+        self._pending_restore_video_path = None
+        self._reload_last_video_act.setEnabled(False)
+        self.swap_tab.set_stored_hf_token("", source="")
+        if self.config.hf_token and os.environ.get("HF_TOKEN") == self.config.hf_token:
+            os.environ.pop("HF_TOKEN", None)
+        self.config.hf_token = ""
+        self.log_status("Cleared saved Hugging Face token and remembered file paths.")
 
     def _refresh_workflow_badges(self) -> None:
         has_files = (
@@ -700,11 +956,18 @@ class MainWindow(QMainWindow):
     def _on_worker_failed(self, worker: TaskWorker, err: str) -> None:
         self._retire_worker(worker)
         was_auto_rir = self._auto_rir_after_swap_active
+        was_restore_video = self._restoring_video_active
         self._auto_rir_after_swap_active = False
+        self._restoring_video_active = False
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
-        self.progress_bar.setFormat("Failed")
+        self.progress_bar.setFormat("Failed" if not was_restore_video else "Idle")
         self._set_busy(False)
+        if was_restore_video:
+            self.input_video_path = None
+            self._refresh_file_display_labels()
+            self.log_status(f"Could not auto-restore previous video: {err}", True)
+            return
         self.log_status(f"Task failed: {err}", True)
         if not self.log_box.isVisible():
             self.toggle_log_btn.setChecked(True)
@@ -725,6 +988,7 @@ class MainWindow(QMainWindow):
     def _on_worker_cancelled(self, worker: TaskWorker) -> None:
         self._retire_worker(worker)
         self._auto_rir_after_swap_active = False
+        self._restoring_video_active = False
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setFormat("Cancelled")
@@ -740,14 +1004,29 @@ class MainWindow(QMainWindow):
     # --- File Selection & Quick Actions ---
 
     def select_video_file(self) -> None:
+        start_dir = ""
+        saved_dir = self.settings.value("last_video_dir", "")
+        if isinstance(saved_dir, str) and saved_dir and Path(saved_dir).is_dir():
+            start_dir = saved_dir
         path_str, _ = QFileDialog.getOpenFileName(
-            self, "Select Input Video", "", "Video Files (*.mp4 *.mkv *.mov *.avi)"
+            self, "Select Input Video", start_dir, "Video Files (*.mp4 *.mkv *.mov *.avi)"
         )
         if not path_str:
             return
-        self.input_video_path = Path(path_str)
-        self.setup_panel.video_edit.setText(self.input_video_path.name)
-        self.log_status(f"Loading video: {self.input_video_path.name}")
+        self._load_video_path(Path(path_str), is_restore=False)
+
+    def _load_video_path(self, video_path: Path, *, is_restore: bool = False) -> None:
+        self._pending_restore_video_path = None
+        self._restoring_video_active = is_restore
+        self.input_video_path = video_path
+        self._last_video_fps = None
+        if self.config.automation.remember_last_files:
+            self.settings.setValue("last_video_path", str(video_path))
+            self.settings.setValue("last_video_dir", str(video_path.parent))
+            self._reload_last_video_act.setEnabled(True)
+        self._refresh_file_display_labels()
+        verb = "Restoring last video" if is_restore else "Loading video"
+        self.log_status(f"{verb}: {self._safe_label(video_path.name, '(hidden)')}")
         self._start_worker(
             _extract_source_audio_task,
             self.input_video_path,
@@ -757,11 +1036,13 @@ class MainWindow(QMainWindow):
         )
 
     def _on_source_audio_loaded(self, data: dict[str, Any]) -> None:
+        self._restoring_video_active = False
         self.source_audio_path = data["audio_path"]
         self.source_audio_sr = int(data["sr"])
         self.source_audio_duration_s = float(data["duration_s"])
         env: WaveformEnvelope = data["envelope"]
         fps = data.get("fps")
+        self._last_video_fps = float(fps) if fps else None
         est_rt60 = data.get("estimated_rt60")
         rt60_skipped = bool(data.get("rt60_skipped", False))
 
@@ -773,11 +1054,8 @@ class MainWindow(QMainWindow):
         if not self.toggle_video_btn.isChecked():
             self.toggle_video_btn.setChecked(True)
 
-        fps_txt = f"{fps:.2f} fps" if fps else "FPS N/A"
         assert self.input_video_path is not None
-        self.setup_panel.video_edit.setText(
-            f"{self.input_video_path.name}  ({format_timecode(self.source_audio_duration_s)} · {fps_txt})"
-        )
+        self._refresh_file_display_labels()
 
         # Auto-mark full audio only when enabled in Automation preferences
         if self.config.automation.auto_mark_full_audio_on_load:
@@ -831,12 +1109,21 @@ class MainWindow(QMainWindow):
         )
 
     def select_target_audio_file(self) -> None:
+        start_dir = ""
+        saved_dir = self.settings.value("last_target_voice_dir", "")
+        if isinstance(saved_dir, str) and saved_dir and Path(saved_dir).is_dir():
+            start_dir = saved_dir
         path_str, _ = QFileDialog.getOpenFileName(
-            self, "Select Target Voice Audio", "", "Audio Files (*.wav *.mp3 *.flac *.m4a *.ogg)"
+            self,
+            "Select Target Voice Audio",
+            start_dir,
+            "Audio Files (*.wav *.mp3 *.flac *.m4a *.ogg)",
         )
         if not path_str:
             return
-        picked = Path(path_str)
+        self._load_target_audio_path(Path(path_str), is_restore=False)
+
+    def _load_target_audio_path(self, picked: Path, *, is_restore: bool = False) -> bool:
         if picked.suffix.lower() != ".wav":
             try:
                 wav_out = self.config.tmp_dir / f"{picked.stem}_converted.wav"
@@ -844,22 +1131,33 @@ class MainWindow(QMainWindow):
                 self.target_voice_path = wav_out
             except Exception as exc:
                 self.target_voice_path = None
+                self._target_voice_source_path = None
+                self._target_voice_is_cleaned = False
                 self.log_status(f"Audio conversion failed: {exc}", True)
-                QMessageBox.critical(self, "Conversion Error", str(exc))
-                return
+                if not is_restore:
+                    QMessageBox.critical(self, "Conversion Error", str(exc))
+                return False
         else:
             self.target_voice_path = picked
 
-        self.setup_panel.target_edit.setText(self.target_voice_path.name)
+        self._target_voice_source_path = picked
+        self._target_voice_is_cleaned = False
+        if self.config.automation.remember_last_files:
+            self.settings.setValue("last_target_voice_path", str(picked))
+            self.settings.setValue("last_target_voice_dir", str(picked.parent))
+        self._refresh_file_display_labels()
         self.setup_panel.play_target_btn.setEnabled(True)
         self.setup_panel.clean_target_btn.setEnabled(self._clearvoice_available)
         self._refresh_workflow_badges()
-        self.log_status(f"Target voice selected: {self.target_voice_path.name}")
+        verb = "Restored last target voice" if is_restore else "Target voice selected"
+        self.log_status(f"{verb}: {self._safe_label(picked.name, '(hidden)')}")
+        return True
 
     def play_target_audio(self) -> None:
         if self.target_voice_path and self.target_voice_path.exists():
             self.player.play_temp_file(self.target_voice_path)
-            self.log_status(f"Previewing target voice: {self.target_voice_path.name}")
+            name = (self._target_voice_source_path or self.target_voice_path).name
+            self.log_status(f"Previewing target voice: {self._safe_label(name, '(hidden)')}")
 
     def select_output_dir(self) -> None:
         start = str(self.output_dir_path) if self.output_dir_path else str(Path.cwd())
@@ -868,11 +1166,14 @@ class MainWindow(QMainWindow):
             return
         self.output_dir_path = Path(chosen)
         self.output_dir_path.mkdir(parents=True, exist_ok=True)
-        self.setup_panel.output_dir_edit.setText(str(self.output_dir_path))
         self.setup_panel.open_output_btn.setEnabled(True)
-        self.settings.setValue("output_dir", str(self.output_dir_path))
+        if self.config.automation.remember_last_files:
+            self.settings.setValue("output_dir", str(self.output_dir_path))
+        self._refresh_file_display_labels()
         self._refresh_workflow_badges()
-        self.log_status(f"Output directory set: {self.output_dir_path}")
+        self.log_status(
+            f"Output directory set: {self._safe_label(str(self.output_dir_path), '(hidden)')}"
+        )
 
     def open_output_dir(self) -> None:
         if self.output_dir_path and self.output_dir_path.exists():
@@ -890,8 +1191,9 @@ class MainWindow(QMainWindow):
 
     def _on_target_cleaned(self, cleaned_path: Path) -> None:
         self.target_voice_path = cleaned_path
-        self.setup_panel.target_edit.setText(f"{cleaned_path.name} (Cleaned)")
-        self.log_status(f"Target voice enhanced: {cleaned_path.name}")
+        self._target_voice_is_cleaned = True
+        self._refresh_file_display_labels()
+        self.log_status(f"Target voice enhanced: {self._safe_label(cleaned_path.name, '(hidden)')}")
 
     # --- One-Click Automated Best-Quality Pipeline ---
 
@@ -971,13 +1273,16 @@ class MainWindow(QMainWindow):
         self.final_mix_tab.set_markers(self.final_mix_markers)
 
         self.last_exported_video_path = res.final_video_path
+        self._last_output_display_path = res.final_video_path
         self.video_preview.set_exported_video(res.final_video_path)
-        self.output_path_edit.setText(str(res.final_video_path))
+        self._refresh_file_display_labels()
         if self.config.automation.auto_advance_tabs:
             self.step_tabs.setCurrentIndex(2)
         self._update_rir_controls_enabled()
         self._refresh_workflow_badges()
-        self.log_status(f"One-Click Auto Export complete: {res.final_video_path}")
+        self.log_status(
+            f"One-Click Auto Export complete: {self._safe_label(str(res.final_video_path), '(hidden)')}"
+        )
 
     # --- Step 1: Source Markers, Diarization & Voice Swap ---
 
@@ -1041,12 +1346,12 @@ class MainWindow(QMainWindow):
         if not self.source_audio_path:
             QMessageBox.warning(self, "No Audio", "Select a source video first.")
             return
-        token = self.swap_tab.hf_token_edit.text().strip()
+        token = self.swap_tab.commit_typed_hf_token()
         if not token:
             QMessageBox.warning(
                 self,
                 "Hugging Face Token",
-                "Enter your Hugging Face token in Auto Speakers or `.env`.",
+                "Enter your Hugging Face token in Auto Speakers (it is saved and kept hidden automatically) or in `.env`.",
             )
             return
         opts = self.swap_tab.get_diarization_options()
@@ -1164,8 +1469,9 @@ class MainWindow(QMainWindow):
         dest = Path(dest_str)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(self.swapped_audio_path, dest)
-        self.output_path_edit.setText(str(dest))
-        self.log_status(f"Saved swapped audio WAV: {dest}")
+        self._last_output_display_path = dest
+        self._refresh_file_display_labels()
+        self.log_status(f"Saved swapped audio WAV: {self._safe_label(str(dest), '(hidden)')}")
 
     def run_voice_swap(self) -> None:
         if not self.source_audio_path:
@@ -1631,11 +1937,13 @@ class MainWindow(QMainWindow):
 
     def _on_final_export_done(self, final_video_path: Path) -> None:
         self.last_exported_video_path = final_video_path
+        self._last_output_display_path = final_video_path
         self.video_preview.set_exported_video(final_video_path)
-        self.output_path_edit.setText(str(final_video_path))
+        self._refresh_file_display_labels()
         self._refresh_workflow_badges()
         self.log_status(
-            f"Final video exported: {final_video_path} (click 'Watch Exported MP4' in Video Preview to review)."
+            f"Final video exported: {self._safe_label(str(final_video_path), '(hidden)')} "
+            "(click 'Watch Exported MP4' in Video Preview to review)."
         )
 
     # --- Project Save / Load ---
@@ -1700,8 +2008,8 @@ class MainWindow(QMainWindow):
             self.rir_tab.set_acoustics_mode(AcousticsMode.AUTO_ADAPTIVE)
         if state.output_dir_path:
             self.output_dir_path = Path(state.output_dir_path)
-            self.setup_panel.output_dir_edit.setText(state.output_dir_path)
             self.setup_panel.open_output_btn.setEnabled(self.output_dir_path.exists())
+        self._refresh_file_display_labels()
         self.swap_tab.refresh_markers(self.voice_markers)
         self.rir_tab.refresh_markers(self.rir_markers)
         self.final_mix_tab.set_markers(self.final_mix_markers)

@@ -82,7 +82,7 @@ python main_app.py
 
 ### Optional: Hugging Face Token (Speaker Diarization)
 
-Copy `.env.example` to `.env` and set `HF_TOKEN=...` if you want automatic multi-speaker diarization. For `pyannote/speaker-diarization-3.1`, accept the terms on **all three** gated Hugging Face repositories first:
+Paste your token directly inside **Step 1 → Auto Speakers** (it is saved automatically across restarts and immediately cleared from the input box so it stays hidden on screen) — or copy `.env.example` to `.env` and set `HF_TOKEN=...`. For `pyannote/speaker-diarization-3.1`, accept the terms on **all three** gated Hugging Face repositories first:
 
 1. [pyannote/speaker-diarization-3.1](https://huggingface.co/pyannote/speaker-diarization-3.1)
 2. [pyannote/segmentation-3.0](https://huggingface.co/pyannote/segmentation-3.0)
