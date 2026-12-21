@@ -105,6 +105,11 @@ class BSRoformerSeparator:
         logger.info("Loaded BS-RoFormer 3-stem separator on %s.", self.device)
 
     def unload(self) -> None:
+        if self.model is not None:
+            try:
+                self.model.to("cpu")
+            except Exception:
+                pass
         self.model = None
         self.cfg = None
 
@@ -126,6 +131,15 @@ class BSRoformerSeparator:
         batch_size = int(self.cfg["inference"].get("batch_size", 4))
         if self.device.type != "cuda":
             batch_size = 1
+        else:
+            try:
+                free_gb = torch.cuda.mem_get_info(0)[0] / (1024**3)
+                if free_gb < 5.0:
+                    batch_size = 1
+                elif free_gb < 9.0:
+                    batch_size = min(batch_size, 2)
+            except Exception:
+                pass
         instruments: list[str] = list(
             self.cfg["training"].get("instruments", ["vocals", "backing_vocal", "instrumental"])
         )
@@ -145,11 +159,39 @@ class BSRoformerSeparator:
             padded = True
 
         total_samples = mix.shape[-1]
+        # 1D overlap counter + in-place division slashes CPU RAM >3x on multi-hour tracks
         result = torch.zeros((num_stems, mix.shape[0], total_samples), dtype=torch.float32)
-        counter = torch.zeros((num_stems, mix.shape[0], total_samples), dtype=torch.float32)
+        counter = torch.zeros(total_samples, dtype=torch.float32)
 
         use_amp = self.device.type == "cuda"
         amp_dtype = get_autocast_dtype(self.device, self.config.performance)
+
+        def _run_batch_oom_safe(chunks: list[torch.Tensor]) -> torch.Tensor:
+            nonlocal batch_size
+            cur_bs = max(1, min(batch_size, len(chunks)))
+            outs: list[torch.Tensor] = []
+            offset = 0
+            while offset < len(chunks):
+                sub = chunks[offset : offset + cur_bs]
+                arr = torch.stack(sub, dim=0).to(self.device, non_blocking=True)
+                try:
+                    with torch.amp.autocast(
+                        device_type=self.device.type, dtype=amp_dtype, enabled=use_amp
+                    ):
+                        out_sub = self.model(arr).float().cpu()  # type: ignore[misc]
+                    outs.append(out_sub)
+                    offset += len(sub)
+                except torch.cuda.OutOfMemoryError:
+                    del arr
+                    clear_vram()
+                    if cur_bs <= 1:
+                        raise
+                    cur_bs = max(1, cur_bs // 2)
+                    batch_size = cur_bs
+                    logger.warning(
+                        "BS-RoFormer CUDA OOM; reducing batch_size to %d and retrying.", cur_bs
+                    )
+            return outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)
 
         starts = list(range(0, total_samples, step))
         total_chunks = max(len(starts), 1)
@@ -172,11 +214,7 @@ class BSRoformerSeparator:
             batch_meta.append((pos, chunk_len, is_first, is_last))
 
             if len(batch_data) >= batch_size or is_last:
-                arr = torch.stack(batch_data, dim=0).to(self.device, non_blocking=True)
-                with torch.amp.autocast(
-                    device_type=self.device.type, dtype=amp_dtype, enabled=use_amp
-                ):
-                    out = self.model(arr).float().cpu()  # (B, num_stems, 2, chunk_size)
+                out = _run_batch_oom_safe(batch_data)
 
                 for b_idx, (start, seg_len, first_flag, last_flag) in enumerate(batch_meta):
                     w = windowing.clone()
@@ -186,7 +224,7 @@ class BSRoformerSeparator:
                         w[-fade_size:] = 1.0
                     w_seg = w[:seg_len]
                     result[..., start : start + seg_len] += out[b_idx, ..., :seg_len] * w_seg
-                    counter[..., start : start + seg_len] += w_seg
+                    counter[start : start + seg_len] += w_seg
 
                 batch_data.clear()
                 batch_meta.clear()
@@ -198,7 +236,10 @@ class BSRoformerSeparator:
                         f"BS-RoFormer: Separating chunk {idx + 1}/{total_chunks}...",
                     )
 
-        estimated = (result / counter.clamp_min(1e-8)).numpy()
+        counter.clamp_min_(1e-8)
+        result.div_(counter)
+        del counter
+        estimated = result.numpy()
         np.nan_to_num(estimated, copy=False, nan=0.0)
         if padded:
             estimated = estimated[..., border:-border]

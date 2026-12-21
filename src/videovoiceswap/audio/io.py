@@ -100,19 +100,22 @@ def mux_audio_into_video(
         "vcodec": "copy",
         "acodec": "aac",
         "audio_bitrate": audio_bitrate,
+        "movflags": "+faststart",
     }
     if info.duration_s > 0:
         kwargs["t"] = info.duration_s
 
     try:
         (
-            ffmpeg.output(video_stream["v"], audio_stream["a"], str(out), **kwargs)
+            ffmpeg.output(video_stream["v:0"], audio_stream["a:0"], str(out), **kwargs)
             .overwrite_output()
             .run(capture_stdout=True, capture_stderr=True)
         )
     except ffmpeg.Error as exc:
         stderr = exc.stderr.decode("utf-8", errors="replace") if exc.stderr else str(exc)
         raise RuntimeError(f"FFmpeg video muxing failed: {stderr}") from exc
+    if not out.exists() or out.stat().st_size == 0:
+        raise RuntimeError(f"FFmpeg produced an empty or missing output video at {out}.")
     return out
 
 
@@ -162,14 +165,19 @@ def load_audio(
 
 
 def save_audio(path: Path | str, data: np.ndarray, sr: int) -> Path:
-    """Save float32 audio array to disk via soundfile."""
+    """Save float32 audio array to disk via soundfile (auto-RF64 for >3.5 GB multi-hour WAVs)."""
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     arr = np.asarray(data, dtype=np.float32)
     # Normalize orientation: if (channels, samples) with channels <= 8 and samples > channels, transpose
     if arr.ndim == 2 and arr.shape[0] <= 8 and arr.shape[0] < arr.shape[1]:
         arr = arr.T
-    sf.write(str(out), arr, sr)
+    # Classic RIFF WAV headers cap at 4 GiB; switch to RF64 cleanly if PCM_16 payload nears limit
+    est_bytes = arr.size * 2
+    if out.suffix.lower() == ".wav" and est_bytes >= 3_500_000_000:
+        sf.write(str(out), arr, sr, format="RF64", subtype="PCM_16")
+    else:
+        sf.write(str(out), arr, sr)
     return out
 
 

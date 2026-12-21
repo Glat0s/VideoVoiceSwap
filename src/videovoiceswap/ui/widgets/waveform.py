@@ -48,7 +48,8 @@ class WaveformWidget(QWidget):
         self.setToolTip(
             "Waveform Controls:\n"
             "• Click: Seek playback cursor\n"
-            "• Click & Drag: Select a time range\n"
+            "• Click & Drag: Select a time range (snaps magnetically to 00:00.0 / End near edges)\n"
+            "• Drag Top Ruler: Scrub playback cursor\n"
             "• Right-click: Clear selection\n"
             "• Mouse Wheel: Zoom in / out around cursor\n"
             "• Shift + Drag (or Middle-Drag): Pan horizontally"
@@ -66,11 +67,14 @@ class WaveformWidget(QWidget):
         self.selection_start_sec: float | None = None
         self.selection_end_sec: float | None = None
         self._is_selecting: bool = False
+        self._clicked_marker: bool = False
+        self._press_x: float = 0.0
         self._is_dragging_cursor: bool = False
         self._is_panning: bool = False
         self._pan_anchor_x: float = 0.0
         self._pan_anchor_view_start: float = 0.0
         self._cursor_handle_px: float = 10.0
+        self._edge_snap_px: float = 14.0
         self._hover_time_s: float | None = None
 
         self._markers: list[VisualMarker] = []
@@ -226,6 +230,7 @@ class WaveformWidget(QWidget):
 
     def set_visual_markers(self, markers: list[VisualMarker]) -> None:
         self._markers = sorted(markers, key=lambda m: m.start_s)
+        self._invalidate_cache()
         self.update()
 
     def add_visual_marker(
@@ -246,10 +251,12 @@ class WaveformWidget(QWidget):
             )
         )
         self._markers.sort(key=lambda m: m.start_s)
+        self._invalidate_cache()
         self.update()
 
     def clear_all_visual_markers(self) -> None:
         self._markers.clear()
+        self._invalidate_cache()
         self.clear_selection()
 
     def _time_to_x(self, time_sec: float) -> float:
@@ -264,6 +271,21 @@ class WaveformWidget(QWidget):
             return 0.0
         t = self._view_start_s + (x_pos / self.width()) * span
         return max(0.0, min(t, self.duration_sec))
+
+    def _x_to_time_snapped(self, x_pos: float) -> float:
+        """Convert pixel X to time, magnetically snapping near left/right edges to 0.0s / End."""
+        w = float(self.width())
+        if w <= 0 or self.duration_sec <= 0:
+            return 0.0
+        left_snap = self._edge_snap_px if self._view_start_s <= 1e-6 else 4.0
+        right_snap = (
+            self._edge_snap_px if abs(self._view_end_s - self.duration_sec) <= 1e-6 else 4.0
+        )
+        if x_pos <= left_snap:
+            return max(0.0, self._view_start_s)
+        if (w - x_pos) <= right_snap:
+            return min(self.duration_sec, self._view_end_s)
+        return self._x_to_time(x_pos)
 
     def _invalidate_cache(self) -> None:
         self._pixmap_dirty = True
@@ -324,6 +346,18 @@ class WaveformWidget(QWidget):
                     QPointF(px, mid_y - lo * amp_scale),
                     QPointF(px, mid_y - hi * amp_scale),
                 )
+
+            # Bake visual markers into cached pixmap so 1,000+ diarized turns render at 60 FPS
+            for m in self._markers:
+                x0 = self._time_to_x(m.start_s)
+                x1 = self._time_to_x(m.end_s)
+                if x1 < 0 or x0 > w:
+                    continue
+                rect = QRectF(x0, ruler_h, max(2.0, x1 - x0), h - ruler_h)
+                painter.fillRect(rect, QBrush(m.color))
+                if m.label and (x1 - x0) > 48:
+                    painter.setPen(QColor(240, 245, 255, 200))
+                    painter.drawText(int(x0) + 4, ruler_h + 14, m.label[:24])
         else:
             painter.setPen(self._ruler_color)
             painter.drawText(
@@ -356,19 +390,7 @@ class WaveformWidget(QWidget):
         h = self.height()
         ruler_h = 20
 
-        # 1. Visual markers
-        for m in self._markers:
-            x0 = self._time_to_x(m.start_s)
-            x1 = self._time_to_x(m.end_s)
-            if x1 < 0 or x0 > self.width():
-                continue
-            rect = QRectF(x0, ruler_h, max(2.0, x1 - x0), h - ruler_h)
-            painter.fillRect(rect, QBrush(m.color))
-            if m.label and (x1 - x0) > 48:
-                painter.setPen(QColor(240, 245, 255, 200))
-                painter.drawText(int(x0) + 4, ruler_h + 14, m.label[:24])
-
-        # 1b. Time-varying RT60(t) acoustic curve & detected shift boundaries
+        # 1. Time-varying RT60(t) acoustic curve & detected shift boundaries
         if (
             self._acoustic_times_s is not None
             and self._acoustic_rt60_s is not None
@@ -478,20 +500,42 @@ class WaveformWidget(QWidget):
             return
 
         if event.button() == Qt.MouseButton.LeftButton:
-            t = self._x_to_time(x)
-            if self.show_playback_cursor:
-                cx = self._time_to_x(self.playback_cursor_pos_sec)
-                if abs(x - cx) <= self._cursor_handle_px / 2.0:
-                    self._is_dragging_cursor = True
-                    self.set_playback_cursor(t)
-                    self.clickedPosition.emit(t)
-                    return
+            y = event.position().y()
+            t = self._x_to_time_snapped(x)
+            # Only grab the red playback cursor handle when clicking in the top timecode ruler
+            # (or holding Alt) so a cursor parked at 0.0s never hijacks left-edge marker drags!
+            in_ruler = y <= 24.0
+            alt_held = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
+            if in_ruler or (
+                alt_held
+                and self.show_playback_cursor
+                and abs(x - self._time_to_x(self.playback_cursor_pos_sec))
+                <= self._cursor_handle_px / 2.0
+            ):
+                self._is_dragging_cursor = True
+                self._clicked_marker = False
+                self._is_selecting = False
+                self.set_playback_cursor(t)
+                self.clickedPosition.emit(t)
+                return
 
+            hit_marker = False
             for m in self._markers:
                 if self._time_to_x(m.start_s) <= x <= self._time_to_x(m.end_s):
                     self.markerClicked.emit(m.start_s, m.end_s)
+                    hit_marker = True
                     break
 
+            self._press_x = x
+            if hit_marker:
+                # Preserve the marker selection set by markerClicked; only start a custom drag
+                # selection if the user moves >= 4 px in mouseMoveEvent.
+                self._clicked_marker = True
+                self._is_selecting = False
+                self.update()
+                return
+
+            self._clicked_marker = False
             self.clickedPosition.emit(t)
             self._is_selecting = True
             self.selection_start_sec = t
@@ -502,9 +546,9 @@ class WaveformWidget(QWidget):
         if self.duration_sec <= 0:
             return
         x = event.position().x()
-        t = self._x_to_time(x)
-        self._hover_time_s = t
-        self.hoverPositionChanged.emit(t)
+        t_snap = self._x_to_time_snapped(x)
+        self._hover_time_s = t_snap
+        self.hoverPositionChanged.emit(t_snap)
 
         if self._is_panning and self.width() > 0:
             span = self._view_end_s - self._view_start_s
@@ -514,10 +558,17 @@ class WaveformWidget(QWidget):
             self._view_end_s = new_start + span
             self._invalidate_cache()
         elif self._is_dragging_cursor:
-            self.set_playback_cursor(t)
-            self.clickedPosition.emit(t)
+            self.set_playback_cursor(t_snap)
+            self.clickedPosition.emit(t_snap)
+        elif self._clicked_marker and abs(x - self._press_x) >= 4.0:
+            self._clicked_marker = False
+            self._is_selecting = True
+            self.selection_start_sec = self._x_to_time_snapped(self._press_x)
+            self.selection_end_sec = t_snap
+            s, e = self.get_current_selection()
+            self.selectionChanged.emit(s, e)
         elif self._is_selecting:
-            self.selection_end_sec = t
+            self.selection_end_sec = t_snap
             s, e = self.get_current_selection()
             self.selectionChanged.emit(s, e)
         self.update()
@@ -527,7 +578,10 @@ class WaveformWidget(QWidget):
             self._is_panning = False
             return
         if event.button() == Qt.MouseButton.LeftButton and self.duration_sec > 0:
-            t = self._x_to_time(event.position().x())
+            t = self._x_to_time_snapped(event.position().x())
+            if self._clicked_marker:
+                self._clicked_marker = False
+                return
             if self._is_dragging_cursor:
                 self._is_dragging_cursor = False
                 self.clickedPosition.emit(t)

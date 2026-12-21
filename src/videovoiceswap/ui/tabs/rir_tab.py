@@ -468,9 +468,7 @@ class RirTab(QWidget):
         self.zoom_in_btn.clicked.connect(self.waveform.zoom_in)
         self.reset_zoom_btn.clicked.connect(self.waveform.reset_zoom)
         self.waveform.clickedPosition.connect(self.seekRequested)
-        self.waveform.selectionFinalized.connect(
-            lambda _s, _e: self.addManualRirMarkerRequested.emit()
-        )
+        self.waveform.selectionFinalized.connect(self._on_waveform_selection_finalized)
         self.waveform.selectionChanged.connect(self._update_timecode)
         self.waveform.hoverPositionChanged.connect(lambda _t: self._update_timecode())
 
@@ -505,6 +503,10 @@ class RirTab(QWidget):
         )
         self.sd_interval_edit.textChanged.connect(self._recalc_frame_skip)
         self.apply_preview_btn.clicked.connect(self.generatePreviewRequested)
+
+    def _on_waveform_selection_finalized(self, _start_s: float, _end_s: float) -> None:
+        if self.current_acoustics_mode() == AcousticsMode.MANUAL:
+            self.addManualRirMarkerRequested.emit()
 
     # --- Mode & Plain-English Summary Management ---
 

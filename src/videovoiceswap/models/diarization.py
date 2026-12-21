@@ -28,7 +28,13 @@ import torchaudio
 from videovoiceswap.audio.io import load_audio, resample_audio
 from videovoiceswap.config import AppConfig
 from videovoiceswap.domain.params import SeparatorEngine
-from videovoiceswap.models.manager import LogCallback, ProgressCallback, clear_vram, get_best_device
+from videovoiceswap.models.manager import (
+    LogCallback,
+    ModelManager,
+    ProgressCallback,
+    clear_vram,
+    get_best_device,
+)
 from videovoiceswap.models.rt60 import estimate_rt60_blind_array
 from videovoiceswap.models.separator import separate_vocals_and_background
 from videovoiceswap.models.wpe import wpe_dereverberate
@@ -251,14 +257,14 @@ def consolidate_speaker_clusters(
         clusters.pop(src, None)
         embs.pop(src, None)
 
-    # 1. Absorb or prune phantom micro-clusters when major speakers exist
+    # 1. Absorb or prune phantom micro-clusters when major speakers exist.
+    # Cap the relative share threshold at 6.0s so real supporting speakers on long (60-120 min)
+    # videos with 10-60s of dialogue are never mistakenly treated as phantom noise blips.
     total_speech = sum(_dur(s) for s in clusters)
     min_eff_dur = min(min_speaker_duration_s, max(0.35, total_speech * 0.15))
-    major = [
-        s
-        for s in clusters
-        if _dur(s) >= min_eff_dur and (_dur(s) / max(total_speech, 1e-6)) >= min_speaker_share
-    ]
+    min_share_dur = min(6.0, total_speech * min_speaker_share)
+    eff_major_floor = max(min_eff_dur, min_share_dur)
+    major = [s for s in clusters if _dur(s) >= eff_major_floor]
     if major and len(major) < len(clusters):
         minors = [s for s in list(clusters.keys()) if s not in major]
         # Respect exact_speakers floor so we don't drop below an explicitly requested count
@@ -370,6 +376,7 @@ def run_enhanced_speaker_diarization(
     max_gap_s: float = 0.50,
     min_turn_duration_s: float = 0.30,
     rttm_output_path: Path | None = None,
+    model_manager: ModelManager | None = None,
     progress_callback: ProgressCallback | None = None,
     log_callback: LogCallback | None = None,
     cancel_event: threading.Event | None = None,
@@ -396,6 +403,10 @@ def run_enhanced_speaker_diarization(
     effective_path = src_path
     sep_voc_path = preseparated_vocals_path
     sep_bg_path = preseparated_background_path
+
+    # Ensure enough GPU VRAM before launching BS-RoFormer / pyannote when VC models are cached
+    if model_manager is not None:
+        model_manager.ensure_vram_headroom(min_free_gb=6.0)
 
     # 1. Optional BS-RoFormer vocal isolation removes music & SFX that corrupt speaker embeddings
     if isolate_vocals:
@@ -451,6 +462,8 @@ def run_enhanced_speaker_diarization(
                 raise
             except Exception as exc:
                 logger.debug("Pre-diarization WPE skipped: %s", exc)
+            finally:
+                clear_vram()
 
     if cancel_event and cancel_event.is_set():
         raise InterruptedError("Speaker detection cancelled by user.")
@@ -487,9 +500,42 @@ def run_enhanced_speaker_diarization(
                 call_kwargs["min_speakers"] = int(min_speakers)
             if max_speakers is not None and max_speakers >= 1:
                 call_kwargs["max_speakers"] = int(max_speakers)
-        want_embeddings = "return_embeddings" in apply_sig.parameters
+        want_embeddings = "return_embeddings" in apply_sig.parameters and num_speakers != 1
         if want_embeddings:
             call_kwargs["return_embeddings"] = True
+
+        if "hook" in apply_sig.parameters:
+            last_pct = [55]
+
+            def _diar_hook(
+                step_name: str,
+                step_artefact: Any = None,
+                file: Any = None,
+                total: int | None = None,
+                completed: int | None = None,
+            ) -> None:
+                del step_artefact, file
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Speaker detection cancelled by user.")
+                if total and total > 0 and completed is not None:
+                    frac = min(1.0, max(0.0, float(completed) / float(total)))
+                    if step_name == "segmentation":
+                        pct = 55 + int(frac * 15)
+                        desc = f"Pyannote segmentation ({completed}/{total})..."
+                    elif step_name == "embeddings":
+                        pct = 70 + int(frac * 16)
+                        desc = f"Extracting ResNet34-LM voiceprints ({completed}/{total})..."
+                    else:
+                        pct = max(last_pct[0], 86)
+                        desc = f"Clustering speakers ({step_name})..."
+                    if pct != last_pct[0] or completed == total:
+                        last_pct[0] = pct
+                        _progress(pct, desc)
+                elif step_name == "discrete_diarization":
+                    last_pct[0] = 87
+                    _progress(87, "Clustering speaker voiceprints...")
+
+            call_kwargs["hook"] = _diar_hook
 
         diar_out = pipeline({"waveform": waveform, "sample_rate": sr}, **call_kwargs)
 

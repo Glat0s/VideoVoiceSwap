@@ -11,10 +11,15 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import torch
 
 from videovoiceswap.audio.effects import match_rms_loudness
 from videovoiceswap.audio.io import load_audio, resample_audio, save_audio
-from videovoiceswap.audio.stitching import match_length, stitch_segments_into_base
+from videovoiceswap.audio.stitching import (
+    match_length,
+    merge_time_ranges,
+    stitch_segments_into_base,
+)
 from videovoiceswap.audio.waveform import WaveformEnvelope, compute_waveform_envelope
 from videovoiceswap.config import AppConfig
 from videovoiceswap.domain.markers import VoiceMarker
@@ -44,6 +49,8 @@ class VoiceSwapResult:
     envelope: WaveformEnvelope
     separated_background_path: Path | None = None
     separated_vocals_path: Path | None = None
+    used_isolated_vocals: bool = False
+    converted_ranges: tuple[tuple[float, float], ...] = ()
 
 
 def _engine_model_key(engine: VCEngine) -> str:
@@ -94,6 +101,8 @@ def run_voice_swap_pipeline(
     params: VCParams,
     vc_runner: Any | None = None,
     clearvoice_runner: ClearVoiceRunner | None = None,
+    preseparated_vocals_path: Path | None = None,
+    preseparated_background_path: Path | None = None,
     progress_callback: ProgressCallback | None = None,
     log_callback: LogCallback | None = None,
     cancel_event: threading.Event | None = None,
@@ -115,36 +124,59 @@ def run_voice_swap_pipeline(
     if not markers:
         raise ValueError("At least one voice marker is required for voice conversion.")
 
+    # Coalesce overlapping markers so overlapping manual/speaker spans are never converted twice
+    merged_ranges = merge_time_ranges([(m.start_s, m.end_s) for m in markers])
+    if len(merged_ranges) < len(markers):
+        _log(
+            f"Coalesced {len(markers)} overlapping/adjacent markers into "
+            f"{len(merged_ranges)} clean conversion span(s)."
+        )
+    effective_markers = [
+        VoiceMarker(start_s=s, end_s=e, label=f"Span {i + 1}")
+        for i, (s, e) in enumerate(merged_ranges)
+    ]
+
     engine = params.resolved_engine()
     active_key = _engine_model_key(engine)
-    separated_bg_path: Path | None = None
-    separated_voc_path: Path | None = None
+    separated_bg_path: Path | None = preseparated_background_path
+    separated_voc_path: Path | None = preseparated_vocals_path
     effective_source_path = source_audio_path
+    used_isolated_vocals = False
 
     # Optional pre-VC lead vocal isolation using BS-RoFormer 3-stem separation.
-    # Isolates pure lead vocals before conversion and caches backing vocals + music for final mix!
+    # Reuses cached stems from Auto Speakers if already available, avoiding redundant GPU passes.
     if params.isolate_vocals_before_vc:
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("Voice swap cancelled by user.")
-        _progress(1, "BS-RoFormer: Isolating lead vocals & caching background...")
-        _log("BS-RoFormer: Separating lead vocals from backing harmonies & music before VC...")
-        run_tag = uuid.uuid4().hex[:8]
-        vocals_out = config.tmp_dir / f"{source_audio_path.stem}_bsroformer_vocals_{run_tag}.wav"
-        bg_out = config.tmp_dir / f"{source_audio_path.stem}_bsroformer_bg_{run_tag}.wav"
-        voc_path, bg_path = separate_vocals_and_background(
-            source_audio_path,
-            output_vocals_path=vocals_out,
-            output_background_path=bg_out,
-            separator=SeparatorEngine.BS_ROFORMER,
-            config=config,
-            progress_callback=lambda v, d: _progress(1 + int(v * 0.14), d),
-            cancel_event=cancel_event,
-        )
-        if voc_path is not None and voc_path.exists():
-            effective_source_path = voc_path
-            separated_voc_path = voc_path
-            separated_bg_path = bg_path
-            _log("BS-RoFormer isolation complete (clean lead vocals ready; background cached).")
+        if preseparated_vocals_path is not None and preseparated_vocals_path.exists():
+            effective_source_path = preseparated_vocals_path
+            used_isolated_vocals = True
+            _log("Reusing pre-separated BS-RoFormer lead vocals from speaker detection.")
+        else:
+            # Free idle GPU models before BS-RoFormer so VRAM stays clean
+            model_manager.ensure_vram_headroom(min_free_gb=6.0)
+            _progress(1, "BS-RoFormer: Isolating lead vocals & caching background...")
+            _log("BS-RoFormer: Separating lead vocals from backing harmonies & music before VC...")
+            run_tag = uuid.uuid4().hex[:8]
+            vocals_out = (
+                config.tmp_dir / f"{source_audio_path.stem}_bsroformer_vocals_{run_tag}.wav"
+            )
+            bg_out = config.tmp_dir / f"{source_audio_path.stem}_bsroformer_bg_{run_tag}.wav"
+            voc_path, bg_path = separate_vocals_and_background(
+                source_audio_path,
+                output_vocals_path=vocals_out,
+                output_background_path=bg_out,
+                separator=SeparatorEngine.BS_ROFORMER,
+                config=config,
+                progress_callback=lambda v, d: _progress(1 + int(v * 0.14), d),
+                cancel_event=cancel_event,
+            )
+            if voc_path is not None and voc_path.exists():
+                effective_source_path = voc_path
+                separated_voc_path = voc_path
+                separated_bg_path = bg_path
+                used_isolated_vocals = True
+                _log("BS-RoFormer isolation complete (clean lead vocals ready; background cached).")
 
     _progress(16 if params.isolate_vocals_before_vc else 2, "Loading source audio...")
     base_audio, source_sr = load_audio(effective_source_path, mono=True)
@@ -194,10 +226,11 @@ def run_voice_swap_pipeline(
             if isinstance(cached_cv, ClearVoiceRunner):
                 cv_runner = cached_cv
 
-        total_markers = len(markers)
+        total_markers = len(effective_markers)
         replacements: list[tuple[float, float, np.ndarray]] = []
+        converted_ranges: list[tuple[float, float]] = []
 
-        for idx, marker in enumerate(markers):
+        for idx, marker in enumerate(effective_markers):
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("Voice swap cancelled by user.")
 
@@ -346,6 +379,11 @@ def run_voice_swap_pipeline(
             if params.match_source_loudness:
                 full_seg = match_rms_loudness(full_seg, seg_audio)
             replacements.append((marker.start_s, marker.end_s, full_seg))
+            converted_ranges.append((marker.start_s, marker.end_s))
+
+            # Periodically release fragmented CUDA cache blocks across large diarized marker sets
+            if (idx + 1) % 15 == 0 and torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
         _progress(90, "Stitching converted segments with crossfades...")
         stitched = stitch_segments_into_base(base_audio, source_sr, replacements, crossfade_ms=20.0)
@@ -364,6 +402,8 @@ def run_voice_swap_pipeline(
             envelope=envelope,
             separated_background_path=separated_bg_path,
             separated_vocals_path=separated_voc_path,
+            used_isolated_vocals=used_isolated_vocals,
+            converted_ranges=tuple(converted_ranges),
         )
     finally:
         # Keep models warm in VRAM across runs unless user enabled auto_unload_models

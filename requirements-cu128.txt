@@ -1,0 +1,41 @@
+# VideoVoiceSwap dependencies for Python 3.12 + CUDA 12.8 (older NVIDIA drivers)
+# Install with: uv pip install --index-strategy unsafe-best-match -r requirements-cu128.txt
+--extra-index-url https://download.pytorch.org/whl/cu128
+
+torch>=2.7.0,<2.10
+torchaudio>=2.7.0,<2.10
+torchvision>=0.22.0,<0.25
+
+numpy>=1.26.4,<3.0
+scipy>=1.15.0
+librosa>=0.11.0
+soundfile>=0.13.0
+resampy>=0.4.3
+julius>=0.2.7
+
+huggingface-hub>=0.31.0
+transformers>=4.51.0
+safetensors>=0.5.0
+munch>=4.0.0
+einops>=0.8.0
+rotary-embedding-torch>=0.8.6
+PyYAML>=6.0.2
+python-dotenv>=1.0.1
+
+PySide6>=6.9.0
+pyannote.audio>=3.3.2
+pyroomacoustics>=0.8.3
+pedalboard>=0.9.16
+blind_rt60>=0.1.1
+demucs>=4.0.1
+scenedetect>=0.6.5
+opencv-python>=4.10.0
+ffmpeg-python>=0.2.0
+yamlargparse>=1.31.1
+gdown>=5.2.0
+tqdm>=4.67.0
+torchinfo>=1.8.0
+onnx>=1.17.0
+onnxscript>=0.2.0
+onnxruntime-gpu>=1.21.0
+ninja>=1.11.1

@@ -92,8 +92,11 @@ class HardwareCapabilities:
 def detect_hardware_capabilities() -> HardwareCapabilities:
     """Inspect active GPU, CUDA runtime, and optional accelerator packages."""
     cuda_ok = torch.cuda.is_available()
-    gpu_name = "CPU Only"
-    cuda_ver = "N/A"
+    mps_ok = bool(
+        not cuda_ok and hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
+    )
+    gpu_name = "Apple Silicon (MPS)" if mps_ok else "CPU Only"
+    cuda_ver = "MPS" if mps_ok else "N/A"
     cc: tuple[int, int] | None = None
     bf16 = False
     flash_sdp = False

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -160,7 +161,7 @@ class MainWindow(QMainWindow):
         self.model_manager = ModelManager(self.config)
         self.settings = QSettings("VideoVoiceSwap", "VideoVoiceSwap")
 
-        self.setWindowTitle("VideoVoiceSwap Studio v0.4")
+        self.setWindowTitle("VideoVoiceSwap Studio v0.5")
         self.setMinimumSize(900, 560)
         self._apply_initial_geometry()
         self.setStyleSheet(DARK_STUDIO_QSS)
@@ -175,6 +176,9 @@ class MainWindow(QMainWindow):
         self.swapped_audio_path: Path | None = None
         self.separated_background_path: Path | None = None
         self.separated_vocals_path: Path | None = None
+        self._converted_voice_ranges: tuple[tuple[float, float], ...] = ()
+        self._swap_used_isolated_vocals: bool = False
+        self._auto_rir_after_swap_active: bool = False
         self.acoustic_profile: AcousticProfile | None = None
         self.final_preview_audio_path: Path | None = None
         self.last_exported_video_path: Path | None = None
@@ -240,6 +244,11 @@ class MainWindow(QMainWindow):
         load_act.setShortcut(QKeySequence.StandardKey.Open)
         load_act.triggered.connect(self.load_project)
         file_menu.addAction(load_act)
+
+        self._save_swapped_act = QAction("Save Swapped Audio (.wav)...", self)
+        self._save_swapped_act.setEnabled(False)
+        self._save_swapped_act.triggered.connect(self.save_swapped_audio_copy)
+        file_menu.addAction(self._save_swapped_act)
 
         file_menu.addSeparator()
         quit_act = QAction("Exit", self)
@@ -540,6 +549,9 @@ class MainWindow(QMainWindow):
             and self.target_voice_path is not None
             and self.output_dir_path is not None
         )
+        self._save_swapped_act.setEnabled(
+            self.swapped_audio_path is not None and self.swapped_audio_path.exists()
+        )
         self.setup_panel.auto_process_btn.setEnabled(
             has_files and (self._worker is None or not self._worker.isRunning())
         )
@@ -687,6 +699,8 @@ class MainWindow(QMainWindow):
 
     def _on_worker_failed(self, worker: TaskWorker, err: str) -> None:
         self._retire_worker(worker)
+        was_auto_rir = self._auto_rir_after_swap_active
+        self._auto_rir_after_swap_active = False
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setFormat("Failed")
@@ -694,10 +708,23 @@ class MainWindow(QMainWindow):
         self.log_status(f"Task failed: {err}", True)
         if not self.log_box.isVisible():
             self.toggle_log_btn.setChecked(True)
-        QMessageBox.critical(self, "Processing Error", err)
+        display_err = err
+        if (
+            was_auto_rir
+            and self.swapped_audio_path is not None
+            and self.swapped_audio_path.exists()
+        ):
+            display_err = (
+                f"{err}\n\n"
+                "Note: Your Step 1 voice swap succeeded and is still loaded — you can retry "
+                "Step 2 Room Acoustics, proceed directly to Step 3 Export, or save the swapped "
+                "WAV via File → Save Swapped Audio (.wav)..."
+            )
+        QMessageBox.critical(self, "Processing Error", display_err)
 
     def _on_worker_cancelled(self, worker: TaskWorker) -> None:
         self._retire_worker(worker)
+        self._auto_rir_after_swap_active = False
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setFormat("Cancelled")
@@ -774,6 +801,9 @@ class MainWindow(QMainWindow):
         self.swapped_audio_path = None
         self.separated_background_path = None
         self.separated_vocals_path = None
+        self._converted_voice_ranges = ()
+        self._swap_used_isolated_vocals = False
+        self._auto_rir_after_swap_active = False
         self.acoustic_profile = None
         self.final_preview_audio_path = None
         self.last_exported_video_path = None
@@ -910,14 +940,20 @@ class MainWindow(QMainWindow):
             auto_clean_target=self.setup_panel.auto_clean_target_cb.isChecked(),
             auto_detect_scenes=self.config.automation.auto_detect_scenes_in_auto_pipeline,
             auto_match_acoustics=auto_acoustics,
+            preseparated_vocals_path=self.separated_vocals_path,
+            preseparated_background_path=self.separated_background_path,
             on_success=self._on_auto_pipeline_done,
         )
 
     def _on_auto_pipeline_done(self, res: AutoPipelineResult) -> None:
         self.target_voice_path = res.cleaned_target_path
         self.swapped_audio_path = res.swap_result.swapped_audio_path
-        self.separated_background_path = res.swap_result.separated_background_path
-        self.separated_vocals_path = res.swap_result.separated_vocals_path
+        if res.swap_result.separated_background_path is not None:
+            self.separated_background_path = res.swap_result.separated_background_path
+        if res.swap_result.separated_vocals_path is not None:
+            self.separated_vocals_path = res.swap_result.separated_vocals_path
+        self._converted_voice_ranges = res.swap_result.converted_ranges
+        self._swap_used_isolated_vocals = res.swap_result.used_isolated_vocals
         self.acoustic_profile = res.acoustic_profile
         self.rir_tab.waveform.load_envelope(res.swap_result.envelope)
         self.rir_tab.set_acoustic_profile(self.acoustic_profile)
@@ -1028,6 +1064,7 @@ class MainWindow(QMainWindow):
             preseparated_vocals_path=self.separated_vocals_path,
             preseparated_background_path=self.separated_background_path,
             rttm_output_path=self.config.tmp_dir / "diarization.rttm",
+            model_manager=self.model_manager,
             on_success=self._on_diarization_done,
         )
 
@@ -1073,8 +1110,15 @@ class MainWindow(QMainWindow):
         valid_ids = [sid for sid in speaker_ids if sid in self.diarization_results]
         if not valid_ids:
             return
-        if len(self.voice_markers) == 1 and self.voice_markers[0].label == "Full Audio (Auto)":
-            self.voice_markers.clear()
+        # Clear any automatic/full-audio marker and replace previously applied speaker markers
+        # cleanly (while preserving user-drawn manual markers).
+        kept = [
+            m
+            for m in self.voice_markers
+            if m.label not in ("Full Audio (Auto)", "Full Audio")
+            and not m.label.startswith("Speaker:")
+            and not m.label.startswith("Speakers:")
+        ]
         merged_turns = merge_multiple_speaker_turns(
             [self.diarization_results[sid] for sid in valid_ids]
         )
@@ -1083,10 +1127,45 @@ class MainWindow(QMainWindow):
             if len(valid_ids) == 1
             else f"Speakers: {'+'.join(valid_ids)}"
         )
+        existing_keys = {(round(m.start_s, 2), round(m.end_s, 2)) for m in kept}
         for start_s, end_s in merged_turns:
-            self._add_voice_marker(VoiceMarker(start_s=start_s, end_s=end_s, label=label))
+            key = (round(start_s, 2), round(end_s, 2))
+            if key not in existing_keys:
+                kept.append(VoiceMarker(start_s=start_s, end_s=end_s, label=label))
+                existing_keys.add(key)
+
+        # Sort & refresh UI ONCE (O(N log N) instead of O(N^2) per-turn widget rebuilds!)
+        kept.sort(key=lambda m: m.start_s)
+        self.voice_markers = kept
+        self.swap_tab.refresh_markers(self.voice_markers)
         self.swap_tab.sub_tabs.setCurrentIndex(0)
         self.log_status(f"Applied {len(merged_turns)} marker(s) for {', '.join(valid_ids)}.")
+
+    def _partial_mask_ranges(self) -> tuple[tuple[float, float], ...] | None:
+        """Return converted voice ranges for partial-mix masking (None when full vocal stem)."""
+        if self._swap_used_isolated_vocals or not self._converted_voice_ranges:
+            return None
+        return self._converted_voice_ranges
+
+    def save_swapped_audio_copy(self) -> None:
+        if not self.swapped_audio_path or not self.swapped_audio_path.exists():
+            QMessageBox.information(self, "No Swapped Audio", "Run Step 1 Voice Swap first.")
+            return
+        default_dir = str(self.output_dir_path) if self.output_dir_path else str(Path.cwd())
+        stem = self.input_video_path.stem if self.input_video_path else "swapped_voice"
+        dest_str, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Swapped Audio",
+            str(Path(default_dir) / f"{stem}_swapped.wav"),
+            "WAV Audio (*.wav)",
+        )
+        if not dest_str:
+            return
+        dest = Path(dest_str)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self.swapped_audio_path, dest)
+        self.output_path_edit.setText(str(dest))
+        self.log_status(f"Saved swapped audio WAV: {dest}")
 
     def run_voice_swap(self) -> None:
         if not self.source_audio_path:
@@ -1116,6 +1195,8 @@ class MainWindow(QMainWindow):
             target_voice_path=self.target_voice_path,
             markers=list(self.voice_markers),
             params=vc_params,
+            preseparated_vocals_path=self.separated_vocals_path,
+            preseparated_background_path=self.separated_background_path,
             on_success=self._on_voice_swap_done,
         )
 
@@ -1130,6 +1211,8 @@ class MainWindow(QMainWindow):
             self.separated_background_path = result.separated_background_path
         if result.separated_vocals_path is not None:
             self.separated_vocals_path = result.separated_vocals_path
+        self._converted_voice_ranges = result.converted_ranges
+        self._swap_used_isolated_vocals = result.used_isolated_vocals
         self.acoustic_profile = None
         self.final_preview_audio_path = None
         self.last_exported_video_path = None
@@ -1172,6 +1255,7 @@ class MainWindow(QMainWindow):
             and self.rir_tab.current_acoustics_mode() == AcousticsMode.AUTO_ADAPTIVE
         ):
             self.log_status("Auto-matching room acoustics in Step 2 (Fast Adaptive RT60 + DRR)...")
+            self._auto_rir_after_swap_active = True
             self.run_auto_rir()
 
     # --- Step 2: RT60, Scene Detection, Speech2RIR & Manual RIR ---
@@ -1335,6 +1419,7 @@ class MainWindow(QMainWindow):
         )
 
     def _on_auto_rir_done(self, result: AutoRirResult) -> None:
+        self._auto_rir_after_swap_active = False
         if result.scene_cuts_s:
             self.scene_cuts_s = list(result.scene_cuts_s)
             self._update_rir_controls_enabled()
@@ -1450,6 +1535,7 @@ class MainWindow(QMainWindow):
             scene_detect_params=self.rir_tab.get_scene_detect_params(),
             acoustic_tracking=tracking,
             preseparated_vocals_path=self.separated_vocals_path,
+            converted_voice_ranges=self._partial_mask_ranges(),
             on_success=self._on_step2_preview_bundle_done,
         )
 
@@ -1538,6 +1624,8 @@ class MainWindow(QMainWindow):
             preseparated_background_path=self.separated_background_path,
             smooth_morphing=tracking.smooth_morphing,
             morph_crossfade_ms=tracking.morph_crossfade_ms,
+            converted_voice_ranges=self._partial_mask_ranges(),
+            model_manager=self.model_manager,
             on_success=self._on_final_export_done,
         )
 
