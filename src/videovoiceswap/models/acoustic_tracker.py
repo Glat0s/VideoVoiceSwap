@@ -13,9 +13,12 @@ from videovoiceswap.audio.io import resample_audio
 from videovoiceswap.domain.params import AcousticTrackingParams
 from videovoiceswap.models.manager import ProgressCallback
 from videovoiceswap.models.rt60 import (
+    _histogram_mode_estimate,
     drr_to_wet_mix,
     estimate_speech_drr_proxy,
-    fast_blind_rt60_frames,
+    estimate_stereo_cdr_and_spatial,
+    fast_blind_rt60_subband_frames,
+    fuse_drr_and_stereo_cdr,
 )
 from videovoiceswap.models.speech2rir import (
     EstimatedRirResult,
@@ -86,6 +89,9 @@ class AcousticSegmentPlan:
     median_rt60: float | None
     median_drr_db: float | None
     recommended_wet_mix: float
+    subband_rt60: tuple[float | None, float | None, float | None] = (None, None, None)
+    stereo_width: float = 0.70
+    stereo_pan: float = 0.0
 
 
 def median_smooth_curve(
@@ -323,9 +329,9 @@ def analyze_acoustic_trajectory(
     Fallback path (continuous non-syllabic tones / synthetic mocks with < 2 decay windows):
       Scans active windows directly with batched GPU Speech2RIR + medoid RIR selection.
     """
-    mono = np.asarray(audio, dtype=np.float32)
-    if mono.ndim > 1:
-        mono = np.mean(mono, axis=1, dtype=np.float32)
+    raw_arr = np.asarray(audio, dtype=np.float32)
+    stereo_raw = raw_arr if raw_arr.ndim == 2 and raw_arr.shape[1] >= 2 else None
+    mono = np.mean(raw_arr, axis=1, dtype=np.float32) if raw_arr.ndim > 1 else raw_arr
 
     total_samples = mono.shape[0]
     duration_s = total_samples / float(sr) if sr > 0 else 0.0
@@ -388,13 +394,15 @@ def analyze_acoustic_trajectory(
     if cancel_event is not None and cancel_event.is_set():
         raise InterruptedError("Acoustic tracking cancelled by user.")
 
-    # --- Stage 1: Fast vectorized PyTorch MLE RT60(t) + 40 ms Offset-Drop DRR(t) ---
+    # --- Stage 1: Vectorized EUSIPCO 2018 Subband MVU RT60(t) + Subband DRR(t) + Stereo CDR ---
     if progress_callback:
-        progress_callback(8, "Scanning RT60(t) & distance (DRR) trajectory...")
+        progress_callback(8, "Scanning subband RT60(t), DRR & stereo acoustics...")
 
-    fs_mle = 8000
-    audio_8k = resample_audio(mono, sr, fs_mle) if sr != fs_mle else mono
-    tf, rtf, rmsf = fast_blind_rt60_frames(audio_8k, fs=fs_mle)
+    fs_mle = 16000
+    audio_16k = resample_audio(mono, sr, fs_mle) if sr != fs_mle else mono
+    tf, rtf, rmsf, sb_centers, sb_rt60, _sb_energy = fast_blind_rt60_subband_frames(
+        audio_16k, fs=fs_mle, hop_s=0.05, denoise=True
+    )
 
     mle_win_s = 2.5
     starts_s = _build_window_starts(duration_s, mle_win_s, params.window_hop_s, max_windows)
@@ -418,11 +426,20 @@ def analyze_acoustic_trajectory(
         rt_sl = rtf[mask]
         rt_valid = rt_sl[np.isfinite(rt_sl) & (r_sl >= floor * 0.5)]
         if rt_valid.size >= 3:
-            raw_rt60[i] = float(np.percentile(rt_valid, 25))
+            est_r = _histogram_mode_estimate(rt_valid)
+            if est_r is not None:
+                raw_rt60[i] = est_r
 
-        s_idx8 = max(0, int(round(s_sec * fs_mle)))
-        e_idx8 = min(audio_8k.size, int(round((s_sec + mle_win_s) * fs_mle)))
-        drr_val = estimate_speech_drr_proxy(audio_8k[s_idx8:e_idx8], fs=fs_mle)
+        s_idx16 = max(0, int(round(s_sec * fs_mle)))
+        e_idx16 = min(audio_16k.size, int(round((s_sec + mle_win_s) * fs_mle)))
+        sub_drr = estimate_speech_drr_proxy(audio_16k[s_idx16:e_idx16], fs=fs_mle)
+        st_cue = None
+        if stereo_raw is not None:
+            s_st = max(0, int(round(s_sec * sr)))
+            e_st = min(stereo_raw.shape[0], int(round((s_sec + mle_win_s) * sr)))
+            if e_st > s_st + 512:
+                st_cue = estimate_stereo_cdr_and_spatial(stereo_raw[s_st:e_st], sr)
+        drr_val = fuse_drr_and_stereo_cdr(sub_drr, st_cue)
         if drr_val is not None:
             raw_drr[i] = drr_val
 
@@ -532,12 +549,59 @@ def analyze_acoustic_trajectory(
                         np.clip(effective_rt60 / max(med_rt60, 0.15), 0.35, 1.0)
                     )
 
+            # Measure segment-level 3-band (Low / Mid / High) RT60 from EUSIPCO 2018 subbands
+            seg_frame_mask = (tf >= seg_start) & (tf <= seg_end) & (rmsf >= floor * 0.5)
+            seg_band_ests: dict[float, float] = {}
+            if np.any(seg_frame_mask) and sb_centers:
+                for b_idx, fc in enumerate(sb_centers):
+                    b_vals = sb_rt60[b_idx, seg_frame_mask]
+                    b_valid = b_vals[np.isfinite(b_vals)]
+                    if b_valid.size >= 3:
+                        est_b = _histogram_mode_estimate(b_valid)
+                        if est_b is not None:
+                            seg_band_ests[fc] = est_b
+
+            def _grp(lo_hz: float, hi_hz: float) -> float | None:
+                vals = [v for fc, v in seg_band_ests.items() if lo_hz <= fc <= hi_hz]
+                return float(np.median(vals)) if vals else None
+
+            raw_subband_triplet = (
+                _grp(350.0, 850.0),
+                _grp(950.0, 2100.0),
+                _grp(2400.0, 4200.0),
+            )
+
+            # Scale subband RT60s proportionally if residual-reverb compensation reduced target RT60
+            sb_scale = (
+                float(effective_rt60 / max(med_rt60, 0.05))
+                if (effective_rt60 is not None and med_rt60 is not None and med_rt60 > 0.05)
+                else 1.0
+            )
+            eff_subband_triplet = (
+                raw_subband_triplet[0] * sb_scale if raw_subband_triplet[0] is not None else None,
+                raw_subband_triplet[1] * sb_scale if raw_subband_triplet[1] is not None else None,
+                raw_subband_triplet[2] * sb_scale if raw_subband_triplet[2] is not None else None,
+            )
+
+            # Measure stereo spatial width & speaker pan balance for this segment
+            seg_stereo_width = 0.70
+            seg_stereo_pan = 0.0
+            if stereo_raw is not None:
+                st_s = max(0, int(round(seg_start * sr)))
+                st_e = min(stereo_raw.shape[0], int(round(seg_end * sr)))
+                if st_e > st_s + 512:
+                    seg_st = estimate_stereo_cdr_and_spatial(stereo_raw[st_s:st_e], sr)
+                    if seg_st.is_true_stereo:
+                        seg_stereo_width = seg_st.stereo_width
+                        seg_stereo_pan = seg_st.pan_balance
+
             rir_wf = (
                 calibrate_rir_to_target_rt60(
                     s2r_res.rir_waveform,
                     s2r_res.sample_rate,
                     effective_rt60,
                     target_drr_db=med_drr,
+                    subband_rt60=eff_subband_triplet,
                 )
                 if effective_rt60 is not None
                 else s2r_res.rir_waveform
@@ -557,6 +621,9 @@ def analyze_acoustic_trajectory(
                     median_rt60=med_rt60,
                     median_drr_db=med_drr,
                     recommended_wet_mix=wet,
+                    subband_rt60=eff_subband_triplet,
+                    stereo_width=seg_stereo_width,
+                    stereo_pan=seg_stereo_pan,
                 )
             )
 

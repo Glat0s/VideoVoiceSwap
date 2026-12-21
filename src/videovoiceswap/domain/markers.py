@@ -82,6 +82,8 @@ class SegmentEffects:
     low_shelf_db: float = 0.0
     high_shelf_db: float = 0.0
     rir_wet_mix: float = 0.22  # 0.0 (dry) .. 1.0 (wet aux send); 22% matches a natural room
+    stereo_width: float = 0.70  # 0.0 (mono reverb) .. 1.0 (wide decorrelated stereo room)
+    stereo_pan: float = 0.0  # -1.0 (left) .. 0.0 (center) .. +1.0 (right)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -100,6 +102,8 @@ class SegmentEffects:
             low_shelf_db=float(data.get("low_shelf_db", 0.0)),
             high_shelf_db=float(data.get("high_shelf_db", 0.0)),
             rir_wet_mix=float(data.get("rir_wet_mix", 0.22)),
+            stereo_width=float(data.get("stereo_width", 0.70)),
+            stereo_pan=float(data.get("stereo_pan", 0.0)),
         )
 
 

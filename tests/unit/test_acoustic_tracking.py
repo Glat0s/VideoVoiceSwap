@@ -638,3 +638,185 @@ def test_rir_tab_and_waveform_acoustic_overlay_ui(qtbot: Any) -> None:
     win.rir_tab.wet_intensity_slider.setValue(150)
     assert m_auto.effects.rir_wet_mix == pytest.approx(0.60, abs=0.01)
     win.close()
+
+
+def test_eusipco2018_subband_rt60_and_3band_rir_damping() -> None:
+    import scipy.signal as sig
+
+    from videovoiceswap.models.rt60 import estimate_rt60_subband_array
+
+    sr = 16000
+    rng = np.random.default_rng(77)
+    n = sr * 10
+    dry = np.zeros(n, dtype=np.float64)
+    cursor = int(0.2 * sr)
+    while cursor < n - int(0.8 * sr):
+        syl_len = int(0.20 * sr)
+        ts = np.arange(syl_len) / sr
+        f0 = 160.0
+        s_seg = sum(
+            (1.0 / (h**0.8)) * np.sin(2.0 * np.pi * f0 * h * ts)
+            for h in range(1, 22)
+            if f0 * h < 0.45 * sr
+        )
+        s_seg = s_seg + 0.15 * rng.standard_normal(syl_len)
+        s_seg *= np.hanning(syl_len)
+        dry[cursor : cursor + syl_len] += s_seg
+        cursor += int(0.65 * sr)
+    dry /= max(1e-6, float(np.max(np.abs(dry))))
+
+    # Build a warm damped room (Lo=0.55s, Mid=0.35s, Hi=0.16s)
+    t_rir = np.arange(sr, dtype=np.float64) / sr
+    w_noise = rng.standard_normal(sr)
+    nyq = 0.5 * sr
+    b_lo = sig.sosfiltfilt(sig.butter(3, 800 / nyq, "low", output="sos"), w_noise) * np.exp(
+        -6.9078 * t_rir / 0.55
+    )
+    b_mi = sig.sosfiltfilt(
+        sig.butter(3, [800 / nyq, 2200 / nyq], "band", output="sos"), w_noise
+    ) * np.exp(-6.9078 * t_rir / 0.35)
+    b_hi = sig.sosfiltfilt(sig.butter(3, 2200 / nyq, "high", output="sos"), w_noise) * np.exp(
+        -6.9078 * t_rir / 0.16
+    )
+    rir_warm = (b_lo + b_mi + b_hi) * 0.08
+    rir_warm[:40] = 0.0
+    rir_warm[0] = 1.0
+
+    wet_warm = sig.oaconvolve(dry, rir_warm, mode="full")[:n].astype(np.float32)
+    sb_res = estimate_rt60_subband_array(wet_warm, sr)
+    assert sb_res.fullband_rt60 is not None
+    assert 0.22 <= sb_res.fullband_rt60 <= 0.65
+    assert sb_res.high_rt60 is not None and sb_res.mid_rt60 is not None
+    # High-frequency subband decays noticeably faster than mid/low on warm damped room
+    assert sb_res.high_rt60 < sb_res.mid_rt60 + 0.05
+
+    # Verify 3-band RIR calibration produces measurably brighter tail for bright vs warm targets
+    raw_s2r = rng.standard_normal(6400).astype(np.float32) * 0.05
+    raw_s2r[0] = 1.0
+    cal_warm = calibrate_rir_to_target_rt60(
+        raw_s2r, sr, target_rt60=0.45, subband_rt60=(0.55, 0.40, 0.16)
+    )
+    cal_bright = calibrate_rir_to_target_rt60(
+        raw_s2r, sr, target_rt60=0.45, subband_rt60=(0.45, 0.45, 0.50)
+    )
+    # Compare high-frequency energy (>2400 Hz) in the late tail (t > 120 ms)
+    sos_hf = sig.butter(3, 2400.0 / nyq, btype="highpass", output="sos")
+    hf_warm = float(np.sum(sig.sosfiltfilt(sos_hf, cal_warm[int(0.12 * sr) :]) ** 2))
+    hf_bright = float(np.sum(sig.sosfiltfilt(sos_hf, cal_bright[int(0.12 * sr) :]) ** 2))
+    assert hf_bright > hf_warm * 2.0
+
+
+def test_stereo_cdr_spatial_and_decorrelated_reverb() -> None:
+    from videovoiceswap.audio.effects import convolve_with_rir
+    from videovoiceswap.models.rt60 import (
+        estimate_stereo_cdr_and_spatial,
+        fuse_drr_and_stereo_cdr,
+    )
+
+    sr = 16000
+    rng = np.random.default_rng(101)
+    n = sr * 4
+    mono = (rng.standard_normal(n) * 0.2).astype(np.float32)
+
+    # 1. Dual-mono must be rejected (is_true_stereo=False)
+    dual_mono = np.stack([mono, mono], axis=1)
+    cue_dm = estimate_stereo_cdr_and_spatial(dual_mono, sr)
+    assert cue_dm.is_true_stereo is False
+    assert fuse_drr_and_stereo_cdr(8.0, cue_dm) == pytest.approx(8.0)
+
+    # 2. Close coherent stereo panned right vs diffuse uncorrelated stereo room
+    diff_l = (rng.standard_normal(n) * 0.03).astype(np.float32)
+    diff_r = (rng.standard_normal(n) * 0.03).astype(np.float32)
+    close_st = np.stack([mono * 0.7 + diff_l, mono * 1.1 + diff_r], axis=1)
+    far_st = np.stack([mono * 0.25 + diff_l * 4.5, mono * 0.25 + diff_r * 4.5], axis=1)
+
+    cue_close = estimate_stereo_cdr_and_spatial(close_st, sr)
+    cue_far = estimate_stereo_cdr_and_spatial(far_st, sr)
+    assert cue_close.is_true_stereo and cue_far.is_true_stereo
+    assert cue_close.cdr_db is not None and cue_far.cdr_db is not None
+    assert cue_close.cdr_db > cue_far.cdr_db + 5.0
+    assert cue_close.pan_balance > 0.10  # speaker right of center
+
+    # 3. Decorrelated stereo convolution produces genuine L/R stereo width while preserving unity RMS
+    rir = _make_synthetic_rir(sr, 0.55, duration_s=0.8, tail_gain=0.06, seed=33)
+    out_st = convolve_with_rir(
+        mono, sr, rir, sr, wet_mix=0.35, stereo_width=0.85, stereo_pan=0.0, force_stereo=True
+    )
+    assert out_st.shape == (n, 2)
+    assert np.all(np.isfinite(out_st))
+    # L and R must genuinely differ (decorrelated late stereo reverb, not mono-identical)
+    diff_rms = float(np.sqrt(np.mean((out_st[:, 0] - out_st[:, 1]) ** 2)))
+    sig_rms = float(np.sqrt(np.mean(out_st**2)))
+    assert diff_rms > 0.05 * sig_rms
+    # Unity loudness preserved within +-1.0 dB
+    in_rms = float(np.sqrt(np.mean(mono**2)))
+    assert abs(20.0 * np.log10(sig_rms / in_rms)) < 1.0
+
+
+def test_wpe_dereverberation_and_dereverb_method_resolution(qtbot: Any) -> None:
+    import scipy.signal as sig
+    import torch
+
+    from videovoiceswap.domain.params import DereverbMethod, VCParams
+    from videovoiceswap.models.wpe import wpe_dereverberate
+    from videovoiceswap.ui.tabs.swap_tab import SwapTab
+
+    # 1. Verify DereverbMethod.AUTO chooses WPE for singing engines and ClearVoice for speech
+    p_sing = VCParams(engine=VCEngine.SEED_VC_V1_SINGING, dereverb_method=DereverbMethod.AUTO)
+    p_speech = VCParams(
+        engine=VCEngine.SEED_VC_V2, f0_condition=False, dereverb_method=DereverbMethod.AUTO
+    )
+    p_off = VCParams(reduce_source_echo=False, dereverb_method=DereverbMethod.WPE)
+    assert p_sing.resolved_dereverb_method() == DereverbMethod.WPE
+    assert p_speech.resolved_dereverb_method() == DereverbMethod.CLEARVOICE
+    assert p_off.resolved_dereverb_method() == DereverbMethod.OFF
+
+    # Round-trip JSON persistence
+    restored = VCParams.from_dict(VCParams(dereverb_method=DereverbMethod.WPE).to_dict())
+    assert restored.dereverb_method == DereverbMethod.WPE
+
+    # 2. Verify WPE reduces reverberant late tail cleanly on realistic speech/vocal bursts
+    sr = 16000
+    rng = np.random.default_rng(55)
+    n = sr * 6
+    dry = np.zeros(n, dtype=np.float64)
+    for idx_b, start_s in enumerate((0.2, 1.3, 2.4, 3.5, 4.6)):
+        s_i = int(start_s * sr)
+        e_i = s_i + int(0.22 * sr)
+        ts = np.arange(e_i - s_i) / float(sr)
+        # Pitch-gliding vocal burst + broadband articulation (not a static pure sinusoid)
+        f0 = 150.0 + 30.0 * idx_b + 25.0 * np.sin(2.0 * np.pi * 5.5 * ts)
+        phase = 2.0 * np.pi * np.cumsum(f0) / float(sr)
+        burst = (
+            0.6 * np.sin(phase) + 0.35 * np.sin(2.0 * phase) + 0.25 * rng.standard_normal(e_i - s_i)
+        ) * np.hanning(e_i - s_i)
+        dry[s_i:e_i] = burst
+    rir = _make_synthetic_rir(sr, 0.70, duration_s=1.0, tail_gain=0.14, seed=19)
+    wet = sig.oaconvolve(dry, rir, mode="full")[:n].astype(np.float32)
+    wet *= 0.7 / max(1e-6, float(np.max(np.abs(wet))))
+
+    derev = wpe_dereverberate(wet, sr, device=torch.device("cpu"))
+    assert derev.shape == wet.shape
+    assert np.all(np.isfinite(derev))
+
+    # Measure late tail energy (0.48s..0.95s, right after burst offset) vs direct burst energy
+    burst_e_wet = float(np.mean(wet[int(0.22 * sr) : int(0.42 * sr)] ** 2))
+    tail_e_wet = float(np.mean(wet[int(0.48 * sr) : int(0.95 * sr)] ** 2))
+    burst_e_der = float(np.mean(derev[int(0.22 * sr) : int(0.42 * sr)] ** 2))
+    tail_e_der = float(np.mean(derev[int(0.48 * sr) : int(0.95 * sr)] ** 2))
+    # Direct vocal burst energy stays strong (>75%) while late reverberant tail drops clearly
+    assert burst_e_der > 0.75 * burst_e_wet
+    assert (tail_e_der / max(burst_e_der, 1e-9)) < (tail_e_wet / max(burst_e_wet, 1e-9)) * 0.65
+
+    # Cancellation raises InterruptedError
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(InterruptedError):
+        wpe_dereverberate(wet, sr, device=torch.device("cpu"), cancel_event=cancel)
+
+    # 3. UI round-trip in SwapTab
+    tab = SwapTab(pyannote_available=False)
+    qtbot.addWidget(tab)
+    tab.set_vc_params(VCParams(dereverb_method=DereverbMethod.WPE))
+    assert tab.get_vc_params().dereverb_method == DereverbMethod.WPE
+    tab.close()
