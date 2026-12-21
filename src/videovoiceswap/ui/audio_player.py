@@ -104,13 +104,9 @@ class AudioPlayerController(QObject):
         self._pending_seek_ms = None
 
     def _on_media_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
-        if (
-            self._pending_seek_ms is not None
-            and status
-            in (
-                QMediaPlayer.MediaStatus.LoadedMedia,
-                QMediaPlayer.MediaStatus.BufferedMedia,
-            )
+        if self._pending_seek_ms is not None and status in (
+            QMediaPlayer.MediaStatus.LoadedMedia,
+            QMediaPlayer.MediaStatus.BufferedMedia,
         ):
             target_ms = self._pending_seek_ms
             self._pending_seek_ms = None

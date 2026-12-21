@@ -41,7 +41,9 @@ from videovoiceswap.ui.main_window import MainWindow
 from videovoiceswap.ui.tabs.rir_tab import RirTab
 
 
-def _make_reverberant_speech_like(duration_s: float, sr: int = 16000, rt60_s: float = 0.7) -> np.ndarray:
+def _make_reverberant_speech_like(
+    duration_s: float, sr: int = 16000, rt60_s: float = 0.7
+) -> np.ndarray:
     """Create broadband speech-like bursts convolved with an exponential room decay."""
     rng = np.random.default_rng(42)
     n = int(round(duration_s * sr))
@@ -136,7 +138,9 @@ def test_partial_marker_masking_leaves_unswapped_audio_pristine(
     assert np.allclose(masked[: int(1.4 * sr)], orig[: int(1.4 * sr)], atol=1e-6)
     assert np.allclose(masked[int(3.1 * sr) :], orig[int(3.1 * sr) :], atol=1e-6)
     # Interior of swapped marker [1.6..2.9s] matches processed audio
-    assert np.allclose(masked[int(1.6 * sr) : int(2.9 * sr)], proc[int(1.6 * sr) : int(2.9 * sr)], atol=1e-6)
+    assert np.allclose(
+        masked[int(1.6 * sr) : int(2.9 * sr)], proc[int(1.6 * sr) : int(2.9 * sr)], atol=1e-6
+    )
 
     # Preview pipeline respects converted_voice_ranges so untouched speakers get zero added reverb
     swp_path = save_audio(tmp_path / "swp.wav", orig, sr)
@@ -323,3 +327,113 @@ def test_vevo2_melspec_handles_tiny_inputs_without_reflect_pad_crash(
     assert out.ndim == 3
     assert out.shape[1] == 128
     assert torch.all(torch.isfinite(out))
+
+
+def test_waveform_edge_snap_to_zero_and_end_and_ruler_scrub(qtbot: Any) -> None:
+    from PySide6.QtGui import QColor
+
+    from videovoiceswap.ui.widgets.waveform import VisualMarker, WaveformWidget
+
+    wf = WaveformWidget()
+    qtbot.addWidget(wf)
+    sr = 8000
+    wf.load_envelope(compute_waveform_envelope(np.zeros(sr * 20, dtype=np.float32), sr))
+    wf.resize(400, 100)
+    # Park playback cursor right at 0.0s AND have a full-audio marker present (worst-case for 0.0s drag)
+    wf.set_playback_cursor(0.0)
+    wf.set_visual_markers(
+        [
+            VisualMarker(
+                start_s=0.0, end_s=20.0, color=QColor(59, 130, 246, 60), label="Full Audio (Auto)"
+            )
+        ]
+    )
+
+    finalized: list[tuple[float, float]] = []
+    wf.selectionFinalized.connect(lambda a, b: finalized.append((a, b)))
+
+    def _mouse(evt_type: QMouseEvent.Type, x: float, y: float, held: bool) -> QMouseEvent:
+        pt = QPointF(x, y)
+        return QMouseEvent(
+            evt_type,
+            pt,
+            pt,
+            Qt.MouseButton.LeftButton
+            if evt_type != QMouseEvent.Type.MouseMove
+            else Qt.MouseButton.NoButton,
+            Qt.MouseButton.LeftButton if held else Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+
+    # 1. Hover near left edge snaps visual hover indicator straight to 0.0s
+    wf.mouseMoveEvent(_mouse(QMouseEvent.Type.MouseMove, 6.0, 55.0, held=False))
+    assert wf.hover_time_s == 0.0
+
+    # 2. Drag starting at x=8px (within 14px left-edge magnetic snap) -> x=120px (6.0s)
+    #    Must start at exact 0.0s and NOT get hijacked by the playback cursor parked at 0.0s!
+    wf.mousePressEvent(_mouse(QMouseEvent.Type.MouseButtonPress, 8.0, 55.0, held=True))
+    wf.mouseMoveEvent(_mouse(QMouseEvent.Type.MouseMove, 40.0, 55.0, held=True))
+    wf.mouseMoveEvent(_mouse(QMouseEvent.Type.MouseMove, 120.0, 55.0, held=True))
+    wf.mouseReleaseEvent(_mouse(QMouseEvent.Type.MouseButtonRelease, 120.0, 55.0, held=False))
+    s, e = wf.get_current_selection()
+    assert s == 0.0
+    assert e == pytest.approx(6.0, abs=0.05)
+    assert finalized[-1][0] == 0.0
+
+    # 3. Drag ending near right edge (x=394px on 400px widget) snaps cleanly to duration_sec (20.0s)
+    wf.mousePressEvent(_mouse(QMouseEvent.Type.MouseButtonPress, 200.0, 55.0, held=True))
+    wf.mouseMoveEvent(_mouse(QMouseEvent.Type.MouseMove, 394.0, 55.0, held=True))
+    wf.mouseReleaseEvent(_mouse(QMouseEvent.Type.MouseButtonRelease, 394.0, 55.0, held=False))
+    s2, e2 = wf.get_current_selection()
+    assert s2 == pytest.approx(10.0, abs=0.05)
+    assert e2 == 20.0
+
+    # 4. Dragging inside the top timecode ruler (y <= 24) scrubs the playback cursor without selecting
+    wf.clear_selection()
+    wf.mousePressEvent(_mouse(QMouseEvent.Type.MouseButtonPress, 20.0, 10.0, held=True))
+    wf.mouseMoveEvent(_mouse(QMouseEvent.Type.MouseMove, 100.0, 10.0, held=True))
+    wf.mouseReleaseEvent(_mouse(QMouseEvent.Type.MouseButtonRelease, 100.0, 10.0, held=False))
+    assert wf.playback_cursor_pos_sec == pytest.approx(5.0, abs=0.05)
+    assert wf.get_current_selection() == (None, None)
+
+
+def test_portable_installers_and_platform_requirements_integrity() -> None:
+    import videovoiceswap
+
+    root = AppConfig().app_root
+    assert videovoiceswap.__version__ == "0.5.0"
+
+    expected_files = [
+        root / ".gitattributes",
+        root / "scripts" / "Start_Portable.bat",
+        root / "scripts" / "start_portable_linux.sh",
+        root / "scripts" / "start_portable_mac.sh",
+        root / "Start.bat",
+        root / "start_linux.sh",
+        root / "start_mac.sh",
+        root / "requirements-cu132.txt",
+        root / "requirements-cu128.txt",
+        root / "requirements-cpu.txt",
+        root / "requirements-mac.txt",
+    ]
+    for path in expected_files:
+        assert path.is_file(), f"Missing expected portable/launcher file: {path}"
+
+    for sh_path in [
+        root / "scripts" / "start_portable_linux.sh",
+        root / "scripts" / "start_portable_mac.sh",
+        root / "start_linux.sh",
+        root / "start_mac.sh",
+    ]:
+        raw = sh_path.read_bytes()
+        assert b"\r" not in raw, f"Shell script {sh_path.name} must use LF line endings (no CR)"
+        assert raw.startswith(b"#!/usr/bin/env bash\n")
+
+    win_bat = (root / "scripts" / "Start_Portable.bat").read_text(encoding="utf-8")
+    linux_sh = (root / "scripts" / "start_portable_linux.sh").read_text(encoding="utf-8")
+    mac_sh = (root / "scripts" / "start_portable_mac.sh").read_text(encoding="utf-8")
+    for text in (win_bat, linux_sh, mac_sh):
+        assert "https://github.com/Glat0s/VideoVoiceSwap" in text
+    assert "--index-strategy unsafe-best-match" in win_bat
+    assert "--index-strategy unsafe-best-match" in linux_sh
+    assert "PYTORCH_ENABLE_MPS_FALLBACK=1" in mac_sh

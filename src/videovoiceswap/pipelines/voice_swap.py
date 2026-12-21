@@ -158,7 +158,9 @@ def run_voice_swap_pipeline(
             _progress(1, "BS-RoFormer: Isolating lead vocals & caching background...")
             _log("BS-RoFormer: Separating lead vocals from backing harmonies & music before VC...")
             run_tag = uuid.uuid4().hex[:8]
-            vocals_out = config.tmp_dir / f"{source_audio_path.stem}_bsroformer_vocals_{run_tag}.wav"
+            vocals_out = (
+                config.tmp_dir / f"{source_audio_path.stem}_bsroformer_vocals_{run_tag}.wav"
+            )
             bg_out = config.tmp_dir / f"{source_audio_path.stem}_bsroformer_bg_{run_tag}.wav"
             voc_path, bg_path = separate_vocals_and_background(
                 source_audio_path,

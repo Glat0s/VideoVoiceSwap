@@ -130,9 +130,7 @@ def is_partial_coverage(
     merged = merge_time_ranges(ranges)
     if not merged:
         return False
-    covered = sum(
-        max(0.0, min(duration_s, e) - max(0.0, min(duration_s, s))) for s, e in merged
-    )
+    covered = sum(max(0.0, min(duration_s, e) - max(0.0, min(duration_s, s))) for s, e in merged)
     return covered < max(0.0, duration_s - full_tolerance_s)
 
 

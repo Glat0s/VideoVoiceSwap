@@ -165,6 +165,9 @@ def wpe_dereverberate(
         return np.stack(channels, axis=1).astype(np.float32, copy=False)
 
     dev = device or get_best_device()
+    # Apple Silicon MPS does not support complex128 linear solves used by STFT WPE
+    if dev.type == "mps":
+        dev = torch.device("cpu")
     n = arr.shape[0]
     chunk_len = max(int(round(chunk_s * sr)), 4096)
     overlap_len = min(int(round(overlap_s * sr)), chunk_len // 4)

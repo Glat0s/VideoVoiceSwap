@@ -195,7 +195,8 @@ def run_one_click_auto_pipeline(
         global_s2r_rir_path=None,
         global_s2r_wet_mix_pct=22,
         demucs_params=demucs_params,
-        preseparated_background_path=swap_res.separated_background_path or preseparated_background_path,
+        preseparated_background_path=swap_res.separated_background_path
+        or preseparated_background_path,
         smooth_morphing=tracking.smooth_morphing,
         morph_crossfade_ms=tracking.morph_crossfade_ms,
         converted_voice_ranges=partial_ranges,

@@ -19,16 +19,29 @@ LogCallback = Callable[[str, bool], None]
 
 
 def get_best_device() -> torch.device:
-    """Return CUDA device if available, otherwise CPU."""
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    """Return CUDA device if available, Apple Silicon MPS on macOS, otherwise CPU."""
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    mps_backend = getattr(torch.backends, "mps", None)
+    if mps_backend is not None and mps_backend.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
 
 
 def clear_vram() -> None:
-    """Release cached CUDA memory and run Python garbage collection."""
+    """Release cached GPU memory (CUDA/MPS) and run Python garbage collection."""
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
+    else:
+        mps_mod = getattr(torch, "mps", None)
+        mps_backend = getattr(torch.backends, "mps", None)
+        if mps_mod is not None and mps_backend is not None and mps_backend.is_available():
+            if hasattr(mps_mod, "synchronize"):
+                mps_mod.synchronize()
+            if hasattr(mps_mod, "empty_cache"):
+                mps_mod.empty_cache()
 
 
 class ModelManager:

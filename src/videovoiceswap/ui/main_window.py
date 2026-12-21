@@ -161,7 +161,7 @@ class MainWindow(QMainWindow):
         self.model_manager = ModelManager(self.config)
         self.settings = QSettings("VideoVoiceSwap", "VideoVoiceSwap")
 
-        self.setWindowTitle("VideoVoiceSwap Studio v0.4")
+        self.setWindowTitle("VideoVoiceSwap Studio v0.5")
         self.setMinimumSize(900, 560)
         self._apply_initial_geometry()
         self.setStyleSheet(DARK_STUDIO_QSS)
@@ -709,7 +709,11 @@ class MainWindow(QMainWindow):
         if not self.log_box.isVisible():
             self.toggle_log_btn.setChecked(True)
         display_err = err
-        if was_auto_rir and self.swapped_audio_path is not None and self.swapped_audio_path.exists():
+        if (
+            was_auto_rir
+            and self.swapped_audio_path is not None
+            and self.swapped_audio_path.exists()
+        ):
             display_err = (
                 f"{err}\n\n"
                 "Note: Your Step 1 voice swap succeeded and is still loaded — you can retry "

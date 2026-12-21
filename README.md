@@ -41,13 +41,25 @@ All model weights download automatically from Hugging Face on first use.
 
 ## Requirements
 
-- **Python 3.12**
-- **NVIDIA GPU with CUDA 13.2** recommended (CPU fallback supported)
-- **FFmpeg** installed and available on `PATH`
+- **OS:** Windows 10/11 (x64), Linux (x64/ARM64), or macOS Apple Silicon (M1–M4)
+- **GPU:** NVIDIA GPU with CUDA 13.2 recommended (CUDA 12.8, Apple Silicon MPS, and CPU fallback also supported)
+- **Manual install only:** Python 3.12 and FFmpeg on `PATH` *(not needed for the Portable Installers — everything is bundled automatically)*
 
 ## Installation
 
-### Using `uv` (Recommended)
+### Portable One-Click Install (Recommended — Windows, Linux & macOS)
+
+No manual Python, Git, or FFmpeg setup required. Everything installs self-contained inside a single folder and automatically checks for updates on launch:
+
+| Platform | Download | How to Run |
+| :--- | :--- | :--- |
+| **Windows (x64)** | [**Start_Portable.bat**](https://github.com/Glat0s/VideoVoiceSwap/releases/latest/download/Start_Portable.bat) | Place in an empty folder and double-click `Start_Portable.bat` |
+| **Linux (x64 / ARM64)** | [**start_portable_linux.sh**](https://github.com/Glat0s/VideoVoiceSwap/releases/latest/download/start_portable_linux.sh) | Place in an empty folder, then run `chmod +x start_portable_linux.sh && ./start_portable_linux.sh` |
+| **macOS (Apple Silicon)** | [**start_portable_mac.sh**](https://github.com/Glat0s/VideoVoiceSwap/releases/latest/download/start_portable_mac.sh) | Place in an empty folder, then run `chmod +x start_portable_mac.sh && ./start_portable_mac.sh` |
+
+> **GPU Mode Selection (Windows & Linux Portable):** The portable installer automatically detects NVIDIA GPUs (`GPU_MODE=cu132`) or falls back to `cpu`, and saves your choice in `portable.cfg`. If your NVIDIA driver is older than CUDA 13.2, set `GPU_MODE=cu128` in `portable.cfg` (or launch with `Start_Portable.bat cu128`).
+
+### Manual Install with `uv`
 
 ```bash
 git clone https://github.com/Glat0s/VideoVoiceSwap.git
@@ -56,17 +68,17 @@ uv sync --extra dev
 uv run videovoiceswap
 ```
 
-### Using `pip` / Conda
+Or use the included launchers (`Start.bat`, `./start_linux.sh`, or `./start_mac.sh`) from the cloned repository folder.
+
+### Manual Install with `pip` / Conda
 
 ```bash
 conda create -n VideoVoiceSwap python=3.12 -y
 conda activate VideoVoiceSwap
-pip install -r requirements-cu132.txt
-pip install -e .
+pip install -r requirements-cu132.txt   # or requirements-cu128.txt / requirements-cpu.txt / requirements-mac.txt
+pip install --no-deps -e .
 python main_app.py
 ```
-
-> **Older NVIDIA Drivers:** If your driver does not support CUDA 13.2, replace the PyTorch wheel index URL in `requirements-cu132.txt` / `pyproject.toml` with `https://download.pytorch.org/whl/cu128` or `cpu`.
 
 ### Optional: Hugging Face Token (Speaker Diarization)
 
