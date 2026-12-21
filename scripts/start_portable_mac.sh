@@ -2,12 +2,15 @@
 # ===================================================================
 #  VideoVoiceSwap Studio - Portable Installer & Launcher (macOS)
 #  Supports Apple Silicon macOS (M1/M2/M3/M4 with PyTorch MPS acceleration).
-#  Place this file in any new folder, run:
+#  Place this file in any new empty folder, then run:
 #      chmod +x start_portable_mac.sh && ./start_portable_mac.sh
 #  (You can also rename it to start_portable_mac.command to double-click.)
 # ===================================================================
 
 set -euo pipefail
+
+# Isolate from any host virtualenvs, conda, or parent git repositories
+unset VIRTUAL_ENV PYTHONHOME PYTHONPATH CONDA_PREFIX CONDA_DEFAULT_ENV GIT_DIR GIT_WORK_TREE
 
 BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_URL="https://github.com/Glat0s/VideoVoiceSwap.git"
@@ -19,7 +22,11 @@ UV_DIR="${PORTABLE_DIR}/uv"
 UV_EXE="${UV_DIR}/uv"
 export UV_CACHE_DIR="${PORTABLE_DIR}/uv-cache"
 export UV_PYTHON_INSTALL_DIR="${PORTABLE_DIR}/python"
+export UV_PYTHON_INSTALL_BIN="0"
 export UV_LINK_MODE="copy"
+export UV_HTTP_TIMEOUT="300"
+export UV_HTTP_RETRIES="5"
+export UV_CONCURRENT_DOWNLOADS="4"
 
 VENV_DIR="${PORTABLE_DIR}/venv"
 VENV_PYTHON="${VENV_DIR}/bin/python"
@@ -53,6 +60,17 @@ case "${ARCH}" in
         ;;
 esac
 
+# Check for a usable git WITHOUT triggering the macOS Xcode CLT GUI popup
+has_real_git() {
+    if [[ -x "/opt/homebrew/bin/git" || -x "/usr/local/bin/git" ]]; then
+        return 0
+    fi
+    if xcode-select -p >/dev/null 2>&1 && command -v git >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
 # --- Step 1: Read/Init portable.cfg (BRANCH) ---
 BRANCH=""
 if [[ -f "${CONFIG_FILE}" ]]; then
@@ -75,8 +93,7 @@ if [[ ! -f "${APP_DIR}/pyproject.toml" ]]; then
         rm -rf "${APP_DIR}"
     fi
     echo "[1/5] Downloading VideoVoiceSwap (${BRANCH})..."
-    # Avoid triggering macOS Xcode CLT popup if git is only a stub
-    if command -v git >/dev/null 2>&1 && git --version >/dev/null 2>&1; then
+    if has_real_git; then
         git clone --branch "${BRANCH}" "${REPO_URL}" "${APP_DIR}"
     else
         echo "      Downloading source archive from GitHub..."
@@ -89,7 +106,7 @@ if [[ ! -f "${APP_DIR}/pyproject.toml" ]]; then
     NEEDS_INSTALL=1
 elif [[ -d "${APP_DIR}/.git" ]]; then
     echo "[1/5] Checking VideoVoiceSwap for updates..."
-    if command -v git >/dev/null 2>&1 && git --version >/dev/null 2>&1; then
+    if has_real_git; then
         pushd "${APP_DIR}" >/dev/null
         if git fetch origin "${BRANCH}" >/dev/null 2>&1; then
             LOCAL_REV="$(git rev-parse HEAD)"
@@ -115,19 +132,21 @@ else
 fi
 
 # --- Self-update check for launcher script ---
-SCRIPT_PATH="${BASE_DIR}/$(basename "${BASH_SOURCE[0]}")"
-REMOTE_SH="${PORTABLE_DIR}/start_portable_mac.sh.new"
-if curl -fsSL --connect-timeout 10 -o "${REMOTE_SH}" "https://github.com/Glat0s/VideoVoiceSwap/releases/latest/download/start_portable_mac.sh" 2>/dev/null; then
-    if ! cmp -s "${SCRIPT_PATH}" "${REMOTE_SH}"; then
-        read -r -p "A newer version of start_portable_mac.sh is available. Update now? [y/N]: " REPLY
-        if [[ "${REPLY}" =~ ^[Yy]$ ]]; then
-            chmod +x "${REMOTE_SH}"
-            mv -f "${REMOTE_SH}" "${SCRIPT_PATH}"
-            echo "Launcher updated - restarting..."
-            exec "${SCRIPT_PATH}" "$@"
+if [[ "${VVS_SKIP_SELF_UPDATE:-0}" != "1" ]]; then
+    SCRIPT_PATH="${BASE_DIR}/$(basename "${BASH_SOURCE[0]}")"
+    REMOTE_SH="${PORTABLE_DIR}/start_portable_mac.sh.new"
+    if curl -fsSL --connect-timeout 10 -o "${REMOTE_SH}" "https://github.com/Glat0s/VideoVoiceSwap/releases/latest/download/start_portable_mac.sh" 2>/dev/null; then
+        if ! cmp -s "${SCRIPT_PATH}" "${REMOTE_SH}"; then
+            read -r -p "A newer version of start_portable_mac.sh is available. Update now? [y/N]: " REPLY
+            if [[ "${REPLY}" =~ ^[Yy]$ ]]; then
+                chmod +x "${REMOTE_SH}"
+                mv -f "${REMOTE_SH}" "${SCRIPT_PATH}"
+                echo "Launcher updated - restarting..."
+                exec "${SCRIPT_PATH}" "$@"
+            fi
         fi
+        rm -f "${REMOTE_SH}"
     fi
-    rm -f "${REMOTE_SH}"
 fi
 
 # --- Step 3: Portable uv ---
@@ -150,8 +169,8 @@ if [[ ! -x "${VENV_PYTHON}" ]]; then
 fi
 
 if [[ "${NEEDS_INSTALL}" -eq 0 ]]; then
-    if ! "${VENV_PYTHON}" -c "import PySide6" >/dev/null 2>&1; then
-        echo "Incomplete environment detected - reinstalling dependencies..."
+    if ! "${VENV_PYTHON}" -c "import PySide6, torch, videovoiceswap" >/dev/null 2>&1; then
+        echo "Incomplete environment detected - installing remaining dependencies..."
         NEEDS_INSTALL=1
     fi
 fi
@@ -177,16 +196,23 @@ if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; 
 fi
 
 # --- Launch VideoVoiceSwap Studio ---
-echo
-echo "Starting VideoVoiceSwap Studio..."
-echo "==================================================================="
-cd "${APP_DIR}"
 if [[ -n "${FFMPEG_EXTRA_PATH}" ]]; then
     export PATH="${FFMPEG_EXTRA_PATH}:${VENV_DIR}/bin:${PATH}"
 else
     export PATH="${VENV_DIR}/bin:${PATH}"
 fi
 export HF_HOME="${APP_DIR}/checkpoints"
+export TORCH_HOME="${APP_DIR}/checkpoints/torch"
 export PYTORCH_ENABLE_MPS_FALLBACK=1
 
+if [[ "${VVS_SKIP_LAUNCH:-0}" == "1" ]]; then
+    echo
+    echo "Bootstrap verification complete (VVS_SKIP_LAUNCH=1)."
+    exit 0
+fi
+
+echo
+echo "Starting VideoVoiceSwap Studio..."
+echo "==================================================================="
+cd "${APP_DIR}"
 exec "${VENV_PYTHON}" -m videovoiceswap.main "$@"
