@@ -48,6 +48,7 @@ class AudioPlayerController(QObject):
         self._video_offset_s: float = 0.0
         self._sync_video_active: bool = True
         self._pending_play_gen: int = 0
+        self._pending_seek_ms: int | None = None
 
         # Safety fallback timer in case QtMultimedia stops emitting position ticks at end of short clips
         self._segment_timer = QTimer(self)
@@ -56,6 +57,7 @@ class AudioPlayerController(QObject):
 
         self.player.positionChanged.connect(self._on_position_changed)
         self.player.playbackStateChanged.connect(self._on_state_changed)
+        self.player.mediaStatusChanged.connect(self._on_media_status_changed)
 
     def register_track(self, track_id: str, waveform: WaveformWidget) -> None:
         self._tracks[track_id] = _TrackBinding(path=None, waveform=waveform)
@@ -99,14 +101,37 @@ class AudioPlayerController(QObject):
         self._segment_timer.stop()
         self._segment_start_s = None
         self._segment_end_s = None
+        self._pending_seek_ms = None
 
-    def _schedule_play(self, *, video_time_s: float | None = None, delay_ms: int = 25) -> None:
+    def _on_media_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
+        if (
+            self._pending_seek_ms is not None
+            and status
+            in (
+                QMediaPlayer.MediaStatus.LoadedMedia,
+                QMediaPlayer.MediaStatus.BufferedMedia,
+            )
+        ):
+            target_ms = self._pending_seek_ms
+            self._pending_seek_ms = None
+            if abs(self.player.position() - target_ms) > 80:
+                self.player.setPosition(target_ms)
+
+    def _schedule_play(
+        self,
+        *,
+        video_time_s: float | None = None,
+        seek_ms: int | None = None,
+        delay_ms: int = 25,
+    ) -> None:
         self._pending_play_gen += 1
         gen = self._pending_play_gen
 
         def _do_play() -> None:
             if gen != self._pending_play_gen:
                 return
+            if seek_ms is not None and abs(self.player.position() - seek_ms) > 80:
+                self.player.setPosition(seek_ms)
             self.player.play()
             if self._sync_video_active and video_time_s is not None:
                 self.videoPlayRequested.emit(max(0.0, video_time_s))
@@ -160,7 +185,9 @@ class AudioPlayerController(QObject):
         elif self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self.player.pause()
 
-        self.player.setPosition(int(round(s * 1000.0)))
+        seek_ms = int(round(s * 1000.0))
+        self._pending_seek_ms = seek_ms if not same_source and seek_ms > 0 else None
+        self.player.setPosition(seek_ms)
         if binding.waveform is not None:
             binding.waveform.set_playback_cursor(s)
         self.videoSeekRequested.emit(s)
@@ -168,7 +195,11 @@ class AudioPlayerController(QObject):
         # Fallback timer slightly padded (+180 ms) so positionChanged performs the exact stop first
         dur_ms = int(round((e - s) * 1000.0))
         self._segment_timer.start(dur_ms + 180)
-        self._schedule_play(video_time_s=s, delay_ms=0 if same_source else 25)
+        self._schedule_play(
+            video_time_s=s,
+            seek_ms=seek_ms,
+            delay_ms=0 if same_source else 35,
+        )
         self.statusMessage.emit(
             f"Playing '{track_id}' [{s:.2f}s – {e:.2f}s] ({e - s:.2f}s).", False
         )
@@ -235,10 +266,12 @@ class AudioPlayerController(QObject):
         self._loaded_path = binding.path
         self.activeSourceLabelChanged.emit(_TRACK_LABELS.get(track_id, track_id))
 
+        seek_ms = int(round(start_s * 1000.0))
+        self._pending_seek_ms = seek_ms if seek_ms > 0 else None
         self.player.setSource(QUrl.fromLocalFile(str(binding.path)))
-        self.player.setPosition(int(round(start_s * 1000.0)))
+        self.player.setPosition(seek_ms)
         self.videoSeekRequested.emit(start_s)
-        self._schedule_play(video_time_s=start_s, delay_ms=25)
+        self._schedule_play(video_time_s=start_s, seek_ms=seek_ms, delay_ms=35)
         self.statusMessage.emit(f"Playing '{track_id}' from {start_s:.2f}s.", False)
 
     def play_temp_file(
@@ -286,13 +319,15 @@ class AudioPlayerController(QObject):
         self._active_track = target_track_id
         self._loaded_path = binding.path
         self.activeSourceLabelChanged.emit(_TRACK_LABELS.get(target_track_id, target_track_id))
+        seek_ms = int(round(pos_s * 1000.0))
+        self._pending_seek_ms = seek_ms if seek_ms > 0 else None
         self.player.setSource(QUrl.fromLocalFile(str(binding.path)))
-        self.player.setPosition(int(round(pos_s * 1000.0)))
+        self.player.setPosition(seek_ms)
         if binding.waveform:
             binding.waveform.set_playback_cursor(pos_s)
         self.videoSeekRequested.emit(pos_s)
         if was_playing:
-            self._schedule_play(video_time_s=pos_s, delay_ms=25)
+            self._schedule_play(video_time_s=pos_s, seek_ms=seek_ms, delay_ms=35)
         self.statusMessage.emit(f"A/B switched to '{target_track_id}' at {pos_s:.2f}s.", False)
 
     def toggle_play_pause(self, fallback_track_id: str) -> None:
@@ -371,6 +406,9 @@ class AudioPlayerController(QObject):
             self._finish_bounded_segment()
 
     def _on_position_changed(self, position_ms: int) -> None:
+        # Ignore transient 0ms ticks while Qt6 FFmpeg is still completing an async post-load seek
+        if self._pending_seek_ms is not None and self._pending_seek_ms > 200 and position_ms < 80:
+            return
         pos_s = position_ms / 1000.0
 
         # Exact position-driven range stop (eliminates timer drift on marker playback)

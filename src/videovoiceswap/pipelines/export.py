@@ -15,11 +15,18 @@ from videovoiceswap.audio.effects import (
     promote_mono_to_stereo,
     render_adaptive_rir_track,
 )
-from videovoiceswap.audio.io import load_audio, mix_audio_files, mux_audio_into_video, save_audio
+from videovoiceswap.audio.io import (
+    load_audio,
+    mix_audio_files,
+    mux_audio_into_video,
+    resample_audio,
+    save_audio,
+)
+from videovoiceswap.audio.stitching import is_partial_coverage, mask_audio_to_ranges
 from videovoiceswap.config import AppConfig
 from videovoiceswap.domain.markers import RirMarker, RirMode
 from videovoiceswap.domain.params import DemucsParams, SeparatorEngine
-from videovoiceswap.models.manager import LogCallback, ProgressCallback
+from videovoiceswap.models.manager import LogCallback, ModelManager, ProgressCallback
 from videovoiceswap.models.separator import separate_vocals_and_background
 
 
@@ -38,6 +45,8 @@ def run_final_export_pipeline(
     preseparated_background_path: Path | None = None,
     smooth_morphing: bool = True,
     morph_crossfade_ms: float = 400.0,
+    converted_voice_ranges: Sequence[tuple[float, float]] | None = None,
+    model_manager: ModelManager | None = None,
     progress_callback: ProgressCallback | None = None,
     log_callback: LogCallback | None = None,
     cancel_event: threading.Event | None = None,
@@ -54,6 +63,11 @@ def run_final_export_pipeline(
 
     _progress(5, "Loading swapped audio for final mixdown...")
     base_audio, sr = load_audio(swapped_audio_path, mono=False)
+    duration_s = float(base_audio.shape[0]) / float(sr) if sr > 0 else 0.0
+    partial_mask = bool(
+        converted_voice_ranges and is_partial_coverage(converted_voice_ranges, duration_s)
+    )
+
     need_stereo = use_global_s2r or any(
         m.mode != RirMode.DRY
         and (m.effects.stereo_width > 0.01 or abs(m.effects.stereo_pan) > 0.02)
@@ -85,6 +99,11 @@ def run_final_export_pipeline(
             cancel_event=cancel_event,
         )
 
+    if partial_mask and converted_voice_ranges:
+        rendered = mask_audio_to_ranges(
+            rendered, base_audio, sr, converted_voice_ranges, crossfade_ms=25.0
+        )
+
     rendered = apply_master_limiter(rendered, sr, ceiling_db=-1.0)
     audio_for_mux = save_audio(config.tmp_dir / "final_processed_vocals.wav", rendered, sr)
     _progress(45, "Acoustic processing complete.")
@@ -108,6 +127,8 @@ def run_final_export_pipeline(
                 _log("Reusing pre-separated BS-RoFormer background stem (backing vocals + music).")
                 _progress(75, "Reusing cached BS-RoFormer background stem...")
             else:
+                if model_manager is not None:
+                    model_manager.ensure_vram_headroom(min_free_gb=6.0)
                 separate_vocals_and_background(
                     source_audio_path,
                     output_vocals_path=None,
@@ -126,8 +147,17 @@ def run_final_export_pipeline(
                 mixed_path,
                 volume_ratio_audio1=demucs_params.background_volume_ratio,
             )
-            # Final broadcast limiter on combined stereo mix
             mix_arr, mix_sr = load_audio(mixed_path, mono=False)
+            # When only partial markers were swapped on the full mix, preserve untouched original
+            # audio outside converted markers so unswapped speakers never get double background!
+            if partial_mask and converted_voice_ranges:
+                orig_src, orig_sr = load_audio(source_audio_path, mono=False)
+                if orig_sr != mix_sr:
+                    orig_src = resample_audio(orig_src, orig_sr, mix_sr)
+                mix_arr = mask_audio_to_ranges(
+                    mix_arr, orig_src, mix_sr, converted_voice_ranges, crossfade_ms=25.0
+                )
+            # Final broadcast limiter on combined stereo mix
             mix_arr = apply_master_limiter(mix_arr, mix_sr, ceiling_db=-1.0)
             audio_for_mux = save_audio(mixed_path, mix_arr, mix_sr)
         except Exception as exc:
@@ -146,7 +176,8 @@ def run_final_export_pipeline(
     _progress(85, "Muxing high-quality 256k AAC audio into video via FFmpeg...")
     output_dir.mkdir(parents=True, exist_ok=True)
     timestamp = time.strftime("%Y%m%d-%H%M%S")
-    final_video_path = output_dir / f"output_video_final_{input_video_path.stem}_{timestamp}.mp4"
+    safe_stem = input_video_path.stem[:120].strip() or "video"
+    final_video_path = output_dir / f"output_video_final_{safe_stem}_{timestamp}.mp4"
     mux_audio_into_video(input_video_path, audio_for_mux, final_video_path, audio_bitrate="256k")
     _progress(100, f"Export complete: {final_video_path.name}")
     return final_video_path

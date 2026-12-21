@@ -254,109 +254,101 @@ class SeedVCRunner:
         from modules.rmvpe import RMVPE
 
         cache_dir = self.config.checkpoints_dir
-        if progress_callback:
-            progress_callback(10, "Loading Seed-VC DiT model...")
 
-        dit_ckpt, dit_cfg_path = _download_hf(
-            "Plachta/Seed-VC",
-            "DiT_seed_v2_uvit_whisper_small_wavenet_bigvgan_pruned.pth",
-            cache_dir,
-            "config_dit_mel_seed_uvit_whisper_small_wavenet.yml",
-        )
-        assert dit_cfg_path is not None
-        with open(dit_cfg_path, encoding="utf-8") as fh:
-            cfg = yaml.safe_load(fh)
-        model_params = recursive_munch(cfg["model_params"])
-        model = build_model(model_params, stage="DiT")
-        hop_length = int(cfg["preprocess_params"]["spect_params"]["hop_length"])
-        sr = int(cfg["preprocess_params"]["sr"])
-        model, _, _, _ = load_checkpoint(
-            model, None, dit_ckpt, load_only_params=True, ignore_modules=[], is_distributed=False
-        )
-        for key in model:
-            model[key].eval().to(self.device)
-        if hasattr(model.cfm.estimator, "strip_weight_norm"):
-            model.cfm.estimator.strip_weight_norm()
-        # Allocate caches for batch_size=2 to support batched CFG in a single GPU pass
-        model.cfm.estimator.setup_caches(max_batch_size=2, max_seq_length=8192)
-        model.cfm.estimator = maybe_compile_module(model.cfm.estimator, perf, name="SeedVC-DiT")
-
-        if progress_callback:
-            progress_callback(30, "Loading CAMPPlus speaker encoder...")
-        camp_ckpt, _ = _download_hf("funasr/campplus", "campplus_cn_common.bin", cache_dir)
-        campplus = CAMPPlus(feat_dim=80, embedding_size=192)
-        campplus.load_state_dict(torch.load(camp_ckpt, map_location="cpu", weights_only=True))
-        campplus.eval().to(self.device)
-
-        if progress_callback:
-            progress_callback(50, "Loading BigVGAN vocoder...")
-        bigvgan_22k = self._load_bigvgan(
-            bigvgan, "nvidia/bigvgan_v2_22khz_80band_256x", perf.enable_bigvgan_cuda_kernel
-        )
-        bigvgan_22k = maybe_compile_module(bigvgan_22k, perf, name="BigVGAN-22k")
-
-        bigvgan_22k_onnx: OnnxSessionWrapper | None = None
-        if not f0_condition and perf.backend in (
-            InferenceBackend.ONNX_CUDA,
-            InferenceBackend.ONNX_TENSORRT,
-        ):
-            bigvgan_22k_onnx = OnnxSessionWrapper.from_torch_model(
-                bigvgan_22k,
-                torch.randn(1, 80, 64),
-                self.config.onnx_cache_dir / "bigvgan_22k.onnx",
-                use_tensorrt=perf.backend == InferenceBackend.ONNX_TENSORRT,
-                trt_cache_dir=self.config.tensorrt_cache_dir,
-                trt_profile_shapes=("input:1x80x16", "input:1x80x1024", "input:1x80x3072"),
-                dynamic_axes={
-                    "input": {0: "batch", 2: "frames"},
-                    "output": {0: "batch", 2: "samples"},
-                },
-            )
-
-        if progress_callback:
-            progress_callback(70, "Loading Whisper speech tokenizer...")
-        whisper_name = (
-            model_params.speech_tokenizer.whisper_name
-            if hasattr(model_params.speech_tokenizer, "whisper_name")
-            else "openai/whisper-small"
-        )
-        whisper_dtype = get_autocast_dtype(self.device, perf)
-        try:
-            whisper_model = WhisperModel.from_pretrained(
-                whisper_name, torch_dtype=whisper_dtype, attn_implementation="sdpa"
-            )
-        except Exception:
-            whisper_model = WhisperModel.from_pretrained(whisper_name, torch_dtype=whisper_dtype)
-        if hasattr(whisper_model, "decoder"):
-            del whisper_model.decoder
-        whisper_model = whisper_model.eval().to(self.device)
-        whisper_fe = AutoFeatureExtractor.from_pretrained(whisper_name)
-
-        mel_args = {
-            "n_fft": cfg["preprocess_params"]["spect_params"]["n_fft"],
-            "win_size": cfg["preprocess_params"]["spect_params"]["win_length"],
-            "hop_size": hop_length,
-            "num_mels": cfg["preprocess_params"]["spect_params"]["n_mels"],
-            "sampling_rate": sr,
-            "fmin": 0,
-            "fmax": None,
-            "center": False,
-        }
-
-        def to_mel(x: torch.Tensor) -> torch.Tensor:
-            return mel_spectrogram(x, **mel_args)
-
+        model = None
         model_f0 = None
         rmvpe = None
+        to_mel = None
         to_mel_f0 = None
+        bigvgan_22k = None
         bigvgan_44k = None
+        bigvgan_22k_onnx: OnnxSessionWrapper | None = None
         bigvgan_44k_onnx: OnnxSessionWrapper | None = None
-        sr_f0 = sr
-        hop_f0 = hop_length
+        sr = 22050
+        hop_length = 256
+        sr_f0 = 44100
+        hop_f0 = 512
+        whisper_name = "openai/whisper-small"
 
-        if f0_condition:
+        if not f0_condition:
             if progress_callback:
-                progress_callback(82, "Loading F0-conditioned DiT + RMVPE + 44kHz BigVGAN...")
+                progress_callback(10, "Loading Seed-VC 22 kHz DiT model...")
+            dit_ckpt, dit_cfg_path = _download_hf(
+                "Plachta/Seed-VC",
+                "DiT_seed_v2_uvit_whisper_small_wavenet_bigvgan_pruned.pth",
+                cache_dir,
+                "config_dit_mel_seed_uvit_whisper_small_wavenet.yml",
+            )
+            assert dit_cfg_path is not None
+            with open(dit_cfg_path, encoding="utf-8") as fh:
+                cfg = yaml.safe_load(fh)
+            model_params = recursive_munch(cfg["model_params"])
+            model = build_model(model_params, stage="DiT")
+            hop_length = int(cfg["preprocess_params"]["spect_params"]["hop_length"])
+            sr = int(cfg["preprocess_params"]["sr"])
+            model, _, _, _ = load_checkpoint(
+                model,
+                None,
+                dit_ckpt,
+                load_only_params=True,
+                ignore_modules=[],
+                is_distributed=False,
+            )
+            for key in model:
+                model[key].eval().to(self.device)
+            if hasattr(model.cfm.estimator, "strip_weight_norm"):
+                model.cfm.estimator.strip_weight_norm()
+            # Allocate caches for batch_size=2 to support batched CFG in a single GPU pass
+            model.cfm.estimator.setup_caches(max_batch_size=2, max_seq_length=8192)
+            model.cfm.estimator = maybe_compile_module(model.cfm.estimator, perf, name="SeedVC-DiT")
+
+            if hasattr(model_params, "speech_tokenizer"):
+                st_cfg = model_params.speech_tokenizer
+                whisper_name = str(
+                    getattr(st_cfg, "whisper_name", None)
+                    or getattr(st_cfg, "name", None)
+                    or "openai/whisper-small"
+                )
+
+            if progress_callback:
+                progress_callback(45, "Loading BigVGAN 22 kHz vocoder...")
+            bigvgan_22k = self._load_bigvgan(
+                bigvgan, "nvidia/bigvgan_v2_22khz_80band_256x", perf.enable_bigvgan_cuda_kernel
+            )
+            bigvgan_22k = maybe_compile_module(bigvgan_22k, perf, name="BigVGAN-22k")
+
+            if perf.backend in (InferenceBackend.ONNX_CUDA, InferenceBackend.ONNX_TENSORRT):
+                bigvgan_22k_onnx = OnnxSessionWrapper.from_torch_model(
+                    bigvgan_22k,
+                    torch.randn(1, 80, 64),
+                    self.config.onnx_cache_dir / "bigvgan_22k.onnx",
+                    use_tensorrt=perf.backend == InferenceBackend.ONNX_TENSORRT,
+                    trt_cache_dir=self.config.tensorrt_cache_dir,
+                    trt_profile_shapes=("input:1x80x16", "input:1x80x1024", "input:1x80x3072"),
+                    dynamic_axes={
+                        "input": {0: "batch", 2: "frames"},
+                        "output": {0: "batch", 2: "samples"},
+                    },
+                )
+                if bigvgan_22k_onnx is not None:
+                    bigvgan_22k.to("cpu")
+
+            mel_args = {
+                "n_fft": cfg["preprocess_params"]["spect_params"]["n_fft"],
+                "win_size": cfg["preprocess_params"]["spect_params"]["win_length"],
+                "hop_size": hop_length,
+                "num_mels": cfg["preprocess_params"]["spect_params"]["n_mels"],
+                "sampling_rate": sr,
+                "fmin": 0,
+                "fmax": None,
+                "center": False,
+            }
+
+            def to_mel(x: torch.Tensor) -> torch.Tensor:
+                return mel_spectrogram(x, **mel_args)
+        else:
+            if progress_callback:
+                progress_callback(10, "Loading Seed-VC 44.1 kHz F0 DiT model...")
             dit_f0_ckpt, dit_f0_cfg_path = _download_hf(
                 "Plachta/Seed-VC",
                 "DiT_seed_v2_uvit_whisper_base_f0_44k_bigvgan_pruned_ft_ema_v2.pth",
@@ -387,6 +379,16 @@ class SeedVCRunner:
                 model_f0.cfm.estimator, perf, name="SeedVC-DiT-F0"
             )
 
+            if hasattr(params_f0, "speech_tokenizer"):
+                st_cfg = params_f0.speech_tokenizer
+                whisper_name = str(
+                    getattr(st_cfg, "whisper_name", None)
+                    or getattr(st_cfg, "name", None)
+                    or "openai/whisper-small"
+                )
+
+            if progress_callback:
+                progress_callback(35, "Loading RMVPE pitch tracker & 44.1 kHz BigVGAN...")
             rmvpe_ckpt, _ = _download_hf("lj1995/VoiceConversionWebUI", "rmvpe.pt", cache_dir)
             rmvpe = RMVPE(rmvpe_ckpt, is_half=(self.device.type == "cuda"), device=self.device)
 
@@ -422,6 +424,29 @@ class SeedVCRunner:
                         "output": {0: "batch", 2: "samples"},
                     },
                 )
+                if bigvgan_44k_onnx is not None:
+                    bigvgan_44k.to("cpu")
+
+        if progress_callback:
+            progress_callback(68, "Loading CAMPPlus speaker encoder...")
+        camp_ckpt, _ = _download_hf("funasr/campplus", "campplus_cn_common.bin", cache_dir)
+        campplus = CAMPPlus(feat_dim=80, embedding_size=192)
+        campplus.load_state_dict(torch.load(camp_ckpt, map_location="cpu", weights_only=True))
+        campplus.eval().to(self.device)
+
+        if progress_callback:
+            progress_callback(82, "Loading Whisper speech tokenizer...")
+        whisper_dtype = get_autocast_dtype(self.device, perf)
+        try:
+            whisper_model = WhisperModel.from_pretrained(
+                whisper_name, torch_dtype=whisper_dtype, attn_implementation="sdpa"
+            )
+        except Exception:
+            whisper_model = WhisperModel.from_pretrained(whisper_name, torch_dtype=whisper_dtype)
+        if hasattr(whisper_model, "decoder"):
+            del whisper_model.decoder
+        whisper_model = whisper_model.eval().to(self.device)
+        whisper_fe = AutoFeatureExtractor.from_pretrained(whisper_name)
 
         self.bundle = {
             "device": self.device,

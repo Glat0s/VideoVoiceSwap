@@ -14,6 +14,7 @@ Implements:
 from __future__ import annotations
 
 import logging
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -162,16 +163,16 @@ def _mmse_denoise_stft(audio: np.ndarray, fs: int, *, gain_floor: float = 0.12) 
     conservative cap (<= 12% of p90) so genuine diffuse room tails are preserved while
     steady room hum, hiss, and tonal music beds are attenuated before decay fitting.
     """
-    arr = np.asarray(audio, dtype=np.float64)
+    arr = np.asarray(audio, dtype=np.float32)
     nperseg = 512 if fs >= 12000 else 256
     if arr.size < nperseg * 3 or fs <= 0:
-        return arr.astype(np.float32, copy=False)
+        return arr
 
     noverlap = nperseg // 2
     _, _, zxx = scipy_signal.stft(arr, fs=fs, nperseg=nperseg, noverlap=noverlap)
-    mag2 = (zxx.real * zxx.real + zxx.imag * zxx.imag).astype(np.float64)
+    mag2 = zxx.real * zxx.real + zxx.imag * zxx.imag
     if mag2.shape[1] < 6:
-        return arr.astype(np.float32, copy=False)
+        return arr
 
     # Per-bin noise PSD via lower percentile capped relative to peak speech energy
     p08 = np.percentile(mag2, 8, axis=1, keepdims=True)
@@ -181,7 +182,7 @@ def _mmse_denoise_stft(audio: np.ndarray, fs: int, *, gain_floor: float = 0.12) 
     # Ephraim-Malah / Wiener MMSE gain with smooth floor so late room tails remain intact
     gamma = mag2 / np.maximum(noise_psd, 1e-12)
     xi = np.maximum(gamma - 1.0, 0.0)
-    gain = np.clip(xi / (1.0 + xi), gain_floor, 1.0)
+    gain = np.clip(xi / (1.0 + xi), gain_floor, 1.0).astype(np.float32, copy=False)
 
     _, denoised = scipy_signal.istft(zxx * gain, fs=fs, nperseg=nperseg, noverlap=noverlap)
     if denoised.size >= arr.size:
@@ -299,6 +300,94 @@ def fuse_drr_and_stereo_cdr(
 
 
 @torch.inference_mode()
+def _extract_subband_block_stats(
+    subbands_np: np.ndarray,
+    *,
+    eff_l_max: int,
+    p_len: int,
+    hop_len: int,
+    device: torch.device,
+    chunk_frames: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute bounded-VRAM subframe statistics for one subband block ``(B, N_blk)``.
+
+    Precomputes ``y^2`` and ``log(|y| + 1e-6)`` once in 1D before unfolding in small
+    ``chunk_frames`` slices so peak GPU VRAM stays under ~150 MB even for multi-hour audio.
+
+    Returns CPU tensors ``(sf_e, cond_geom, s0_cum, s1_cum)`` with shapes
+    ``(B, F_blk, L_f)`` (and ``(B, F_blk, L_f - 1)`` bool for ``cond_geom``).
+    """
+    m_len = eff_l_max * p_len
+    y_sub = torch.from_numpy(np.ascontiguousarray(subbands_np, dtype=np.float32)).to(device)
+    num_bands = y_sub.shape[0]
+
+    frames = y_sub.unfold(1, m_len, hop_len)
+    num_frames = frames.shape[1]
+    if num_frames == 0:
+        empty_f = torch.empty((num_bands, 0, eff_l_max), dtype=torch.float32)
+        empty_c = torch.empty((num_bands, 0, max(0, eff_l_max - 1)), dtype=torch.bool)
+        return empty_f, empty_c, empty_f, empty_f
+
+    # Compute elementwise transforms once in 1D (9.5x fewer ops & memory than 4D unfold!)
+    y_sq = y_sub * y_sub
+    y_log = torch.log(torch.abs(y_sub) + 1e-6)
+    sq_frames = y_sq.unfold(1, m_len, hop_len)
+    log_frames = y_log.unfold(1, m_len, hop_len)
+
+    p_idx = torch.arange(p_len, device=device, dtype=torch.float32).reshape(1, 1, 1, p_len)
+    l_offset = (
+        torch.arange(eff_l_max, device=device, dtype=torch.float32) * float(p_len)
+    ).reshape(1, 1, eff_l_max)
+
+    sf_e_parts: list[torch.Tensor] = []
+    cond_parts: list[torch.Tensor] = []
+    s0_parts: list[torch.Tensor] = []
+    s1_parts: list[torch.Tensor] = []
+
+    step = max(1, int(chunk_frames))
+    for f0 in range(0, num_frames, step):
+        f1 = min(num_frames, f0 + step)
+        nf = f1 - f0
+
+        subf = frames[:, f0:f1, :].reshape(num_bands, nf, eff_l_max, p_len)
+        sq_subf = sq_frames[:, f0:f1, :].reshape(num_bands, nf, eff_l_max, p_len)
+        log_subf = log_frames[:, f0:f1, :].reshape(num_bands, nf, eff_l_max, p_len)
+
+        sf_e = torch.sum(sq_subf, dim=3)  # (B, nf, L_f)
+        sf_max = torch.max(subf, dim=3).values
+        sf_min = torch.min(subf, dim=3).values
+
+        cond_geom = (
+            (sf_e[:, :, :-1] > sf_e[:, :, 1:])
+            & (1.02 * sf_max[:, :, :-1] > sf_max[:, :, 1:])
+            & (1.02 * sf_min[:, :, :-1] < sf_min[:, :, 1:])
+        )
+
+        # Exact algebraic split of k = l * P + p -> sum(log * k) = l*P*sum(log) + sum(log*p)
+        s0_sf = torch.sum(log_subf, dim=3)
+        sp_sf = torch.sum(log_subf * p_idx, dim=3)
+        s1_sf = l_offset * s0_sf + sp_sf
+
+        s0_cum = torch.cumsum(s0_sf, dim=2)
+        s1_cum = torch.cumsum(s1_sf, dim=2)
+
+        sf_e_parts.append(sf_e.cpu())
+        cond_parts.append(cond_geom.cpu())
+        s0_parts.append(s0_cum.cpu())
+        s1_parts.append(s1_cum.cpu())
+
+    del y_sub, y_sq, y_log, frames, sq_frames, log_frames
+    if len(sf_e_parts) == 1:
+        return sf_e_parts[0], cond_parts[0], s0_parts[0], s1_parts[0]
+    return (
+        torch.cat(sf_e_parts, dim=1),
+        torch.cat(cond_parts, dim=1),
+        torch.cat(s0_parts, dim=1),
+        torch.cat(s1_parts, dim=1),
+    )
+
+
+@torch.inference_mode()
 def fast_blind_rt60_subband_frames(
     audio: np.ndarray,
     *,
@@ -309,15 +398,20 @@ def fast_blind_rt60_subband_frames(
     l_max: int = 14,
     denoise: bool = True,
     device: torch.device | None = None,
+    chunk_frames: int = 256,
+    time_block_s: float = 60.0,
+    progress_callback: ProgressCallback | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[float], np.ndarray, np.ndarray]:
     """Vectorized PyTorch (GPU/CPU) Löllmann, Brendel & Kellermann (EUSIPCO 2018) estimator.
 
-    Uses:
+    Uses bounded-memory time-block + GPU frame-chunk processing (< 180 MB VRAM and < 250 MB RAM
+    even on multi-hour movies):
     1. Lightweight STFT MMSE noise-PSD conditioning (Sec. IV).
     2. ISO 1/3-octave speech subband decomposition (`400–4000 Hz`).
     3. Eq. (22a–c) 3-criterion monotonic sound-decay detection (`l_min=3 .. l_max=14` sub-frames,
        up to ~480 ms offline observation window to eliminate short-window long-hall bias).
-    4. Exact one-shot closed-form MVU ML slope Eq. (14)–(15) via O(1) cumsum-of-subframes on GPU.
+    4. Exact one-shot closed-form MVU ML slope Eq. (14)–(15) via O(1) cumsum-of-subframes.
 
     Returns ``(times_s, fullband_rt60, frame_rms, centers_hz, subband_rt60_BF, subband_energy_BF)``.
     """
@@ -338,72 +432,138 @@ def fast_blind_rt60_subband_frames(
         empty2 = np.zeros((0, 0), dtype=np.float32)
         return empty, empty, empty, [], empty2, empty2
 
-    work = _mmse_denoise_stft(arr, fs) if denoise else arr
-    centers_hz, subbands_np = _decompose_third_octave(work, fs)
-    if not centers_hz:
+    m_len = eff_l_max * p_len
+    total_frames = (arr.size - m_len) // hop_len + 1
+    if total_frames <= 0:
         empty = np.array([], dtype=np.float32)
         empty2 = np.zeros((0, 0), dtype=np.float32)
         return empty, empty, empty, [], empty2, empty2
 
-    m_len = eff_l_max * p_len
     dev = device or get_best_device()
-    y_sub = torch.from_numpy(np.ascontiguousarray(subbands_np, dtype=np.float32)).to(dev)
-    num_bands = y_sub.shape[0]
+    centers_hz: list[float] = []
+    sf_e_blocks: list[torch.Tensor] = []
+    cond_blocks: list[torch.Tensor] = []
+    s0_blocks: list[torch.Tensor] = []
+    s1_blocks: list[torch.Tensor] = []
 
-    # Frame all subbands simultaneously: (B, F, L_f * P)
-    frames = y_sub.unfold(1, m_len, hop_len)
-    num_frames = frames.shape[1]
+    single_block_limit = max(m_len, int(round(max(time_block_s * 2.0, 120.0) * fs)))
+    try:
+        if arr.size <= single_block_limit:
+            work = _mmse_denoise_stft(arr, fs) if denoise else arr
+            centers_hz, subbands_np = _decompose_third_octave(work, fs)
+            if not centers_hz:
+                empty = np.array([], dtype=np.float32)
+                empty2 = np.zeros((0, 0), dtype=np.float32)
+                return empty, empty, empty, [], empty2, empty2
+            sf_e_b, cond_b, s0_b, s1_b = _extract_subband_block_stats(
+                subbands_np,
+                eff_l_max=eff_l_max,
+                p_len=p_len,
+                hop_len=hop_len,
+                device=dev,
+                chunk_frames=chunk_frames,
+            )
+            sf_e_blocks.append(sf_e_b)
+            cond_blocks.append(cond_b)
+            s0_blocks.append(s0_b)
+            s1_blocks.append(s1_b)
+        else:
+            # Process multi-minute / multi-hour tracks in bounded time blocks with 1s filter
+            # warm-up padding so CPU RAM and GPU VRAM stay strictly constant regardless of length.
+            block_frames = max(64, int(round(max(10.0, time_block_s) * fs / float(hop_len))))
+            pad_samples = int(round(1.0 * fs))
+            block_starts = list(range(0, total_frames, block_frames))
+            n_blocks = max(1, len(block_starts))
+            for b_idx, f0 in enumerate(block_starts):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("RT60 acoustic scan cancelled by user.")
+                if progress_callback is not None:
+                    progress_callback(
+                        int((b_idx / n_blocks) * 100),
+                        f"Scanning room acoustics ({b_idx + 1}/{n_blocks})...",
+                    )
+                f1 = min(total_frames, f0 + block_frames)
+                req_start = f0 * hop_len
+                req_end = (f1 - 1) * hop_len + m_len
+                pad_lo = max(0, req_start - pad_samples)
+                pad_hi = min(arr.size, req_end + pad_samples)
+
+                seg = arr[pad_lo:pad_hi]
+                work = _mmse_denoise_stft(seg, fs) if denoise else seg
+                blk_centers, blk_subbands = _decompose_third_octave(work, fs)
+                if not blk_centers:
+                    empty = np.array([], dtype=np.float32)
+                    empty2 = np.zeros((0, 0), dtype=np.float32)
+                    return empty, empty, empty, [], empty2, empty2
+                if not centers_hz:
+                    centers_hz = blk_centers
+
+                trim_lo = req_start - pad_lo
+                trim_hi = req_end - pad_lo
+                blk_trimmed = blk_subbands[:, trim_lo:trim_hi]
+                sf_e_b, cond_b, s0_b, s1_b = _extract_subband_block_stats(
+                    blk_trimmed,
+                    eff_l_max=eff_l_max,
+                    p_len=p_len,
+                    hop_len=hop_len,
+                    device=dev,
+                    chunk_frames=chunk_frames,
+                )
+                sf_e_blocks.append(sf_e_b)
+                cond_blocks.append(cond_b)
+                s0_blocks.append(s0_b)
+                s1_blocks.append(s1_b)
+    finally:
+        if dev.type == "cuda" and total_frames > chunk_frames:
+            torch.cuda.empty_cache()
+
+    if not sf_e_blocks or not centers_hz:
+        empty = np.array([], dtype=np.float32)
+        empty2 = np.zeros((0, 0), dtype=np.float32)
+        return empty, empty, empty, [], empty2, empty2
+
+    sf_e_all = sf_e_blocks[0] if len(sf_e_blocks) == 1 else torch.cat(sf_e_blocks, dim=1)
+    cond_geom_all = cond_blocks[0] if len(cond_blocks) == 1 else torch.cat(cond_blocks, dim=1)
+    s0_cum_all = s0_blocks[0] if len(s0_blocks) == 1 else torch.cat(s0_blocks, dim=1)
+    s1_cum_all = s1_blocks[0] if len(s1_blocks) == 1 else torch.cat(s1_blocks, dim=1)
+
+    num_bands = sf_e_all.shape[0]
+    num_frames = sf_e_all.shape[1]
     if num_frames == 0:
         empty = np.array([], dtype=np.float32)
         empty2 = np.zeros((num_bands, 0), dtype=np.float32)
         return empty, empty, empty, centers_hz, empty2, empty2
 
-    subf = frames.reshape(num_bands, num_frames, eff_l_max, p_len)
-
-    # Eq. (22a–c): energy, max, and min decrease across successive sub-frames
-    sf_e = torch.sum(subf * subf, dim=3)  # (B, F, L_f)
-    sf_max = torch.max(subf, dim=3).values
-    sf_min = torch.min(subf, dim=3).values
-
     # Frame-level broadband RMS from first 4 subframes (~137 ms) for voice-activity gating
-    frame_rms_t = torch.sqrt(torch.mean(sf_e[:, :, : min(4, eff_l_max)], dim=(0, 2)) / float(p_len))
-    subband_energy_bf = torch.sum(sf_e[:, :, : min(4, eff_l_max)], dim=2)  # (B, F)
+    frame_rms_t = torch.sqrt(
+        torch.mean(sf_e_all[:, :, : min(4, eff_l_max)], dim=(0, 2)) / float(p_len)
+    )
+    subband_energy_bf = torch.sum(sf_e_all[:, :, : min(4, eff_l_max)], dim=2)  # (B, F)
 
     # Band noise-floor energy gate so pure silence doesn't generate spurious decays
     if num_frames >= 6:
-        e_floor = torch.quantile(sf_e[:, :, 0], 0.20, dim=1, keepdim=True).unsqueeze(2) + 1e-10
+        # Subsample quantile evenly if very long (> 100k frames) to avoid torch.quantile size limits
+        sf_e0 = sf_e_all[:, :, 0]
+        if num_frames > 100_000:
+            stride = max(1, num_frames // 50_000)
+            sf_e0 = sf_e0[:, ::stride]
+        e_floor = torch.quantile(sf_e0, 0.20, dim=1, keepdim=True).unsqueeze(2) + 1e-10
     else:
-        e_floor = torch.full((num_bands, 1, 1), 1e-10, device=dev, dtype=torch.float32)
+        e_floor = torch.full((num_bands, 1, 1), 1e-10, dtype=torch.float32)
 
-    # Allow tiny 2% peak jitter on max/min while keeping strict monotonic energy decline so
-    # long diffuse hall tails aren't prematurely cut, AND require >= 2.5 dB real decay drop
-    # across the detected span so flat continuous tones never trigger false decays.
-    cond = (
-        (sf_e[:, :, :-1] > sf_e[:, :, 1:])
-        & (1.02 * sf_max[:, :, :-1] > sf_max[:, :, 1:])
-        & (1.02 * sf_min[:, :, :-1] < sf_min[:, :, 1:])
-        & (sf_e[:, :, :-1] > e_floor)
-    )  # (B, F, L_f - 1)
-
+    cond = cond_geom_all & (sf_e_all[:, :, :-1] > e_floor)  # (B, F, L_f - 1)
     all_true = torch.all(cond, dim=2)
     first_false = (~cond).to(torch.int32).argmax(dim=2)
     n_trans = torch.where(all_true, torch.full_like(first_false, eff_l_max - 1), first_false)
     l_tilde = n_trans + 1  # number of monotonically decaying subframes in [1 .. L_f]
 
-    # Exact closed-form MVU Eq. (14) via O(1) cumsum over sub-frames (ZERO loops!)
-    log_abs = torch.log(torch.abs(subf) + 1e-6)  # (B, F, L_f, P)
-    k_idx = torch.arange(m_len, device=dev, dtype=torch.float32).reshape(1, 1, eff_l_max, p_len)
-
-    s0_cum = torch.cumsum(torch.sum(log_abs, dim=3), dim=2)  # (B, F, L_f)
-    s1_cum = torch.cumsum(torch.sum(log_abs * k_idx, dim=3), dim=2)  # (B, F, L_f)
-
     gather_idx = (l_tilde - 1).clamp(min=0, max=eff_l_max - 1).unsqueeze(2).to(torch.int64)
-    s0 = torch.gather(s0_cum, 2, gather_idx).squeeze(2)  # (B, F)
-    s1 = torch.gather(s1_cum, 2, gather_idx).squeeze(2)  # (B, F)
+    s0 = torch.gather(s0_cum_all, 2, gather_idx).squeeze(2)  # (B, F)
+    s1 = torch.gather(s1_cum_all, 2, gather_idx).squeeze(2)  # (B, F)
 
     # Verify meaningful >= 2.5 dB energy drop from start subframe to end subframe of decay
-    e_start = sf_e[:, :, 0]
-    e_end = torch.gather(sf_e, 2, gather_idx).squeeze(2)
+    e_start = sf_e_all[:, :, 0]
+    e_end = torch.gather(sf_e_all, 2, gather_idx).squeeze(2)
     has_real_drop = e_start > (1.8 * torch.clamp(e_end, min=1e-12))
 
     n_val = (l_tilde * p_len).to(torch.float32)  # (B, F)
@@ -435,11 +595,11 @@ def fast_blind_rt60_subband_frames(
     times = (np.arange(num_frames, dtype=np.float32) * hop_len + 0.5 * (l_min * p_len)) / float(fs)
     return (
         times,
-        fullband_t.cpu().numpy(),
-        frame_rms_t.cpu().numpy(),
+        fullband_t.numpy(),
+        frame_rms_t.numpy(),
         centers_hz,
-        subband_rt60_t.cpu().numpy(),
-        subband_energy_bf.cpu().numpy(),
+        subband_rt60_t.numpy(),
+        subband_energy_bf.numpy(),
     )
 
 

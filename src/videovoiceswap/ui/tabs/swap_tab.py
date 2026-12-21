@@ -778,20 +778,26 @@ class SwapTab(QWidget):
 
     def refresh_markers(self, markers: list[VoiceMarker]) -> None:
         self._markers = list(markers)
+        self.marker_list.setUpdatesEnabled(False)
         self.marker_list.blockSignals(True)
-        self.marker_list.clear()
-        visuals: list[VisualMarker] = []
-        total_marked_s = 0.0
-        for m in markers:
-            total_marked_s += m.duration_s
-            self.marker_list.addItem(
-                QListWidgetItem(
-                    f"{m.label}: {format_timecode(m.start_s)} – {format_timecode(m.end_s)} ({m.duration_s:.1f}s)"
+        try:
+            self.marker_list.clear()
+            visuals: list[VisualMarker] = []
+            total_marked_s = 0.0
+            for m in markers:
+                total_marked_s += m.duration_s
+                self.marker_list.addItem(
+                    QListWidgetItem(
+                        f"{m.label}: {format_timecode(m.start_s)} – {format_timecode(m.end_s)} ({m.duration_s:.1f}s)"
+                    )
                 )
-            )
-            color = QColor(34, 197, 94, 90) if "Speaker" in m.label else QColor(245, 158, 11, 90)
-            visuals.append(VisualMarker(m.start_s, m.end_s, color, m.label))
-        self.marker_list.blockSignals(False)
+                color = (
+                    QColor(34, 197, 94, 90) if "Speaker" in m.label else QColor(245, 158, 11, 90)
+                )
+                visuals.append(VisualMarker(m.start_s, m.end_s, color, m.label))
+        finally:
+            self.marker_list.blockSignals(False)
+            self.marker_list.setUpdatesEnabled(True)
         self.waveform.set_visual_markers(visuals)
 
         dur = self.waveform.duration_sec

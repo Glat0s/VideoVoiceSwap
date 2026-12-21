@@ -59,6 +59,8 @@ def run_one_click_auto_pipeline(
     auto_clean_target: bool = True,
     auto_detect_scenes: bool = True,
     auto_match_acoustics: bool = True,
+    preseparated_vocals_path: Path | None = None,
+    preseparated_background_path: Path | None = None,
     progress_callback: ProgressCallback | None = None,
     log_callback: LogCallback | None = None,
     cancel_event: threading.Event | None = None,
@@ -106,10 +108,13 @@ def run_one_click_auto_pipeline(
         target_voice_path=effective_target,
         markers=effective_markers,
         params=vc_params,
+        preseparated_vocals_path=preseparated_vocals_path,
+        preseparated_background_path=preseparated_background_path,
         progress_callback=lambda v, d: _progress(8 + int(v * 0.47), f"Auto 2/5 VC: {d}"),
         log_callback=log_callback,
         cancel_event=cancel_event,
     )
+    partial_ranges = None if swap_res.used_isolated_vocals else (swap_res.converted_ranges or None)
 
     # 3. Automatic Scene Detection + Adaptive Speech2RIR Acoustic Tracking (55% -> 72%)
     _check_cancel()
@@ -141,7 +146,9 @@ def run_one_click_auto_pipeline(
                 scene_cuts_s=scene_cuts,
                 use_scene_cuts=len(scene_cuts) > 0,
                 acoustic_tracking=tracking,
-                preseparated_vocals_path=swap_res.separated_vocals_path,
+                preseparated_vocals_path=(
+                    swap_res.separated_vocals_path or preseparated_vocals_path
+                ),
                 swapped_audio_path=swap_res.swapped_audio_path,
                 progress_callback=lambda v, d: _progress(
                     60 + int(v * 0.12), f"Auto 3/5 Acoustics: {d}"
@@ -170,6 +177,7 @@ def run_one_click_auto_pipeline(
         global_s2r_wet_mix_pct=22,
         smooth_morphing=tracking.smooth_morphing,
         morph_crossfade_ms=tracking.morph_crossfade_ms,
+        converted_voice_ranges=partial_ranges,
         progress_callback=lambda v, d: _progress(72 + int(v * 0.08), f"Auto 4/5 Mix: {d}"),
         cancel_event=cancel_event,
     )
@@ -187,9 +195,11 @@ def run_one_click_auto_pipeline(
         global_s2r_rir_path=None,
         global_s2r_wet_mix_pct=22,
         demucs_params=demucs_params,
-        preseparated_background_path=swap_res.separated_background_path,
+        preseparated_background_path=swap_res.separated_background_path or preseparated_background_path,
         smooth_morphing=tracking.smooth_morphing,
         morph_crossfade_ms=tracking.morph_crossfade_ms,
+        converted_voice_ranges=partial_ranges,
+        model_manager=model_manager,
         progress_callback=lambda v, d: _progress(80 + int(v * 0.20), f"Auto 5/5 Export: {d}"),
         log_callback=log_callback,
         cancel_event=cancel_event,

@@ -5,7 +5,7 @@ from __future__ import annotations
 import gc
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import Any
 
 import torch
@@ -72,6 +72,43 @@ class ModelManager:
             clear_vram()
             if keys:
                 logger.info("Unloaded all models (%s) and cleared VRAM.", ", ".join(keys))
+
+    def ensure_vram_headroom(
+        self,
+        min_free_gb: float = 6.0,
+        *,
+        keep_keys: Collection[str] | None = None,
+    ) -> list[str]:
+        """Unload idle cached GPU models when available VRAM falls below ``min_free_gb``."""
+        if not torch.cuda.is_available():
+            return []
+        keep: frozenset[str] = frozenset(keep_keys) if keep_keys is not None else frozenset()
+        with self._lock:
+            candidates = [k for k in self._models if k not in keep]
+            if not candidates:
+                return []
+            try:
+                free_b, _ = torch.cuda.mem_get_info(0)
+                free_gb = free_b / (1024**3)
+            except Exception:
+                return []
+            if free_gb >= min_free_gb:
+                return []
+            unloaded: list[str] = []
+            for key in candidates:
+                obj = self._models.pop(key, None)
+                if obj is not None:
+                    self._release_object(obj)
+                    unloaded.append(key)
+            clear_vram()
+            if unloaded:
+                logger.info(
+                    "Freed idle GPU model(s) (%s) for VRAM headroom (had %.1f GiB free < %.1f GiB).",
+                    ", ".join(unloaded),
+                    free_gb,
+                    min_free_gb,
+                )
+            return unloaded
 
     @staticmethod
     def _release_object(obj: Any) -> None:

@@ -70,15 +70,16 @@ class MelSpectrogram(nn.Module):
         self.register_buffer("hann_window", hann_window)
 
     def forward(self, y):
+        pad_amount = int((self.n_fft - self.hop_size) / 2)
+        pad_mode = "reflect" if pad_amount < y.shape[-1] else "constant"
         y = torch.nn.functional.pad(
             y.unsqueeze(1),
-            (
-                int((self.n_fft - self.hop_size) / 2),
-                int((self.n_fft - self.hop_size) / 2),
-            ),
-            mode="reflect",
+            (pad_amount, pad_amount),
+            mode=pad_mode,
         )
         y = y.squeeze(1)
+        if not self.center and y.shape[-1] < self.n_fft:
+            y = torch.nn.functional.pad(y, (0, self.n_fft - y.shape[-1]), mode="constant")
         spec = torch.stft(
             y,
             self.n_fft,

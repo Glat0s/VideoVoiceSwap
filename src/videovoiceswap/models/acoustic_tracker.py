@@ -290,6 +290,28 @@ def select_medoid_rir(
     return best, med_rt60, med_drr
 
 
+def _select_active_stereo_slice(
+    stereo_seg: np.ndarray, sr: int, max_duration_s: float = 20.0
+) -> np.ndarray:
+    """Return the highest-energy contiguous stereo slice up to ``max_duration_s``."""
+    target_samples = int(round(max_duration_s * sr))
+    n = stereo_seg.shape[0]
+    if n <= target_samples or target_samples <= 0 or sr <= 0:
+        return stereo_seg
+    step = max(1, sr // 4)
+    win_steps = max(1, target_samples // step)
+    num_blocks = n // step
+    if num_blocks <= win_steps:
+        return stereo_seg[:target_samples]
+    mono = np.mean(stereo_seg[: num_blocks * step], axis=1, dtype=np.float32)
+    block_e = np.mean(mono.reshape(num_blocks, step) ** 2, axis=1)
+    cs = np.concatenate(([0.0], np.cumsum(block_e)))
+    best = int(np.argmax(cs[win_steps:] - cs[:-win_steps]))
+    start = best * step
+    end = min(n, start + target_samples)
+    return stereo_seg[start:end]
+
+
 def _build_window_starts(duration_s: float, win_s: float, hop_s: float, max_w: int) -> np.ndarray:
     max_start_s = max(0.0, duration_s - win_s)
     eff_hop = max(0.5, hop_s)
@@ -401,7 +423,16 @@ def analyze_acoustic_trajectory(
     fs_mle = 16000
     audio_16k = resample_audio(mono, sr, fs_mle) if sr != fs_mle else mono
     tf, rtf, rmsf, sb_centers, sb_rt60, _sb_energy = fast_blind_rt60_subband_frames(
-        audio_16k, fs=fs_mle, hop_s=0.05, denoise=True
+        audio_16k,
+        fs=fs_mle,
+        hop_s=0.05,
+        denoise=True,
+        progress_callback=(
+            (lambda pct, msg: progress_callback(8 + int(pct * 0.25), msg))
+            if progress_callback
+            else None
+        ),
+        cancel_event=cancel_event,
     )
 
     mle_win_s = 2.5
@@ -584,13 +615,17 @@ def analyze_acoustic_trajectory(
             )
 
             # Measure stereo spatial width & speaker pan balance for this segment
+            # (capped to the most active 20s slice so multi-hour segments stay fast & low-RAM)
             seg_stereo_width = 0.70
             seg_stereo_pan = 0.0
             if stereo_raw is not None:
                 st_s = max(0, int(round(seg_start * sr)))
                 st_e = min(stereo_raw.shape[0], int(round(seg_end * sr)))
                 if st_e > st_s + 512:
-                    seg_st = estimate_stereo_cdr_and_spatial(stereo_raw[st_s:st_e], sr)
+                    st_slice = _select_active_stereo_slice(
+                        stereo_raw[st_s:st_e], sr, max_duration_s=20.0
+                    )
+                    seg_st = estimate_stereo_cdr_and_spatial(st_slice, sr)
                     if seg_st.is_true_stereo:
                         seg_stereo_width = seg_st.stereo_width
                         seg_stereo_pan = seg_st.pan_balance

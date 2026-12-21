@@ -16,12 +16,13 @@ from videovoiceswap.config import AppConfig
 from videovoiceswap.domain.markers import RirMarker, RirMode, SegmentEffects, SimulatedRirParams
 from videovoiceswap.domain.params import AcousticTrackingParams, SceneDetectParams
 from videovoiceswap.models.acoustic_tracker import AcousticProfile, analyze_acoustic_trajectory
-from videovoiceswap.models.manager import LogCallback, ModelManager, ProgressCallback
+from videovoiceswap.models.manager import LogCallback, ModelManager, ProgressCallback, clear_vram
 from videovoiceswap.models.rt60 import (
     drr_to_wet_mix,
     estimate_rt60_blind_array,
     estimate_rt60_subband_array,
     estimate_speech_drr_proxy,
+    select_active_speech_window,
 )
 from videovoiceswap.models.scenedetect import SCENEDETECT_AVAILABLE, detect_scene_cuts
 from videovoiceswap.models.speech2rir import Speech2RIRRunner, calibrate_rir_to_target_rt60
@@ -72,8 +73,9 @@ def _measure_swapped_baseline(swapped_path: Path) -> tuple[float | None, float |
     """Quickly measure swapped voice's own baseline (RT60, DRR) for double-reverb prevention."""
     try:
         swp, swp_sr = load_audio(swapped_path, mono=True)
-        rt60 = estimate_rt60_blind_array(swp, swp_sr)
-        swp_8k = resample_audio(swp, swp_sr, 8000) if swp_sr != 8000 else swp
+        active = select_active_speech_window(swp, swp_sr, target_duration_s=15.0)
+        rt60 = estimate_rt60_blind_array(active, swp_sr)
+        swp_8k = resample_audio(active, swp_sr, 8000) if swp_sr != 8000 else active
         drr = estimate_speech_drr_proxy(swp_8k, fs=8000)
         return rt60, drr
     except Exception:
@@ -107,6 +109,7 @@ def run_global_s2r_pipeline(
     runner = s2r_runner
     managed = False
     if runner is None:
+        model_manager.ensure_vram_headroom(min_free_gb=4.0)
         runner = Speech2RIRRunner(config)
         model_manager.set("speech2rir", runner)
         managed = True
@@ -179,6 +182,7 @@ def run_global_s2r_pipeline(
     finally:
         if managed:
             model_manager.unload("speech2rir")
+        clear_vram()
 
 
 def run_auto_rir_pipeline(
@@ -227,6 +231,7 @@ def run_auto_rir_pipeline(
     runner = s2r_runner
     managed = False
     if runner is None:
+        model_manager.ensure_vram_headroom(min_free_gb=4.0)
         runner = Speech2RIRRunner(config)
         model_manager.set("speech2rir", runner)
         managed = True
@@ -269,6 +274,7 @@ def run_auto_rir_pipeline(
     finally:
         if managed:
             model_manager.unload("speech2rir")
+        clear_vram()
 
 
 def run_adaptive_auto_rir_pipeline(
@@ -367,6 +373,7 @@ def run_adaptive_auto_rir_pipeline(
     runner = s2r_runner
     managed = False
     if runner is None:
+        model_manager.ensure_vram_headroom(min_free_gb=4.0)
         runner = Speech2RIRRunner(config)
         model_manager.set("speech2rir", runner)
         managed = True
@@ -483,3 +490,4 @@ def run_adaptive_auto_rir_pipeline(
     finally:
         if managed:
             model_manager.unload("speech2rir")
+        clear_vram()
