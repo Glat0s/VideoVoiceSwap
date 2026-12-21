@@ -63,19 +63,30 @@ class SwapTab(QWidget):
     applySpeakerRequested = Signal(str)
     applySpeakersRequested = Signal(list)
     swapVoiceRequested = Signal()
+    hfTokenSaved = Signal(str, bool)  # (token, remember_across_restarts)
+    hfTokenCleared = Signal()
+    rememberHfTokenToggled = Signal(bool)
 
     def __init__(
         self,
         pyannote_available: bool,
         initial_hf_token: str = "",
+        hf_token_source: str = "",
+        remember_hf_token: bool = True,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._markers: list[VoiceMarker] = []
-        self._build_ui(pyannote_available, initial_hf_token)
+        self._stored_hf_token: str = ""
+        self._hf_token_source: str = ""
+        self._build_ui(pyannote_available, remember_hf_token=remember_hf_token)
         self._connect_signals()
+        if initial_hf_token.strip():
+            self.set_stored_hf_token(initial_hf_token.strip(), source=hf_token_source or "env")
+        else:
+            self._update_hf_token_placeholder()
 
-    def _build_ui(self, pyannote_available: bool, initial_hf_token: str) -> None:
+    def _build_ui(self, pyannote_available: bool, *, remember_hf_token: bool = True) -> None:
         root = QHBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -201,15 +212,36 @@ class SwapTab(QWidget):
         diar_grid.setHorizontalSpacing(6)
 
         diar_grid.addWidget(QLabel("HF Token:"), 0, 0)
-        self.hf_token_edit = QLineEdit(initial_hf_token)
+        token_row = QHBoxLayout()
+        token_row.setSpacing(4)
+        self.hf_token_edit = QLineEdit()
         self.hf_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.hf_token_edit.setPlaceholderText("Loaded from .env HF_TOKEN or paste hf_... token")
+        self.hf_token_edit.setPlaceholderText("Paste hf_... token (kept hidden once saved)")
         self.hf_token_edit.setToolTip(
-            "Your Hugging Face User Access Token (hf_...). Can also be stored in `.env` as HF_TOKEN."
+            "Paste your Hugging Face Access Token (hf_...). Once saved (or after clicking Detect Speakers), "
+            "this box clears automatically so the token stays completely hidden on screen while remaining active."
         )
-        diar_grid.addWidget(self.hf_token_edit, 0, 1, 1, 3)
+        self.save_hf_token_btn = QPushButton("Save")
+        self.save_hf_token_btn.setToolTip(
+            "Store the pasted HF token and immediately clear the input box so it is never shown on screen."
+        )
+        self.clear_hf_token_btn = QPushButton("Clear")
+        self.clear_hf_token_btn.setEnabled(False)
+        self.clear_hf_token_btn.setToolTip("Remove the saved Hugging Face token.")
+        token_row.addWidget(self.hf_token_edit, 1)
+        token_row.addWidget(self.save_hf_token_btn)
+        token_row.addWidget(self.clear_hf_token_btn)
+        diar_grid.addLayout(token_row, 0, 1, 1, 3)
 
-        diar_grid.addWidget(QLabel("Pipeline:"), 1, 0)
+        self.remember_hf_token_cb = QCheckBox("Remember HF token across restarts (kept hidden)")
+        self.remember_hf_token_cb.setChecked(remember_hf_token)
+        self.remember_hf_token_cb.setToolTip(
+            "Saves your Hugging Face token in local user settings (encoded) so you don't have to paste it "
+            "again on next launch. The token is never displayed in the UI or written to project files."
+        )
+        diar_grid.addWidget(self.remember_hf_token_cb, 1, 1, 1, 3)
+
+        diar_grid.addWidget(QLabel("Pipeline:"), 2, 0)
         self.diar_model_combo = QComboBox()
         self.diar_model_combo.addItem(
             "pyannote 3.1 (ResNet34-LM — Recommended)", "pyannote/speaker-diarization-3.1"
@@ -222,9 +254,9 @@ class SwapTab(QWidget):
             "• 3.1 uses WeSpeaker ResNet34-LM embeddings and works with installed pyannote.audio 3.4.\n"
             "• community-1 requires pyannote.audio >= 4.0."
         )
-        diar_grid.addWidget(self.diar_model_combo, 1, 1, 1, 3)
+        diar_grid.addWidget(self.diar_model_combo, 2, 1, 1, 3)
 
-        diar_grid.addWidget(QLabel("Speakers:"), 2, 0)
+        diar_grid.addWidget(QLabel("Speakers:"), 3, 0)
         self.speaker_count_mode_combo = QComboBox()
         self.speaker_count_mode_combo.addItem("Auto", "auto")
         self.speaker_count_mode_combo.addItem("Exact count", "exact")
@@ -235,30 +267,30 @@ class SwapTab(QWidget):
             "• Exact count: Best when you know how many people speak (e.g., 2 in an interview).\n"
             "• Range (Min–Max): Caps the maximum speaker count (e.g., 1–4)."
         )
-        diar_grid.addWidget(self.speaker_count_mode_combo, 2, 1)
+        diar_grid.addWidget(self.speaker_count_mode_combo, 3, 1)
 
         self.exact_speakers_spin = QSpinBox()
         self.exact_speakers_spin.setRange(1, 20)
         self.exact_speakers_spin.setValue(2)
         self.exact_speakers_spin.setPrefix("N=")
         self.exact_speakers_spin.setToolTip("Exact number of speakers in the video.")
-        diar_grid.addWidget(self.exact_speakers_spin, 2, 2)
+        diar_grid.addWidget(self.exact_speakers_spin, 3, 2)
 
         self.min_speakers_spin = QSpinBox()
         self.min_speakers_spin.setRange(1, 20)
         self.min_speakers_spin.setValue(1)
         self.min_speakers_spin.setPrefix("Min ")
         self.min_speakers_spin.setToolTip("Minimum expected number of speakers.")
-        diar_grid.addWidget(self.min_speakers_spin, 2, 2)
+        diar_grid.addWidget(self.min_speakers_spin, 3, 2)
 
         self.max_speakers_spin = QSpinBox()
         self.max_speakers_spin.setRange(1, 20)
         self.max_speakers_spin.setValue(4)
         self.max_speakers_spin.setPrefix("Max ")
         self.max_speakers_spin.setToolTip("Maximum allowed speakers (prevents phantom extra IDs).")
-        diar_grid.addWidget(self.max_speakers_spin, 2, 3)
+        diar_grid.addWidget(self.max_speakers_spin, 3, 3)
 
-        diar_grid.addWidget(QLabel("Merge Sensitivity:"), 3, 0)
+        diar_grid.addWidget(QLabel("Merge Sensitivity:"), 4, 0)
         self.cluster_threshold_slider = QSlider(Qt.Orientation.Horizontal)
         self.cluster_threshold_slider.setRange(65, 90)
         self.cluster_threshold_slider.setValue(78)
@@ -268,8 +300,8 @@ class SwapTab(QWidget):
             "Lower values (0.68–0.72) separate very similar voices."
         )
         self.cluster_threshold_label = QLabel("0.78")
-        diar_grid.addWidget(self.cluster_threshold_slider, 3, 1, 1, 2)
-        diar_grid.addWidget(self.cluster_threshold_label, 3, 3)
+        diar_grid.addWidget(self.cluster_threshold_slider, 4, 1, 1, 2)
+        diar_grid.addWidget(self.cluster_threshold_label, 4, 3)
         diar_layout.addLayout(diar_grid)
 
         self.diar_isolate_vocals_cb = QCheckBox(
@@ -514,6 +546,11 @@ class SwapTab(QWidget):
             lambda item: self.markerDoubleClicked.emit(self.marker_list.row(item))
         )
 
+        self.hf_token_edit.returnPressed.connect(self.commit_typed_hf_token)
+        self.hf_token_edit.textChanged.connect(lambda _t: self._update_hf_token_placeholder())
+        self.save_hf_token_btn.clicked.connect(self.commit_typed_hf_token)
+        self.clear_hf_token_btn.clicked.connect(self._on_clear_hf_token_clicked)
+        self.remember_hf_token_cb.toggled.connect(self.rememberHfTokenToggled)
         self.diar_model_combo.currentIndexChanged.connect(self._refresh_hf_terms_links)
         self.speaker_count_mode_combo.currentIndexChanged.connect(self._update_speaker_count_ui)
         self.cluster_threshold_slider.valueChanged.connect(
@@ -545,6 +582,54 @@ class SwapTab(QWidget):
         self._update_speaker_count_ui()
         # Initialize default engine (Seed-VC v1 44.1 kHz Singing) and contextual controls
         self.set_vc_params(VCParams())
+
+    def _update_hf_token_placeholder(self) -> None:
+        if self._stored_hf_token:
+            if self._hf_token_source == "saved":
+                self.hf_token_edit.setPlaceholderText(
+                    "Saved HF token active (hidden) — paste new token to replace"
+                )
+            elif self._hf_token_source == "env":
+                self.hf_token_edit.setPlaceholderText(
+                    "HF_TOKEN active from .env (hidden) — paste token to override"
+                )
+            else:
+                self.hf_token_edit.setPlaceholderText(
+                    "Session HF token active (hidden) — paste new token to replace"
+                )
+        else:
+            self.hf_token_edit.setPlaceholderText("Paste hf_... token (kept hidden once saved)")
+        self.clear_hf_token_btn.setEnabled(bool(self._stored_hf_token or self.hf_token_edit.text()))
+
+    def set_stored_hf_token(self, token: str, source: str = "saved") -> None:
+        """Store HF token internally while keeping the input field completely empty/hidden."""
+        cleaned = token.strip()
+        self._stored_hf_token = cleaned
+        self._hf_token_source = source if cleaned else ""
+        self.hf_token_edit.clear()
+        self._update_hf_token_placeholder()
+
+    def get_hf_token(self) -> str:
+        """Return typed token if present, otherwise the hidden stored token."""
+        typed = self.hf_token_edit.text().strip()
+        return typed if typed else self._stored_hf_token
+
+    def commit_typed_hf_token(self) -> str:
+        """Move any typed token into hidden storage, clear the field, and emit hfTokenSaved."""
+        typed = self.hf_token_edit.text().strip()
+        if typed:
+            remember = self.remember_hf_token_cb.isChecked()
+            self.set_stored_hf_token(typed, source="saved" if remember else "session")
+            self.hfTokenSaved.emit(typed, remember)
+            return typed
+        return self._stored_hf_token
+
+    def _on_clear_hf_token_clicked(self) -> None:
+        self._stored_hf_token = ""
+        self._hf_token_source = ""
+        self.hf_token_edit.clear()
+        self._update_hf_token_placeholder()
+        self.hfTokenCleared.emit()
 
     def _refresh_hf_terms_links(self) -> None:
         model_id = str(self.diar_model_combo.currentData() or "pyannote/speaker-diarization-3.1")

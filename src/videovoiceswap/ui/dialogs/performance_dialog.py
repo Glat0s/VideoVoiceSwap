@@ -247,6 +247,27 @@ class PerformanceDialog(QDialog):
             "Disable if you prefer to draw manual markers or run Speaker Diarization from an empty list."
         )
         load_layout.addWidget(self.auto_mark_full_cb)
+
+        self.remember_last_files_cb = QCheckBox(
+            "Remember last source video, target voice, and output folder on startup"
+        )
+        self.remember_last_files_cb.setChecked(auto_cfg.remember_last_files)
+        self.remember_last_files_cb.setToolTip(
+            "Automatically restores your last Target Voice, Output Folder, and Source Video when reopening "
+            "the app (as long as those files still exist on disk)."
+        )
+        load_layout.addWidget(self.remember_last_files_cb)
+
+        self.privacy_mask_paths_cb = QCheckBox(
+            "Privacy Mode: hide video, target voice, and folder names in the UI"
+        )
+        self.privacy_mask_paths_cb.setChecked(auto_cfg.privacy_mask_paths)
+        self.privacy_mask_paths_cb.setToolTip(
+            "Masks file names and paths in Project Files, the output bar, and status logs so you can "
+            "keep your last video/voice loaded while sharing screenshots or recording your screen.\n"
+            "(Saved Hugging Face tokens are always kept hidden automatically.)"
+        )
+        load_layout.addWidget(self.privacy_mask_paths_cb)
         layout.addWidget(load_group)
 
         # Group 2: Voice Conversion & Audio Cleanup Defaults
@@ -428,4 +449,6 @@ class PerformanceDialog(QDialog):
             auto_match_loudness=self.auto_match_loudness_cb.isChecked(),
             auto_advance_tabs=self.auto_advance_tabs_cb.isChecked(),
             auto_unload_models=self.auto_unload_models_cb.isChecked(),
+            remember_last_files=self.remember_last_files_cb.isChecked(),
+            privacy_mask_paths=self.privacy_mask_paths_cb.isChecked(),
         )

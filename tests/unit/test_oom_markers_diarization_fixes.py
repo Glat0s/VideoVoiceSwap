@@ -434,6 +434,12 @@ def test_portable_installers_and_platform_requirements_integrity() -> None:
     mac_sh = (root / "scripts" / "start_portable_mac.sh").read_text(encoding="utf-8")
     for text in (win_bat, linux_sh, mac_sh):
         assert "https://github.com/Glat0s/VideoVoiceSwap" in text
+        assert "UV_HTTP_TIMEOUT" in text
+        assert "UV_PYTHON_INSTALL_BIN" in text
+    assert "ffmpeg-9.1-essentials_build.zip" in win_bat
+    assert "MinGit-2.51.0-64-bit.zip" in win_bat
     assert "--index-strategy unsafe-best-match" in win_bat
     assert "--index-strategy unsafe-best-match" in linux_sh
+    assert "BtbN/FFmpeg-Builds" in linux_sh
     assert "PYTORCH_ENABLE_MPS_FALLBACK=1" in mac_sh
+    assert "xcode-select -p" in mac_sh

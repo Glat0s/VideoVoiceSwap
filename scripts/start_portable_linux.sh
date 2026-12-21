@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # ===================================================================
 #  VideoVoiceSwap Studio - Portable Installer & Launcher (Linux)
-#  Place this file in any new folder, run:
+#  Place this file in any new empty folder, then run:
 #      chmod +x start_portable_linux.sh && ./start_portable_linux.sh
-#  Installs uv, Python 3.12, FFmpeg, CUDA/CPU deps, and VideoVoiceSwap
-#  completely inside this folder.
+#  Installs uv, Python 3.12, latest static FFmpeg, CUDA/CPU deps,
+#  and VideoVoiceSwap completely inside this folder.
 # ===================================================================
 
 set -euo pipefail
+
+# Isolate from any host virtualenvs, conda, or parent git repositories
+unset VIRTUAL_ENV PYTHONHOME PYTHONPATH CONDA_PREFIX CONDA_DEFAULT_ENV GIT_DIR GIT_WORK_TREE
 
 BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_URL="https://github.com/Glat0s/VideoVoiceSwap.git"
@@ -19,11 +22,16 @@ UV_DIR="${PORTABLE_DIR}/uv"
 UV_EXE="${UV_DIR}/uv"
 export UV_CACHE_DIR="${PORTABLE_DIR}/uv-cache"
 export UV_PYTHON_INSTALL_DIR="${PORTABLE_DIR}/python"
+export UV_PYTHON_INSTALL_BIN="0"
 export UV_LINK_MODE="copy"
+export UV_HTTP_TIMEOUT="300"
+export UV_HTTP_RETRIES="5"
+export UV_CONCURRENT_DOWNLOADS="4"
 
 VENV_DIR="${PORTABLE_DIR}/venv"
 VENV_PYTHON="${VENV_DIR}/bin/python"
 FFMPEG_DIR="${PORTABLE_DIR}/ffmpeg"
+FFMPEG_BIN="${FFMPEG_DIR}/bin"
 CONFIG_FILE="${BASE_DIR}/portable.cfg"
 NEEDS_INSTALL=0
 
@@ -38,11 +46,11 @@ ARCH="$(uname -m)"
 case "${ARCH}" in
     x86_64|amd64)
         UV_ARCH="x86_64-unknown-linux-gnu"
-        FFMPEG_URL="https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz"
+        FFMPEG_URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
         ;;
     aarch64|arm64)
         UV_ARCH="aarch64-unknown-linux-gnu"
-        FFMPEG_URL="https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-arm64-static.tar.xz"
+        FFMPEG_URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linuxarm64-gpl.tar.xz"
         ;;
     *)
         echo "[ERROR] Unsupported Linux architecture: ${ARCH}" >&2
@@ -81,6 +89,9 @@ if [[ -z "${BRANCH}" ]]; then
 fi
 
 if [[ "${1:-}" == "cu132" || "${1:-}" == "cu128" || "${1:-}" == "cpu" ]]; then
+    if [[ -z "${GPU_MODE}" ]]; then
+        echo "GPU_MODE=${1}" >> "${CONFIG_FILE}"
+    fi
     GPU_MODE="${1}"
 fi
 
@@ -143,19 +154,21 @@ else
 fi
 
 # --- Self-update check for launcher script ---
-SCRIPT_PATH="$(realpath "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
-REMOTE_SH="${PORTABLE_DIR}/start_portable_linux.sh.new"
-if download_file "https://github.com/Glat0s/VideoVoiceSwap/releases/latest/download/start_portable_linux.sh" "${REMOTE_SH}" 2>/dev/null; then
-    if ! cmp -s "${SCRIPT_PATH}" "${REMOTE_SH}"; then
-        read -r -p "A newer version of start_portable_linux.sh is available. Update now? [y/N]: " REPLY
-        if [[ "${REPLY}" =~ ^[Yy]$ ]]; then
-            chmod +x "${REMOTE_SH}"
-            mv -f "${REMOTE_SH}" "${SCRIPT_PATH}"
-            echo "Launcher updated - restarting..."
-            exec "${SCRIPT_PATH}" "$@"
+if [[ "${VVS_SKIP_SELF_UPDATE:-0}" != "1" ]]; then
+    SCRIPT_PATH="$(realpath "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASE_DIR}/$(basename "${BASH_SOURCE[0]}")")"
+    REMOTE_SH="${PORTABLE_DIR}/start_portable_linux.sh.new"
+    if download_file "https://github.com/Glat0s/VideoVoiceSwap/releases/latest/download/start_portable_linux.sh" "${REMOTE_SH}" 2>/dev/null; then
+        if ! cmp -s "${SCRIPT_PATH}" "${REMOTE_SH}"; then
+            read -r -p "A newer version of start_portable_linux.sh is available. Update now? [y/N]: " REPLY
+            if [[ "${REPLY}" =~ ^[Yy]$ ]]; then
+                chmod +x "${REMOTE_SH}"
+                mv -f "${REMOTE_SH}" "${SCRIPT_PATH}"
+                echo "Launcher updated - restarting..."
+                exec "${SCRIPT_PATH}" "$@"
+            fi
         fi
+        rm -f "${REMOTE_SH}"
     fi
-    rm -f "${REMOTE_SH}"
 fi
 
 # --- Step 3: Portable uv ---
@@ -178,8 +191,8 @@ if [[ ! -x "${VENV_PYTHON}" ]]; then
 fi
 
 if [[ "${NEEDS_INSTALL}" -eq 0 ]]; then
-    if ! "${VENV_PYTHON}" -c "import PySide6" >/dev/null 2>&1; then
-        echo "Incomplete environment detected - reinstalling dependencies..."
+    if ! "${VENV_PYTHON}" -c "import PySide6, torch, videovoiceswap" >/dev/null 2>&1; then
+        echo "Incomplete environment detected - installing remaining dependencies..."
         NEEDS_INSTALL=1
     fi
 fi
@@ -201,38 +214,49 @@ if [[ "${NEEDS_INSTALL}" -eq 1 ]]; then
     popd >/dev/null
 fi
 
-# --- Portable FFmpeg (uses system ffmpeg if present, else downloads static build) ---
+# --- Portable Static FFmpeg (BtbN latest GPL build, with static-ffmpeg / system fallback) ---
 FFMPEG_EXTRA_PATH=""
-if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
-    if [[ ! -x "${FFMPEG_DIR}/ffmpeg" ]]; then
-        echo "[5/5] Downloading portable static FFmpeg..."
-        FF_TAR="${PORTABLE_DIR}/ffmpeg.tar.xz"
-        if download_file "${FFMPEG_URL}" "${FF_TAR}" 2>/dev/null; then
-            mkdir -p "${FFMPEG_DIR}"
-            tar -xJf "${FF_TAR}" -C "${FFMPEG_DIR}" --strip-components=1
+if [[ ! -x "${FFMPEG_BIN}/ffmpeg" || ! -x "${FFMPEG_BIN}/ffprobe" ]]; then
+    echo "[5/5] Setting up portable FFmpeg..."
+    FF_TAR="${PORTABLE_DIR}/ffmpeg.tar.xz"
+    if command -v xz >/dev/null 2>&1 && download_file "${FFMPEG_URL}" "${FF_TAR}" 2>/dev/null; then
+        rm -rf "${FFMPEG_DIR}"
+        mkdir -p "${FFMPEG_DIR}"
+        if tar -xJf "${FF_TAR}" -C "${FFMPEG_DIR}" --strip-components=1 2>/dev/null; then
             rm -f "${FF_TAR}"
         else
-            echo "      Static download unavailable; installing static-ffmpeg into portable venv..."
-            "${UV_EXE}" pip install --python "${VENV_PYTHON}" static-ffmpeg
-            STATIC_FF_DIR="$("${VENV_PYTHON}" -c "import os, static_ffmpeg.run as r; p, _ = r.get_or_fetch_platform_executables_else_raise(); print(os.path.dirname(p))")"
-            FFMPEG_EXTRA_PATH="${STATIC_FF_DIR}"
+            rm -rf "${FFMPEG_DIR}" "${FF_TAR}"
         fi
-    fi
-    if [[ -x "${FFMPEG_DIR}/ffmpeg" ]]; then
-        FFMPEG_EXTRA_PATH="${FFMPEG_DIR}"
     fi
 fi
 
+if [[ -x "${FFMPEG_BIN}/ffmpeg" && -x "${FFMPEG_BIN}/ffprobe" ]]; then
+    FFMPEG_EXTRA_PATH="${FFMPEG_BIN}"
+elif command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
+    FFMPEG_EXTRA_PATH=""
+else
+    echo "      Static FFmpeg archive unavailable; installing static-ffmpeg into portable venv..."
+    "${UV_EXE}" pip install --python "${VENV_PYTHON}" static-ffmpeg
+    FFMPEG_EXTRA_PATH="$("${VENV_PYTHON}" -c "import os, static_ffmpeg.run as r; p, _ = r.get_or_fetch_platform_executables_else_raise(); print(os.path.dirname(p))")"
+fi
+
 # --- Launch VideoVoiceSwap Studio ---
-echo
-echo "Starting VideoVoiceSwap Studio..."
-echo "==================================================================="
-cd "${APP_DIR}"
 if [[ -n "${FFMPEG_EXTRA_PATH}" ]]; then
     export PATH="${FFMPEG_EXTRA_PATH}:${VENV_DIR}/bin:${PATH}"
 else
     export PATH="${VENV_DIR}/bin:${PATH}"
 fi
 export HF_HOME="${APP_DIR}/checkpoints"
+export TORCH_HOME="${APP_DIR}/checkpoints/torch"
 
+if [[ "${VVS_SKIP_LAUNCH:-0}" == "1" ]]; then
+    echo
+    echo "Bootstrap verification complete (VVS_SKIP_LAUNCH=1)."
+    exit 0
+fi
+
+echo
+echo "Starting VideoVoiceSwap Studio..."
+echo "==================================================================="
+cd "${APP_DIR}"
 exec "${VENV_PYTHON}" -m videovoiceswap.main "$@"

@@ -32,6 +32,7 @@ class SetupPanel(QWidget):
     autoProcessRequested = Signal()
     openPerformanceDialogRequested = Signal()
     openAutomationDialogRequested = Signal()
+    privacyModeToggled = Signal(bool)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -63,8 +64,15 @@ class SetupPanel(QWidget):
         self.video_btn.setToolTip(
             "Select the source video file. Audio will be extracted via FFmpeg and full audio auto-marked."
         )
+        self.privacy_btn = QPushButton("Hide Names")
+        self.privacy_btn.setCheckable(True)
+        self.privacy_btn.setToolTip(
+            "Privacy Mode: hide source video, target voice, and output file names/paths on screen "
+            "while keeping them loaded (great for screenshots or screen sharing)."
+        )
         files_grid.addWidget(lbl_vid, 0, 0)
-        files_grid.addWidget(self.video_edit, 0, 1, 1, 2)
+        files_grid.addWidget(self.video_edit, 0, 1)
+        files_grid.addWidget(self.privacy_btn, 0, 2)
         files_grid.addWidget(self.video_btn, 0, 3)
 
         lbl_tgt = QLabel("Target Voice:")
@@ -216,7 +224,18 @@ class SetupPanel(QWidget):
         self.auto_process_btn.clicked.connect(self.autoProcessRequested)
         self.perf_btn.clicked.connect(self.openPerformanceDialogRequested)
         self.auto_prefs_btn.clicked.connect(self.openAutomationDialogRequested)
+        self.privacy_btn.toggled.connect(self._on_privacy_toggled)
         self.quality_combo.currentIndexChanged.connect(self._emit_quality_preset)
+
+    def _on_privacy_toggled(self, checked: bool) -> None:
+        self.privacy_btn.setText("Names Hidden" if checked else "Hide Names")
+        self.privacyModeToggled.emit(checked)
+
+    def set_privacy_mode(self, enabled: bool) -> None:
+        self.privacy_btn.blockSignals(True)
+        self.privacy_btn.setChecked(enabled)
+        self.privacy_btn.setText("Names Hidden" if enabled else "Hide Names")
+        self.privacy_btn.blockSignals(False)
 
     def _emit_quality_preset(self) -> None:
         raw = self.quality_combo.currentData()
