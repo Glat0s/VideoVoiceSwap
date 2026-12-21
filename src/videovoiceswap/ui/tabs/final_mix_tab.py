@@ -108,7 +108,7 @@ class FinalMixTab(QWidget):
         splitter.addWidget(wf_group)
 
         # --- Right: Per-Segment FX Rack, Demucs & Export ---
-        right_group = QGroupBox("Step 3: Segment Polish, Background Mix & Export")
+        right_group = QGroupBox("Step 3: Segment Polish, Background Mix && Export")
         right_layout = QVBoxLayout(right_group)
 
         seg_hdr = QHBoxLayout()
@@ -177,7 +177,7 @@ class FinalMixTab(QWidget):
         self.volume_edit = QLineEdit("0.0")
         self.volume_edit.setToolTip("Fine level trim in decibels (e.g. +2.0 or -1.5 dB).")
         rir_grid.addWidget(self.volume_edit, 4, 1, 1, 2)
-        self.fx_tabs.addTab(rir_tab, "RIR & Volume")
+        self.fx_tabs.addTab(rir_tab, "RIR && Volume")
 
         # FX Tab 1: EQ & Filter
         eq_tab = QWidget()
@@ -241,7 +241,7 @@ class FinalMixTab(QWidget):
         self.gain_label = QLabel("0 dB")
         dyn_grid.addWidget(self.gain_slider, 3, 1)
         dyn_grid.addWidget(self.gain_label, 3, 2)
-        self.fx_tabs.addTab(dyn_tab, "Dynamics & Gain")
+        self.fx_tabs.addTab(dyn_tab, "Dynamics && Gain")
 
         right_layout.addWidget(self.fx_tabs)
 
@@ -254,7 +254,7 @@ class FinalMixTab(QWidget):
         # Studio background preservation (BS-RoFormer 3-stem default + Demucs option)
         demucs_group = QGroupBox("Original Background Preservation (BS-RoFormer / Demucs)")
         demucs_grid = QGridLayout(demucs_group)
-        self.demucs_cb = QCheckBox("Keep Original Video Music, Harmonies & Ambience (Recommended)")
+        self.demucs_cb = QCheckBox("Keep Original Video Music, Harmonies && Ambience (Recommended)")
         self.demucs_cb.setChecked(True)
         self.demucs_cb.setToolTip(
             "Separates background music, backing harmonies, sound effects, and room tone from the "

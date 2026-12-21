@@ -34,7 +34,8 @@ All model weights download automatically from Hugging Face on first use.
   - Detects when a speaker moves closer/farther or when a scene changes (via **PySceneDetect**), smoothly crossfading room acoustics without abrupt cuts.
   - Renders true **stereo decorrelated room reverb** and speaker L/R balance while compensating for any ambience already present in the converted voice so results never sound overly echoey.
 - **Singing-Safe Echo Cleanup & Denoising:** Automatically reduces heavy source reverberation before voice conversion using **WPE linear-prediction dereverberation** for singing/expressive modes (preserving harmonics and vibrato without neural artifacts) and **ClearVoice SE** for noisy spoken dialogue.
-- **Multi-Speaker Diarization:** Optional **pyannote.audio 3.1** integration identifies individual speakers so you can replace just one person in a multi-speaker video.
+- **Synced Video Preview & Marker Playback:** Collapsible/pop-out video player stays locked to the waveforms and A/B audio controls across all 3 steps (plus in-app playback of the exported MP4). Double-clicking any marker or detected speaker plays strictly that clip in sync with the video.
+- **Multi-Speaker Diarization:** Optional **pyannote.audio** integration with BS-RoFormer vocal pre-cleaning, speaker-count bounds, ResNet34-LM cluster consolidation, speaker clip auditioning, and multi-speaker merging.
 - **Fast GPU Acceleration:** Uses CUDA 13.2, BF16/TF32, CUDA Graphs, FlashAttention SDPA, and persistent TensorRT 10 vocoder caching (`checkpoints/tensorrt_engines/`) for rapid conversions, with automatic VRAM cleanup when switching engines.
 - **Broadcast-Ready Export:** Per-segment EQ/compression/reverb tuning, `-1 dBFS` true-peak master limiting, and 256 kbps AAC audio muxed cleanly into the original video stream via FFmpeg.
 
@@ -69,7 +70,13 @@ python main_app.py
 
 ### Optional: Hugging Face Token (Speaker Diarization)
 
-Copy `.env.example` to `.env` and set `HF_TOKEN=...` if you want automatic multi-speaker diarization (requires accepting the terms for [pyannote/speaker-diarization-3.1](https://hf.co/pyannote/speaker-diarization-3.1) and [pyannote/segmentation-3.0](https://hf.co/pyannote/segmentation-3.0)). Setting a token also enables faster Hugging Face model downloads.
+Copy `.env.example` to `.env` and set `HF_TOKEN=...` if you want automatic multi-speaker diarization. For `pyannote/speaker-diarization-3.1`, accept the terms on **all three** gated Hugging Face repositories first:
+
+1. [pyannote/speaker-diarization-3.1](https://huggingface.co/pyannote/speaker-diarization-3.1)
+2. [pyannote/segmentation-3.0](https://huggingface.co/pyannote/segmentation-3.0)
+3. [pyannote/wespeaker-voxceleb-resnet34-LM](https://huggingface.co/pyannote/wespeaker-voxceleb-resnet34-LM)
+
+*(If using `pyannote.audio 4.x` with `community-1`, accept [pyannote/speaker-diarization-community-1](https://huggingface.co/pyannote/speaker-diarization-community-1).)* Setting a free Read token from [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) also enables faster model downloads.
 
 ![hf-accept](assets/hf-accept.png)
 

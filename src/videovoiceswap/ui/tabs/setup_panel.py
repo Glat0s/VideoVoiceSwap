@@ -121,7 +121,7 @@ class SetupPanel(QWidget):
         top_row.addWidget(files_group, 3)
 
         # --- Right Card: Quality Preset & One-Click Auto Pipeline ---
-        express_group = QGroupBox("Smart Quality & Express Export")
+        express_group = QGroupBox("Smart Quality && Express Export")
         express_layout = QVBoxLayout(express_group)
         express_layout.setContentsMargins(6, 4, 6, 4)
         express_layout.setSpacing(5)
@@ -165,7 +165,7 @@ class SetupPanel(QWidget):
         )
         express_layout.addWidget(self.auto_clean_target_cb)
 
-        self.auto_process_btn = QPushButton("One-Click Auto Swap, Match Acoustics & Export")
+        self.auto_process_btn = QPushButton("One-Click Auto Swap, Match Acoustics && Export")
         self.auto_process_btn.setProperty("variant", "express")
         self.auto_process_btn.setToolTip(
             "Automatically executes the full best-quality pipeline in one click:\n"

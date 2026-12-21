@@ -19,7 +19,18 @@ from videovoiceswap.models.acoustic_tracker import (
 )
 from videovoiceswap.models.clearvoice import ClearVoiceRunner
 from videovoiceswap.models.demucs import separate_background_track
-from videovoiceswap.models.diarization import PYANNOTE_AVAILABLE, run_speaker_diarization
+from videovoiceswap.models.diarization import (
+    PYANNOTE_AVAILABLE,
+    PYANNOTE_GATED_MODELS,
+    DiarizationResult,
+    consolidate_speaker_clusters,
+    format_gated_access_error,
+    merge_multiple_speaker_turns,
+    merge_speaker_turns,
+    run_enhanced_speaker_diarization,
+    run_speaker_diarization,
+    select_best_speaker_preview_turn,
+)
 from videovoiceswap.models.manager import ModelManager, clear_vram, get_best_device
 from videovoiceswap.models.rt60 import (
     BLIND_RT60_AVAILABLE,
@@ -58,10 +69,12 @@ __all__ = [
     "BLIND_RT60_AVAILABLE",
     "BSRoformerSeparator",
     "PYANNOTE_AVAILABLE",
+    "PYANNOTE_GATED_MODELS",
     "SCENEDETECT_AVAILABLE",
     "AcousticProfile",
     "AcousticSegmentPlan",
     "ClearVoiceRunner",
+    "DiarizationResult",
     "EstimatedRirResult",
     "HardwareCapabilities",
     "InferenceBackend",
@@ -80,6 +93,7 @@ __all__ = [
     "calibrate_rir_to_target_rt60",
     "clear_vram",
     "configure_torch_acceleration",
+    "consolidate_speaker_clusters",
     "detect_acoustic_change_points",
     "detect_hardware_capabilities",
     "detect_scene_cuts",
@@ -92,6 +106,7 @@ __all__ = [
     "estimate_stereo_cdr_and_spatial",
     "fast_blind_rt60_frames",
     "fast_blind_rt60_subband_frames",
+    "format_gated_access_error",
     "fuse_drr_and_stereo_cdr",
     "get_autocast_dtype",
     "get_best_device",
@@ -99,9 +114,13 @@ __all__ = [
     "maybe_compile_module",
     "measure_drr_db_from_rir",
     "measure_rt60_from_rir",
+    "merge_multiple_speaker_turns",
+    "merge_speaker_turns",
     "postprocess_rir",
+    "run_enhanced_speaker_diarization",
     "run_speaker_diarization",
     "select_active_speech_window",
+    "select_best_speaker_preview_turn",
     "separate_background_track",
     "separate_vocals_and_background",
     "wpe_dereverberate",

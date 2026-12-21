@@ -55,6 +55,7 @@ class RirTab(QWidget):
     addManualRirMarkerRequested = Signal()
     removeRirMarkersRequested = Signal(list)
     clearRirMarkersRequested = Signal()
+    markerSelected = Signal(int)
     markerDoubleClicked = Signal(int)
     generatePreviewRequested = Signal()
 
@@ -82,7 +83,7 @@ class RirTab(QWidget):
         root.addWidget(splitter)
 
         # --- Left: Swapped Audio Waveform + Acoustic Curve + A/B Comparison ---
-        wf_group = QGroupBox("Swapped Audio Timeline & Live Room Echo Curve")
+        wf_group = QGroupBox("Swapped Audio Timeline && Live Room Echo Curve")
         wf_layout = QVBoxLayout(wf_group)
 
         tip = QLabel(
@@ -264,7 +265,9 @@ class RirTab(QWidget):
         easy_layout.addWidget(self._dry_note_label)
 
         # Detected / Active Acoustic Zones List
-        self._zones_header_lbl = QLabel("Detected Acoustic Zones (double-click to listen):")
+        self._zones_header_lbl = QLabel(
+            "Detected Acoustic Zones (double-click plays only that zone):"
+        )
         easy_layout.addWidget(self._zones_header_lbl)
         self.rir_list = QListWidget()
         self.rir_list.setMinimumHeight(80)
@@ -277,10 +280,15 @@ class RirTab(QWidget):
         self._zone_btns_widget = QWidget()
         rm_row = QHBoxLayout(self._zone_btns_widget)
         rm_row.setContentsMargins(0, 0, 0, 0)
+        self.play_zone_btn = QPushButton("Play Zone")
+        self.play_zone_btn.setToolTip(
+            "Play strictly the selected acoustic zone's start–end range in sync with Video Preview."
+        )
         self.remove_btn = QPushButton("Remove Selected")
         self.remove_btn.setToolTip("Delete highlighted acoustic zone(s).")
         self.clear_btn = QPushButton("Clear All")
         self.clear_btn.setToolTip("Remove all acoustic zones.")
+        rm_row.addWidget(self.play_zone_btn)
         rm_row.addWidget(self.remove_btn)
         rm_row.addWidget(self.clear_btn)
         easy_layout.addWidget(self._zone_btns_widget)
@@ -296,7 +304,7 @@ class RirTab(QWidget):
         track_grp = QGroupBox("Adaptive Tracking Tuning")
         track_lay = QVBoxLayout(track_grp)
         track_lay.setSpacing(4)
-        self.auto_acoustic_shifts_cb = QCheckBox("Auto-Track Room & Distance Shifts (RT60 + DRR)")
+        self.auto_acoustic_shifts_cb = QCheckBox("Auto-Track Room && Distance Shifts (RT60 + DRR)")
         self.auto_acoustic_shifts_cb.setChecked(True)
         self.auto_acoustic_shifts_cb.setToolTip(
             "Detects sustained RT60 & speaker-distance (DRR) changes automatically.\n"
@@ -429,11 +437,11 @@ class RirTab(QWidget):
         adv_layout.addWidget(sd_grp)
         adv_layout.addStretch(1)
 
-        self.mode_tabs.addTab(adv_tab, "Manual & Advanced")
+        self.mode_tabs.addTab(adv_tab, "Manual && Advanced")
         right_layout.addWidget(self.mode_tabs, 1)
 
         # 4. Express Step 2 -> Step 3 Button
-        self.apply_preview_btn = QPushButton("Step 2: Apply Acoustics & Open Final Mix →")
+        self.apply_preview_btn = QPushButton("Step 2: Apply Acoustics && Open Final Mix →")
         self.apply_preview_btn.setProperty("variant", "express")
         self.apply_preview_btn.setToolTip(
             "Applies your matched room acoustics with smooth 400 ms reverb morphing\n"
@@ -480,8 +488,18 @@ class RirTab(QWidget):
         self.detect_scenes_btn.clicked.connect(self.detectSceneCutsRequested)
         self.auto_rir_btn.clicked.connect(self.autoGenerateRirRequested)
         self.add_rir_marker_btn.clicked.connect(self.addManualRirMarkerRequested)
+        self.play_zone_btn.clicked.connect(
+            lambda: (
+                self.markerDoubleClicked.emit(self.rir_list.currentRow())
+                if self.rir_list.currentRow() >= 0
+                else None
+            )
+        )
         self.remove_btn.clicked.connect(self._emit_remove_selected)
         self.clear_btn.clicked.connect(self.clearRirMarkersRequested)
+        self.rir_list.currentRowChanged.connect(
+            lambda row: self.markerSelected.emit(row) if row >= 0 else None
+        )
         self.rir_list.itemDoubleClicked.connect(
             lambda item: self.markerDoubleClicked.emit(self.rir_list.row(item))
         )
@@ -556,9 +574,9 @@ class RirTab(QWidget):
         if is_dry:
             self.apply_preview_btn.setText("Step 2: Continue Dry to Final Mix →")
         elif is_static:
-            self.apply_preview_btn.setText("Step 2: Apply Static Room & Open Final Mix →")
+            self.apply_preview_btn.setText("Step 2: Apply Static Room && Open Final Mix →")
         else:
-            self.apply_preview_btn.setText("Step 2: Apply Acoustics & Open Final Mix →")
+            self.apply_preview_btn.setText("Step 2: Apply Acoustics && Open Final Mix →")
 
     def _on_wet_intensity_changed(self, value: int) -> None:
         if value == 0:
