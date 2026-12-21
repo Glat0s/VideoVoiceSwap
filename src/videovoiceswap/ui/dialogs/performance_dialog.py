@@ -59,8 +59,8 @@ class PerformanceDialog(QDialog):
         layout = QVBoxLayout(self)
 
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_hardware_tab(cfg), "Hardware & Engine")
-        self.tabs.addTab(self._build_automation_tab(auto_cfg), "Automation & Workflow")
+        self.tabs.addTab(self._build_hardware_tab(cfg), "Hardware && Engine")
+        self.tabs.addTab(self._build_automation_tab(auto_cfg), "Automation && Workflow")
         self.tabs.setCurrentIndex(1 if initial_tab == 1 else 0)
         layout.addWidget(self.tabs)
 
@@ -87,7 +87,7 @@ class PerformanceDialog(QDialog):
         layout = QVBoxLayout(tab)
 
         # Detected Hardware Info
-        hw_group = QGroupBox("Detected Hardware & Accelerators")
+        hw_group = QGroupBox("Detected Hardware && Accelerators")
         hw_form = QFormLayout(hw_group)
         cc_str = (
             f"SM {self._caps.compute_capability[0]}.{self._caps.compute_capability[1]}"
@@ -153,7 +153,7 @@ class PerformanceDialog(QDialog):
         layout.addWidget(hw_group)
 
         # Acceleration Settings
-        opt_group = QGroupBox("Inference Backend & Speed Options")
+        opt_group = QGroupBox("Inference Backend && Speed Options")
         opt_layout = QVBoxLayout(opt_group)
 
         backend_row = QHBoxLayout()
@@ -190,7 +190,7 @@ class PerformanceDialog(QDialog):
         )
         opt_layout.addWidget(self.bf16_cb)
 
-        self.tf32_cb = QCheckBox("Enable TF32 Matrix Math & cuDNN Auto-Tuner")
+        self.tf32_cb = QCheckBox("Enable TF32 Matrix Math && cuDNN Auto-Tuner")
         self.tf32_cb.setChecked(cfg.enable_tf32 and cfg.enable_cudnn_benchmark)
         self.tf32_cb.setToolTip(
             "Enables NVIDIA TensorFloat-32 precision and cuDNN convolution benchmarking for maximum throughput."
@@ -280,7 +280,7 @@ class PerformanceDialog(QDialog):
         layout.addWidget(vc_group)
 
         # Group 3: Pipeline & UI Workflow Automation
-        wf_group = QGroupBox("One-Click Pipeline & UI Workflow")
+        wf_group = QGroupBox("One-Click Pipeline && UI Workflow")
         wf_layout = QVBoxLayout(wf_group)
 
         self.auto_scenes_cb = QCheckBox(

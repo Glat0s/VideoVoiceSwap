@@ -54,11 +54,14 @@ def mel_spectrogram(y, n_fft, num_mels, sampling_rate, hop_size, win_size, fmin,
         mel_basis[str(sampling_rate) + "_" + str(fmax) + "_" + str(y.device)] = torch.from_numpy(mel).float().to(y.device)
         hann_window[str(sampling_rate) + "_" + str(y.device)] = torch.hann_window(win_size).to(y.device)
 
-    y = torch.nn.functional.pad(
-        y.unsqueeze(1), (int((n_fft - hop_size) / 2), int((n_fft - hop_size) / 2)), mode="reflect"
-    )
+    pad_amt = int((n_fft - hop_size) / 2)
+    pad_mode = "reflect" if y.shape[-1] > pad_amt else "constant"
+    y = torch.nn.functional.pad(y.unsqueeze(1), (pad_amt, pad_amt), mode=pad_mode)
     y = y.squeeze(1)
+    if y.shape[-1] < n_fft:
+        y = torch.nn.functional.pad(y, (0, n_fft - y.shape[-1]), mode="constant")
 
+    stft_pad_mode = "reflect" if y.shape[-1] > n_fft // 2 else "constant"
     spec = torch.view_as_real(
         torch.stft(
             y,
@@ -67,7 +70,7 @@ def mel_spectrogram(y, n_fft, num_mels, sampling_rate, hop_size, win_size, fmin,
             win_length=win_size,
             window=hann_window[str(sampling_rate) + "_" + str(y.device)],
             center=center,
-            pad_mode="reflect",
+            pad_mode=stft_pad_mode,
             normalized=False,
             onesided=True,
             return_complex=True,

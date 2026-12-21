@@ -1,6 +1,8 @@
-"""Step 1 tab: Source waveform, markers, speaker diarization, and VC tuning."""
+"""Step 1 tab: Source waveform, markers, enhanced speaker diarization, and VC tuning."""
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
@@ -17,6 +19,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSlider,
+    QSpinBox,
     QSplitter,
     QTabWidget,
     QVBoxLayout,
@@ -25,8 +28,21 @@ from PySide6.QtWidgets import (
 
 from videovoiceswap.domain.markers import VoiceMarker
 from videovoiceswap.domain.params import DereverbMethod, VCEngine, VCParams
+from videovoiceswap.models.diarization import PYANNOTE_GATED_MODELS
 from videovoiceswap.ui.theme import format_timecode
 from videovoiceswap.ui.widgets.waveform import VisualMarker, WaveformWidget
+
+
+@dataclass(frozen=True, slots=True)
+class DiarizationUIOptions:
+    """User-selected speaker diarization parameters from Step 1 -> Auto Speakers."""
+
+    model_id: str = "pyannote/speaker-diarization-3.1"
+    num_speakers: int | None = None
+    min_speakers: int | None = None
+    max_speakers: int | None = None
+    clustering_threshold: float = 0.78
+    isolate_vocals: bool = True
 
 
 class SwapTab(QWidget):
@@ -40,9 +56,12 @@ class SwapTab(QWidget):
     markFullAudioRequested = Signal()
     removeMarkersRequested = Signal(list)
     clearMarkersRequested = Signal()
+    markerSelected = Signal(int)
     markerDoubleClicked = Signal(int)
     detectSpeakersRequested = Signal()
+    previewSpeakerRequested = Signal(str)
     applySpeakerRequested = Signal(str)
+    applySpeakersRequested = Signal(list)
     swapVoiceRequested = Signal()
 
     def __init__(
@@ -52,6 +71,7 @@ class SwapTab(QWidget):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._markers: list[VoiceMarker] = []
         self._build_ui(pyannote_available, initial_hf_token)
         self._connect_signals()
 
@@ -66,8 +86,8 @@ class SwapTab(QWidget):
         wf_layout = QVBoxLayout(wf_group)
 
         tip = QLabel(
-            "Tip: Full audio is auto-marked when you load a video. Drag on the waveform to swap only "
-            "specific ranges, or use Speaker Diarization to isolate one speaker automatically."
+            "Tip: Full audio is auto-marked when you load a video. Drag on the waveform to select a range "
+            "(Space to audition, M or 'Add Selection' to mark it), or use Auto Speakers to isolate one voice."
         )
         tip.setProperty("role", "hint")
         tip.setWordWrap(True)
@@ -85,7 +105,7 @@ class SwapTab(QWidget):
         ctrl = QHBoxLayout()
         self.play_btn = QPushButton("Play (Space)")
         self.play_btn.setToolTip(
-            "Play/pause from the playback cursor or selected region (Shortcut: Space)."
+            "Play/pause from the playback cursor — or play strictly the selected range (Shortcut: Space)."
         )
         self.pause_btn = QPushButton("Pause")
         self.pause_btn.setToolTip("Pause source audio playback.")
@@ -130,66 +150,173 @@ class SwapTab(QWidget):
         top_btns.addWidget(self.mark_full_btn)
         manual_layout.addLayout(top_btns)
 
-        manual_layout.addWidget(QLabel("Segments to Convert (double-click to jump):"))
+        self.marker_scope_label = QLabel("No conversion markers yet.")
+        self.marker_scope_label.setProperty("role", "hint")
+        self.marker_scope_label.setWordWrap(True)
+        manual_layout.addWidget(self.marker_scope_label)
+
+        manual_layout.addWidget(
+            QLabel("Segments to Convert (double-click plays only that marker):")
+        )
         self.marker_list = QListWidget()
         self.marker_list.setMinimumHeight(80)
         self.marker_list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self.marker_list.setToolTip(
             "Only these time ranges will be voice-converted; everything outside remains original audio.\n"
-            "Double-click any marker to seek to it. Press Delete to remove selected markers."
+            "• Single-click: highlight on waveform & scrub video preview\n"
+            "• Double-click: play ONLY that marker's start–end range\n"
+            "• Delete key: remove selected markers"
         )
         manual_layout.addWidget(self.marker_list, 1)
 
         rm_btns = QHBoxLayout()
+        self.play_marker_btn = QPushButton("Play Marker")
+        self.play_marker_btn.setToolTip(
+            "Play strictly the highlighted marker's start–end range in sync with the video preview."
+        )
         self.remove_btn = QPushButton("Remove Selected (Del)")
         self.remove_btn.setToolTip("Remove highlighted marker(s) from the list.")
         self.clear_btn = QPushButton("Clear All")
         self.clear_btn.setToolTip("Remove all voice conversion markers.")
+        rm_btns.addWidget(self.play_marker_btn)
         rm_btns.addWidget(self.remove_btn)
         rm_btns.addWidget(self.clear_btn)
         manual_layout.addLayout(rm_btns)
         self.sub_tabs.addTab(manual_tab, "Markers")
 
-        # Sub-tab 1: Speaker Diarization (with inline HF Token!)
+        # Sub-tab 1: Enhanced Speaker Diarization (with clickable 3-repo HF checklist!)
         diar_tab = QWidget()
         diar_layout = QVBoxLayout(diar_tab)
-        diar_hint = QLabel(
-            "Automatically find who speaks when (pyannote.audio 3.1). Requires a free Hugging Face token "
-            "after accepting pyannote/speaker-diarization-3.1 terms."
-        )
-        diar_hint.setProperty("role", "hint")
-        diar_hint.setWordWrap(True)
-        diar_layout.addWidget(diar_hint)
+        diar_layout.setSpacing(6)
 
-        diar_layout.addWidget(QLabel("Hugging Face Access Token:"))
+        self.hf_terms_label = QLabel()
+        self.hf_terms_label.setProperty("role", "hint")
+        self.hf_terms_label.setWordWrap(True)
+        self.hf_terms_label.setOpenExternalLinks(True)
+        self.hf_terms_label.setTextFormat(Qt.TextFormat.RichText)
+        diar_layout.addWidget(self.hf_terms_label)
+
+        diar_grid = QGridLayout()
+        diar_grid.setVerticalSpacing(4)
+        diar_grid.setHorizontalSpacing(6)
+
+        diar_grid.addWidget(QLabel("HF Token:"), 0, 0)
         self.hf_token_edit = QLineEdit(initial_hf_token)
         self.hf_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.hf_token_edit.setPlaceholderText("Loaded from .env HF_TOKEN or paste hf_... token")
         self.hf_token_edit.setToolTip(
-            "Your Hugging Face User Access Token (hf_...). Can also be stored in a `.env` file as HF_TOKEN."
+            "Your Hugging Face User Access Token (hf_...). Can also be stored in `.env` as HF_TOKEN."
         )
-        diar_layout.addWidget(self.hf_token_edit)
+        diar_grid.addWidget(self.hf_token_edit, 0, 1, 1, 3)
+
+        diar_grid.addWidget(QLabel("Pipeline:"), 1, 0)
+        self.diar_model_combo = QComboBox()
+        self.diar_model_combo.addItem(
+            "pyannote 3.1 (ResNet34-LM — Recommended)", "pyannote/speaker-diarization-3.1"
+        )
+        self.diar_model_combo.addItem(
+            "pyannote community-1 (Pyannote 4.x)", "pyannote/speaker-diarization-community-1"
+        )
+        self.diar_model_combo.setToolTip(
+            "Choose the pyannote speaker diarization pipeline.\n"
+            "• 3.1 uses WeSpeaker ResNet34-LM embeddings and works with installed pyannote.audio 3.4.\n"
+            "• community-1 requires pyannote.audio >= 4.0."
+        )
+        diar_grid.addWidget(self.diar_model_combo, 1, 1, 1, 3)
+
+        diar_grid.addWidget(QLabel("Speakers:"), 2, 0)
+        self.speaker_count_mode_combo = QComboBox()
+        self.speaker_count_mode_combo.addItem("Auto", "auto")
+        self.speaker_count_mode_combo.addItem("Exact count", "exact")
+        self.speaker_count_mode_combo.addItem("Range (Min–Max)", "range")
+        self.speaker_count_mode_combo.setToolTip(
+            "Constrain how many speakers exist in the video to prevent over-splitting.\n"
+            "• Auto: Automatic count + ResNet34-LM micro-cluster absorption.\n"
+            "• Exact count: Best when you know how many people speak (e.g., 2 in an interview).\n"
+            "• Range (Min–Max): Caps the maximum speaker count (e.g., 1–4)."
+        )
+        diar_grid.addWidget(self.speaker_count_mode_combo, 2, 1)
+
+        self.exact_speakers_spin = QSpinBox()
+        self.exact_speakers_spin.setRange(1, 20)
+        self.exact_speakers_spin.setValue(2)
+        self.exact_speakers_spin.setPrefix("N=")
+        self.exact_speakers_spin.setToolTip("Exact number of speakers in the video.")
+        diar_grid.addWidget(self.exact_speakers_spin, 2, 2)
+
+        self.min_speakers_spin = QSpinBox()
+        self.min_speakers_spin.setRange(1, 20)
+        self.min_speakers_spin.setValue(1)
+        self.min_speakers_spin.setPrefix("Min ")
+        self.min_speakers_spin.setToolTip("Minimum expected number of speakers.")
+        diar_grid.addWidget(self.min_speakers_spin, 2, 2)
+
+        self.max_speakers_spin = QSpinBox()
+        self.max_speakers_spin.setRange(1, 20)
+        self.max_speakers_spin.setValue(4)
+        self.max_speakers_spin.setPrefix("Max ")
+        self.max_speakers_spin.setToolTip("Maximum allowed speakers (prevents phantom extra IDs).")
+        diar_grid.addWidget(self.max_speakers_spin, 2, 3)
+
+        diar_grid.addWidget(QLabel("Merge Sensitivity:"), 3, 0)
+        self.cluster_threshold_slider = QSlider(Qt.Orientation.Horizontal)
+        self.cluster_threshold_slider.setRange(65, 90)
+        self.cluster_threshold_slider.setValue(78)
+        self.cluster_threshold_slider.setToolTip(
+            "Controls how aggressively similar voices are merged into the same speaker ID.\n"
+            "Higher values (0.78–0.86) keep one person unified across shouting, whispers, or scene cuts.\n"
+            "Lower values (0.68–0.72) separate very similar voices."
+        )
+        self.cluster_threshold_label = QLabel("0.78")
+        diar_grid.addWidget(self.cluster_threshold_slider, 3, 1, 1, 2)
+        diar_grid.addWidget(self.cluster_threshold_label, 3, 3)
+        diar_layout.addLayout(diar_grid)
+
+        self.diar_isolate_vocals_cb = QCheckBox(
+            "Isolate clean vocals before detection (BS-RoFormer — recommended)"
+        )
+        self.diar_isolate_vocals_cb.setChecked(True)
+        self.diar_isolate_vocals_cb.setToolTip(
+            "Removes background music and sound effects before extracting speaker embeddings so "
+            "music/SFX don't create phantom speakers. Cached background is reused in Step 3 export."
+        )
+        diar_layout.addWidget(self.diar_isolate_vocals_cb)
 
         self.detect_speakers_btn = QPushButton("Detect Speakers in Source Audio")
         self.detect_speakers_btn.setEnabled(pyannote_available)
         self.detect_speakers_btn.setToolTip(
-            "Runs pyannote.audio speaker diarization on GPU to identify distinct speakers."
+            "Runs pyannote speaker diarization on GPU with ResNet34-LM cluster consolidation."
             if pyannote_available
             else "pyannote.audio is not installed."
         )
         diar_layout.addWidget(self.detect_speakers_btn)
 
-        self.speaker_combo = QComboBox()
-        self.speaker_combo.setPlaceholderText("Detected speakers will appear here...")
-        self.speaker_combo.setToolTip("Select which detected speaker you want to replace.")
-        diar_layout.addWidget(self.speaker_combo)
-
-        self.apply_speaker_btn = QPushButton("Apply Selected Speaker as Markers")
-        self.apply_speaker_btn.setToolTip(
-            "Adds all detected speech turns for the chosen speaker to your conversion marker list."
+        diar_layout.addWidget(
+            QLabel("Detected Speakers (check one or more to merge; double-click to hear):")
         )
-        diar_layout.addWidget(self.apply_speaker_btn)
-        diar_layout.addStretch(1)
+        self.speaker_list = QListWidget()
+        self.speaker_list.setMinimumHeight(76)
+        self.speaker_list.setToolTip(
+            "Speakers are sorted by total speaking time (main speaker first).\n"
+            "• Double-click or click 'Preview Speaker' to hear & see who that ID is.\n"
+            "• Check multiple rows if one person was split across two IDs."
+        )
+        diar_layout.addWidget(self.speaker_list, 1)
+
+        spk_btns = QHBoxLayout()
+        self.preview_speaker_btn = QPushButton("Preview Speaker")
+        self.preview_speaker_btn.setEnabled(False)
+        self.preview_speaker_btn.setToolTip(
+            "Plays the selected speaker's clearest ~4s clip in sync with the Video Preview."
+        )
+        self.apply_speaker_btn = QPushButton("Apply Checked Speaker(s) as Markers")
+        self.apply_speaker_btn.setEnabled(False)
+        self.apply_speaker_btn.setToolTip(
+            "Combines all checked speaker turns (merging brief pauses) into your conversion marker list."
+        )
+        spk_btns.addWidget(self.preview_speaker_btn)
+        spk_btns.addWidget(self.apply_speaker_btn, 1)
+        diar_layout.addLayout(spk_btns)
         self.sub_tabs.addTab(diar_tab, "Auto Speakers")
 
         # Sub-tab 2: Voice Conversion Tuning (multi-engine & contextual!)
@@ -271,7 +398,7 @@ class SwapTab(QWidget):
         vc_grid.addWidget(self.length_label, 5, 2)
         vc_layout.addLayout(vc_grid)
 
-        self.convert_style_cb = QCheckBox("Convert Accent & Speaking Style (Seed-VC v2.0 AR)")
+        self.convert_style_cb = QCheckBox("Convert Accent && Speaking Style (Seed-VC v2.0 AR)")
         self.convert_style_cb.setToolTip(
             "Enables Seed-VC v2.0's autoregressive style converter to also transfer accent, "
             "cadence, and emotional delivery from the reference voice (slightly slower)."
@@ -351,8 +478,8 @@ class SwapTab(QWidget):
         self.swap_btn = QPushButton("Step 1: Swap Voice on Marked Segments")
         self.swap_btn.setProperty("variant", "primary")
         self.swap_btn.setToolTip(
-            "Converts all marked segments using the active VC engine and automatically advances "
-            "to Step 2 (Room Acoustics)."
+            "Converts ONLY the marked segments using the active VC engine (unmarked audio stays original) "
+            "and advances to Step 2 (Room Acoustics)."
         )
         right_layout.addWidget(self.swap_btn)
         right_scroll = QScrollArea()
@@ -373,22 +500,29 @@ class SwapTab(QWidget):
         self.zoom_in_btn.clicked.connect(self.waveform.zoom_in)
         self.reset_zoom_btn.clicked.connect(self.waveform.reset_zoom)
         self.waveform.clickedPosition.connect(self.seekRequested)
-        self.waveform.selectionFinalized.connect(
-            lambda _s, _e: self.addSelectionMarkerRequested.emit()
-        )
+        self.waveform.markerClicked.connect(self._on_waveform_marker_clicked)
         self.waveform.selectionChanged.connect(self._update_timecode)
         self.waveform.hoverPositionChanged.connect(lambda _t: self._update_timecode())
 
         self.add_sel_btn.clicked.connect(self.addSelectionMarkerRequested)
         self.mark_full_btn.clicked.connect(self.markFullAudioRequested)
+        self.play_marker_btn.clicked.connect(self._emit_play_selected_marker)
         self.remove_btn.clicked.connect(self._emit_remove_selected)
         self.clear_btn.clicked.connect(self.clearMarkersRequested)
+        self.marker_list.currentRowChanged.connect(self._on_marker_row_selected)
         self.marker_list.itemDoubleClicked.connect(
             lambda item: self.markerDoubleClicked.emit(self.marker_list.row(item))
         )
 
+        self.diar_model_combo.currentIndexChanged.connect(self._refresh_hf_terms_links)
+        self.speaker_count_mode_combo.currentIndexChanged.connect(self._update_speaker_count_ui)
+        self.cluster_threshold_slider.valueChanged.connect(
+            lambda v: self.cluster_threshold_label.setText(f"{v / 100.0:.2f}")
+        )
         self.detect_speakers_btn.clicked.connect(self.detectSpeakersRequested)
-        self.apply_speaker_btn.clicked.connect(self._emit_apply_speaker)
+        self.preview_speaker_btn.clicked.connect(self._emit_preview_speaker)
+        self.speaker_list.itemDoubleClicked.connect(self._on_speaker_double_clicked)
+        self.apply_speaker_btn.clicked.connect(self._emit_apply_speakers)
         self.swap_btn.clicked.connect(self.swapVoiceRequested)
 
         self.diffusion_slider.valueChanged.connect(self._on_vc_summary_changed)
@@ -407,8 +541,68 @@ class SwapTab(QWidget):
         self.convert_style_cb.toggled.connect(self._update_vc_summary)
         self.reduce_echo_cb.toggled.connect(self._on_reduce_echo_toggled)
 
+        self._refresh_hf_terms_links()
+        self._update_speaker_count_ui()
         # Initialize default engine (Seed-VC v1 44.1 kHz Singing) and contextual controls
         self.set_vc_params(VCParams())
+
+    def _refresh_hf_terms_links(self) -> None:
+        model_id = str(self.diar_model_combo.currentData() or "pyannote/speaker-diarization-3.1")
+        repos = PYANNOTE_GATED_MODELS.get(
+            model_id, ((model_id, f"https://huggingface.co/{model_id}"),)
+        )
+        links = " · ".join(
+            f'<a href="{url}" style="color:#60a5fa;">{i}. {name.split("/", 1)[-1]}</a>'
+            for i, (name, url) in enumerate(repos, start=1)
+        )
+        n_repos = len(repos)
+        plural = f"all {n_repos} gated models" if n_repos > 1 else "the gated model"
+        self.hf_terms_label.setText(
+            f"Accept terms on {plural} on Hugging Face before detecting speakers:<br>"
+            f"{links} · "
+            '<a href="https://huggingface.co/settings/tokens" style="color:#34d399;">Get Free Token</a>'
+        )
+
+    def _update_speaker_count_ui(self) -> None:
+        mode = str(self.speaker_count_mode_combo.currentData() or "auto")
+        self.exact_speakers_spin.setVisible(mode == "exact")
+        self.min_speakers_spin.setVisible(mode == "range")
+        self.max_speakers_spin.setVisible(mode == "range")
+
+    def get_diarization_options(self) -> DiarizationUIOptions:
+        model_id = str(self.diar_model_combo.currentData() or "pyannote/speaker-diarization-3.1")
+        mode = str(self.speaker_count_mode_combo.currentData() or "auto")
+        num_spk: int | None = None
+        min_spk: int | None = None
+        max_spk: int | None = None
+        if mode == "exact":
+            num_spk = self.exact_speakers_spin.value()
+        elif mode == "range":
+            min_spk = self.min_speakers_spin.value()
+            max_spk = max(min_spk, self.max_speakers_spin.value())
+        return DiarizationUIOptions(
+            model_id=model_id,
+            num_speakers=num_spk,
+            min_speakers=min_spk,
+            max_speakers=max_spk,
+            clustering_threshold=self.cluster_threshold_slider.value() / 100.0,
+            isolate_vocals=self.diar_isolate_vocals_cb.isChecked(),
+        )
+
+    def _on_waveform_marker_clicked(self, start_s: float, end_s: float) -> None:
+        for idx, m in enumerate(self._markers):
+            if abs(m.start_s - start_s) < 0.02 and abs(m.end_s - end_s) < 0.02:
+                self.marker_list.setCurrentRow(idx)
+                return
+
+    def _on_marker_row_selected(self, row: int) -> None:
+        if 0 <= row < len(self._markers):
+            self.markerSelected.emit(row)
+
+    def _emit_play_selected_marker(self) -> None:
+        row = self.marker_list.currentRow()
+        if 0 <= row < len(self._markers):
+            self.markerDoubleClicked.emit(row)
 
     def _on_vc_summary_changed(self, v: int) -> None:
         self.diffusion_label.setText(str(v))
@@ -481,10 +675,48 @@ class SwapTab(QWidget):
         if rows:
             self.removeMarkersRequested.emit(rows)
 
-    def _emit_apply_speaker(self) -> None:
-        speaker_id = self.speaker_combo.currentData()
-        if speaker_id:
-            self.applySpeakerRequested.emit(str(speaker_id))
+    def _selected_speaker_id(self) -> str | None:
+        item = self.speaker_list.currentItem()
+        if item is not None:
+            spk = item.data(Qt.ItemDataRole.UserRole)
+            if spk:
+                return str(spk)
+        if self.speaker_list.count() > 0:
+            first = self.speaker_list.item(0)
+            if first is not None and first.data(Qt.ItemDataRole.UserRole):
+                return str(first.data(Qt.ItemDataRole.UserRole))
+        return None
+
+    def get_checked_speaker_ids(self) -> list[str]:
+        checked: list[str] = []
+        for idx in range(self.speaker_list.count()):
+            item = self.speaker_list.item(idx)
+            if item is not None and item.checkState() == Qt.CheckState.Checked:
+                spk = item.data(Qt.ItemDataRole.UserRole)
+                if spk:
+                    checked.append(str(spk))
+        return checked
+
+    def _emit_preview_speaker(self) -> None:
+        spk = self._selected_speaker_id()
+        if spk:
+            self.previewSpeakerRequested.emit(spk)
+
+    def _on_speaker_double_clicked(self, item: QListWidgetItem) -> None:
+        spk = item.data(Qt.ItemDataRole.UserRole)
+        if spk:
+            self.previewSpeakerRequested.emit(str(spk))
+
+    def _emit_apply_speakers(self) -> None:
+        ids = self.get_checked_speaker_ids()
+        if not ids:
+            cur = self._selected_speaker_id()
+            if cur:
+                ids = [cur]
+        if ids:
+            self.applySpeakersRequested.emit(ids)
+            if len(ids) == 1:
+                self.applySpeakerRequested.emit(ids[0])
 
     def _on_reduce_echo_toggled(self, checked: bool) -> None:
         self.dereverb_combo.setEnabled(checked)
@@ -545,9 +777,13 @@ class SwapTab(QWidget):
         self._update_vc_summary()
 
     def refresh_markers(self, markers: list[VoiceMarker]) -> None:
+        self._markers = list(markers)
+        self.marker_list.blockSignals(True)
         self.marker_list.clear()
         visuals: list[VisualMarker] = []
+        total_marked_s = 0.0
         for m in markers:
+            total_marked_s += m.duration_s
             self.marker_list.addItem(
                 QListWidgetItem(
                     f"{m.label}: {format_timecode(m.start_s)} – {format_timecode(m.end_s)} ({m.duration_s:.1f}s)"
@@ -555,11 +791,49 @@ class SwapTab(QWidget):
             )
             color = QColor(34, 197, 94, 90) if "Speaker" in m.label else QColor(245, 158, 11, 90)
             visuals.append(VisualMarker(m.start_s, m.end_s, color, m.label))
+        self.marker_list.blockSignals(False)
         self.waveform.set_visual_markers(visuals)
 
-    def set_speakers(self, speaker_segments: dict[str, list[tuple[float, float]]]) -> None:
-        self.speaker_combo.clear()
-        for spk_id in sorted(speaker_segments.keys()):
-            self.speaker_combo.addItem(
-                f"{spk_id} ({len(speaker_segments[spk_id])} segments)", spk_id
+        dur = self.waveform.duration_sec
+        if not markers:
+            self.marker_scope_label.setText(
+                "No conversion markers yet (Step 1 will auto-mark full audio if empty)."
             )
+        elif dur > 0 and total_marked_s >= dur - 0.25:
+            self.marker_scope_label.setText(
+                f"Will convert full audio ({format_timecode(total_marked_s)})."
+            )
+        else:
+            dur_str = f" of {format_timecode(dur)}" if dur > 0 else ""
+            self.marker_scope_label.setText(
+                f"Will convert ONLY {len(markers)} marker(s) · {format_timecode(total_marked_s)}"
+                f"{dur_str} (unmarked audio stays original)."
+            )
+
+    def clear_speakers(self) -> None:
+        self.speaker_list.clear()
+        self.preview_speaker_btn.setEnabled(False)
+        self.apply_speaker_btn.setEnabled(False)
+
+    def set_speakers(self, speaker_segments: dict[str, list[tuple[float, float]]]) -> None:
+        self.speaker_list.clear()
+        ranked = sorted(
+            speaker_segments.items(),
+            key=lambda kv: sum(max(0.0, e - s) for s, e in kv[1]),
+            reverse=True,
+        )
+        for idx, (spk_id, turns) in enumerate(ranked):
+            total_s = sum(max(0.0, e - s) for s, e in turns)
+            item = QListWidgetItem(
+                f"{spk_id} — {format_timecode(total_s)} ({len(turns)} turn{'s' if len(turns) != 1 else ''})"
+            )
+            item.setData(Qt.ItemDataRole.UserRole, spk_id)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            # Pre-check the primary (longest-speaking) speaker for 1-click convenience
+            item.setCheckState(Qt.CheckState.Checked if idx == 0 else Qt.CheckState.Unchecked)
+            self.speaker_list.addItem(item)
+        has_any = len(ranked) > 0
+        if has_any:
+            self.speaker_list.setCurrentRow(0)
+        self.preview_speaker_btn.setEnabled(has_any)
+        self.apply_speaker_btn.setEnabled(has_any)

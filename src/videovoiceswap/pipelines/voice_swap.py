@@ -201,7 +201,11 @@ def run_voice_swap_pipeline(
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("Voice swap cancelled by user.")
 
-            if marker.duration_s <= 0.01:
+            if marker.duration_s < 0.12:
+                _log(
+                    f"Skipping ultra-short marker {idx + 1} ({marker.duration_s:.3f}s < 0.12s); "
+                    "keeping original audio."
+                )
                 continue
 
             seg_base = base_pct + (idx / total_markers) * span_pct
@@ -217,7 +221,19 @@ def run_voice_swap_pipeline(
             if seg_audio.size == 0:
                 continue
 
-            work_audio = seg_audio
+            # Pad brief markers (< 0.65s) with surrounding audio context so STFT/F0/mel models
+            # never suffer reflection-padding failures or clipped pitch contours, then slice back.
+            ctx_left = 0
+            ctx_right = 0
+            if marker.duration_s < 0.65:
+                pad_samples = int(round(0.25 * source_sr))
+                ctx_start = max(0, start_sample - pad_samples)
+                ctx_end = min(base_audio.shape[0], end_sample + pad_samples)
+                ctx_left = start_sample - ctx_start
+                ctx_right = ctx_end - end_sample
+                work_audio = base_audio[ctx_start:ctx_end]
+            else:
+                work_audio = seg_audio
             work_sr = source_sr
 
             # Optional echo reduction gated by fast EUSIPCO 2018 subband RT60:
@@ -251,7 +267,7 @@ def run_voice_swap_pipeline(
                         )
                         try:
                             work_audio = wpe_dereverberate(
-                                seg_audio,
+                                work_audio,
                                 source_sr,
                                 progress_callback=_se_run_prog,
                                 cancel_event=cancel_event,
@@ -280,7 +296,7 @@ def run_voice_swap_pipeline(
                             )
                             try:
                                 work_audio, work_sr = cv_runner.enhance_array(
-                                    seg_audio,
+                                    work_audio,
                                     source_sr,
                                     progress_callback=_se_run_prog,
                                     cancel_event=cancel_event,
@@ -323,6 +339,9 @@ def run_voice_swap_pipeline(
             if vc_sr != source_sr:
                 full_seg = resample_audio(full_seg, vc_sr, source_sr)
 
+            if ctx_left > 0 or ctx_right > 0:
+                full_seg = match_length(full_seg, ctx_left + seg_audio.shape[0] + ctx_right)
+                full_seg = full_seg[ctx_left : ctx_left + seg_audio.shape[0]]
             full_seg = match_length(full_seg, seg_audio.shape[0])
             if params.match_source_loudness:
                 full_seg = match_rms_loudness(full_seg, seg_audio)
