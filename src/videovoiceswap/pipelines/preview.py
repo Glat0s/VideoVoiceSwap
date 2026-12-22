@@ -17,7 +17,7 @@ from videovoiceswap.audio.effects import (
     promote_mono_to_stereo,
     render_adaptive_rir_track,
 )
-from videovoiceswap.audio.io import load_audio, save_audio
+from videovoiceswap.audio.io import load_audio, resample_audio, save_audio
 from videovoiceswap.audio.stitching import is_partial_coverage, mask_audio_to_ranges
 from videovoiceswap.audio.waveform import WaveformEnvelope, compute_waveform_envelope
 from videovoiceswap.config import AppConfig
@@ -53,6 +53,7 @@ def run_full_preview_pipeline(
     smooth_morphing: bool = True,
     morph_crossfade_ms: float = 400.0,
     converted_voice_ranges: Sequence[tuple[float, float]] | None = None,
+    source_audio_path: Path | None = None,
     progress_callback: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
 ) -> PreviewResult:
@@ -112,10 +113,16 @@ def run_full_preview_pipeline(
         rendered = base_audio
 
     # When only specific speaker markers were swapped on the full mix, restrict added room
-    # acoustics strictly to the converted ranges so untouched speakers don't get double reverb.
+    # acoustics strictly to the converted ranges and keep original stereo audio outside them.
     if converted_voice_ranges and is_partial_coverage(converted_voice_ranges, duration_s):
+        orig_ref = base_audio
+        if source_audio_path is not None and source_audio_path.exists():
+            orig_loaded, orig_sr = load_audio(source_audio_path, mono=False)
+            if orig_sr != sr:
+                orig_loaded = resample_audio(orig_loaded, orig_sr, sr)
+            orig_ref = orig_loaded
         rendered = mask_audio_to_ranges(
-            rendered, base_audio, sr, converted_voice_ranges, crossfade_ms=25.0
+            rendered, orig_ref, sr, converted_voice_ranges, crossfade_ms=25.0
         )
 
     rendered = apply_master_limiter(rendered, sr, ceiling_db=-1.0)
@@ -211,6 +218,8 @@ def run_acoustics_and_preview_pipeline(
             global_s2r_rir_path=None,
             global_s2r_wet_mix_pct=0,
             smooth_morphing=False,
+            converted_voice_ranges=converted_voice_ranges,
+            source_audio_path=source_audio_path,
             progress_callback=_progress,
             cancel_event=cancel_event,
         )
@@ -239,6 +248,7 @@ def run_acoustics_and_preview_pipeline(
             global_s2r_rir_path=eff_global_path,
             global_s2r_wet_mix_pct=global_s2r_wet_mix_pct,
             converted_voice_ranges=converted_voice_ranges,
+            source_audio_path=source_audio_path,
             progress_callback=lambda v, d: _progress(55 + int(v * 0.45), d),
             cancel_event=cancel_event,
         )
@@ -280,6 +290,7 @@ def run_acoustics_and_preview_pipeline(
         smooth_morphing=tracking.smooth_morphing,
         morph_crossfade_ms=tracking.morph_crossfade_ms,
         converted_voice_ranges=converted_voice_ranges,
+        source_audio_path=source_audio_path,
         progress_callback=lambda v, d: _progress(base_p + int(v * span_p / 100.0), d),
         cancel_event=cancel_event,
     )

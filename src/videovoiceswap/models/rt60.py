@@ -240,20 +240,39 @@ def _histogram_mode_estimate(values: np.ndarray) -> float | None:
     return float(np.median(near)) if near.size >= 2 else mode_center
 
 
+def is_dry_room(
+    drr_db: float | None,
+    rt60_s: float | None,
+) -> bool:
+    """Return True when both RT60 and DRR confirm genuinely dry / close-mic studio speech."""
+    return (
+        rt60_s is not None
+        and np.isfinite(rt60_s)
+        and float(rt60_s) < 0.22
+        and drr_db is not None
+        and np.isfinite(drr_db)
+        and float(drr_db) >= 14.0
+    )
+
+
 def drr_to_wet_mix(
     drr_db: float | None,
     rt60_s: float | None = None,
     *,
     base_wet: float = 0.22,
 ) -> float:
-    """Map acoustic DRR (dB) and optional RT60 (s) to natural studio aux-send reverb [0.06, 0.48].
+    """Map acoustic DRR (dB) and optional RT60 (s) to natural studio aux-send reverb.
 
     Calibrated for unity-RMS parallel aux-send convolution:
-    - Close-miked / dry studio (DRR >= +14 dB, RT60 < 0.20s) -> subtle ~6-10% reverb.
+    - Anechoic / truly dry close-mic studio (DRR >= +14 dB, RT60 < 0.22s) -> 0% (Dry bypass).
+    - Close-miked / mildly live studio (DRR >= +14 dB, RT60 >= 0.22s) -> subtle ~6-10% reverb.
     - Normal indoor room (DRR ≈ +6 dB, RT60 ≈ 0.35-0.45s) -> natural `base_wet` (~20-24%).
     - Live room / mid-far speaker (DRR ≈ 0..+2 dB) -> ~28-34% reverb.
     - Distant / reverberant hall (DRR <= -4 dB, RT60 >= 1.0s) -> rich ~40-48% reverb.
     """
+    if is_dry_room(drr_db, rt60_s):
+        return 0.0
+
     has_drr = drr_db is not None and np.isfinite(drr_db)
     has_rt60 = rt60_s is not None and np.isfinite(rt60_s)
 
@@ -269,7 +288,7 @@ def drr_to_wet_mix(
     else:
         wet = base_wet
 
-    # Automatic dry-room gate: don't force audible echo onto truly dry close-mic recordings
+    # Automatic dry-room gate: don't force audible echo onto dry close-mic recordings
     if has_rt60 and rt60_s is not None and rt60_s < 0.18 and (not has_drr or (drr_db or 0.0) >= 10.0):
         wet = min(wet, 0.10)
 

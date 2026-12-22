@@ -16,11 +16,11 @@ from pedalboard import (
     Gain,
     HighpassFilter,
     HighShelfFilter,
-    Limiter,
     LowShelfFilter,
     Pedalboard,
     Plugin,
 )
+from scipy.ndimage import maximum_filter1d
 
 from videovoiceswap.audio.io import load_audio, resample_audio
 from videovoiceswap.audio.stitching import match_length, stitch_segments_into_base
@@ -291,13 +291,64 @@ def apply_master_limiter(
     sr: int,
     *,
     ceiling_db: float = -1.0,
+    lookahead_ms: float = 5.0,
+    release_ms: float = 60.0,
 ) -> np.ndarray:
-    """Apply a transparent broadcast true-peak limiter to prevent clipping on export."""
-    if audio.size == 0:
-        return audio.astype(np.float32, copy=False)
-    pb_in, was_2d = _to_pedalboard_layout(audio)
-    board = Pedalboard([Limiter(threshold_db=float(ceiling_db), release_ms=60.0)])
-    limited = _from_pedalboard_layout(board(pb_in, sample_rate=sr), was_2d)
+    """Apply a transparent, linked-stereo lookahead peak limiter with zero makeup gain.
+
+    Unlike JUCE/Pedalboard's ``Limiter`` (which applies automatic non-linear gain boost and
+    independent L/R scaling even on quiet audio below threshold), this limiter is bit-exact
+    transparent whenever the signal stays below ``ceiling_db`` and smoothly attenuates only
+    overshoots with linked L/R gain reduction so stereo imaging and loudness stay untouched.
+    """
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.size == 0 or sr <= 0:
+        return arr.astype(np.float32, copy=False)
+
+    ceiling = float(10.0 ** (float(ceiling_db) / 20.0))
+    peak = float(np.max(np.abs(arr)))
+    if peak <= ceiling or not np.isfinite(peak):
+        return arr.copy()
+
+    # Linked stereo peak envelope so L and R receive identical gain reduction
+    abs_env = np.max(np.abs(arr), axis=1) if arr.ndim == 2 else np.abs(arr)
+
+    # Hold peak across lookahead window so gain reaches target smoothly before the transient
+    la_samples = max(1, int(round((lookahead_ms / 1000.0) * sr)))
+    held_env = maximum_filter1d(abs_env, size=la_samples, mode="nearest")
+    raw_gain = np.minimum(1.0, ceiling / np.maximum(held_env, 1e-9)).astype(np.float32)
+
+    # Smooth release + fast attack via short triangular/Hann lookahead FIR smoothing
+    # followed by exact ceiling clamp so peaks never exceed ceiling_db.
+    rel_samples = max(la_samples, int(round((release_ms / 1000.0) * sr)))
+    # Release smoothing: min-filter over lookahead then smooth release via 1-pole IIR on gain
+    # Compute smooth release envelope in chunks using vectorized maximum_filter1d + moving average
+    smooth_win = max(3, min(la_samples, arr.shape[0]))
+    if smooth_win % 2 == 0:
+        smooth_win += 1
+    # Ensure gain dips cleanly for the entire transient (minimum over lookahead)
+    gain_dip = -maximum_filter1d(-raw_gain, size=smooth_win, mode="nearest")
+    # Exponential release recovery (smoothly returns toward 1.0 over release_ms without pumping)
+    alpha_rel = float(np.exp(-1.0 / max(1.0, (release_ms / 1000.0) * sr)))
+    if rel_samples > smooth_win and np.any(gain_dip < 0.9999):
+        # Fast causal 1-pole release envelope on (1 - gain_dip) using scipy.signal.lfilter
+        att = (1.0 - gain_dip).astype(np.float64)
+        # Apply causal exponential decay floor via lfilter + take elementwise max with raw att
+        # Peak-hold decay: scale lfilter impulse peak (1 - alpha_rel) so unity impulse decays from 1
+        rel_env = scipy_signal.lfilter([1.0 - alpha_rel], [1.0, -alpha_rel], att)
+        # Scale by short boost factor capped cleanly to preserve attenuation depth across release
+        smooth_att = np.maximum(att, np.minimum(1.0, rel_env * 2.0))
+        gain = np.clip(1.0 - smooth_att, 0.0, 1.0).astype(np.float32)
+    else:
+        gain = gain_dip.astype(np.float32)
+
+    # Smooth tiny attack steps across lookahead window, then guarantee hard ceiling safety
+    kern = np.hanning(smooth_win + 2)[1:-1].astype(np.float32)
+    kern /= float(np.sum(kern))
+    gain = scipy_signal.oaconvolve(gain, kern, mode="same").astype(np.float32)
+    gain = np.minimum(gain, raw_gain)
+
+    limited = arr * gain[:, np.newaxis] if arr.ndim == 2 else arr * gain
     return limited.astype(np.float32, copy=False)
 
 

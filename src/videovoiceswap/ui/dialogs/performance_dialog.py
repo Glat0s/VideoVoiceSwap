@@ -166,10 +166,10 @@ class PerformanceDialog(QDialog):
             self.backend_combo.setCurrentIndex(idx)
         self.backend_combo.setToolTip(
             "Choose how neural models execute on your GPU:\n"
-            "• PyTorch Fast: Recommended default — uses BF16, TF32, FlashAttention-2, and Batched CFG.\n"
+            "• PyTorch Fast: Recommended default — uses FP16, TF32, FlashAttention-2, CUDA Graphs, and Batched CFG.\n"
             "• torch.compile: JIT-compiles graphs via Triton/Inductor (auto-falls back if Triton is absent).\n"
-            "• ONNX Runtime (CUDA / TensorRT): Auto-exports Speech2RIR & BigVGAN to ONNX and runs on GPU/TensorRT "
-            "(uses tensorrt-cu13 + CUDA EP with cached TensorRT FP16 engines)."
+            "• ONNX Runtime (CUDA / TensorRT): Accelerates Speech2RIR via ONNX/TensorRT while keeping BigVGAN "
+            "vocoders strictly in PyTorch FP32 for distortion-free studio audio fidelity."
         )
         backend_row.addWidget(self.backend_combo, 1)
         opt_layout.addLayout(backend_row)
@@ -182,11 +182,12 @@ class PerformanceDialog(QDialog):
         )
         opt_layout.addWidget(self.batched_cfg_cb)
 
-        self.bf16_cb = QCheckBox("Enable BF16 Mixed Precision (RTX 30/40/50 series)")
+        self.bf16_cb = QCheckBox("Use BF16 instead of FP16 Mixed Precision (opt-in)")
         self.bf16_cb.setChecked(cfg.enable_bf16)
         self.bf16_cb.setToolTip(
-            "Uses native BFloat16 Tensor Cores for Seed-VC, Whisper, Speech2RIR, and Demucs.\n"
-            "Cuts VRAM usage and speeds up inference without FP16 overflow artifacts."
+            "Leave unchecked (FP16 default) for 8× higher Whisper & Seed-VC DiT mantissa precision "
+            "at the same RTX Tensor Core speed.\n"
+            "Enable BF16 only if you encounter FP16 overflow on unusual inputs."
         )
         opt_layout.addWidget(self.bf16_cb)
 

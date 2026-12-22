@@ -22,6 +22,7 @@ from videovoiceswap.models.rt60 import (
     estimate_rt60_blind_array,
     estimate_rt60_subband_array,
     estimate_speech_drr_proxy,
+    is_dry_room,
     select_active_speech_window,
 )
 from videovoiceswap.models.scenedetect import SCENEDETECT_AVAILABLE, detect_scene_cuts
@@ -410,11 +411,16 @@ def run_adaptive_auto_rir_pipeline(
                 rir_path = config.tmp_dir / f"auto_s2r_rir_{run_tag}_seg{idx}.wav"
                 save_audio(rir_path, plan.rir_waveform, plan.sample_rate)
                 wet_mix = float(np.clip(round(plan.recommended_wet_mix * wet_scale, 3), 0.0, 1.0))
+                dry_bypass = wet_mix <= 0.0 or (
+                    is_dry_room(plan.median_drr_db, plan.median_rt60) and wet_scale <= 1.0
+                )
+                if dry_bypass:
+                    wet_mix = 0.0
                 markers.append(
                     RirMarker(
                         start_s=plan.start_s,
                         end_s=plan.end_s,
-                        mode=RirMode.SPEECH2RIR,
+                        mode=RirMode.DRY if dry_bypass else RirMode.SPEECH2RIR,
                         s2r_rir_path=str(rir_path),
                         estimated_rt60=plan.median_rt60,
                         estimated_drr_db=plan.median_drr_db,

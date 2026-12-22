@@ -22,7 +22,7 @@ Choose the best zero-shot model for your video from the **Quality Preset** menu 
 | **[YingMusic-SVC](https://github.com/GiantAILab/YingMusic-SVC)** | 44.1 kHz | Dedicated singing and loud music tracks (auto-isolates lead vocals first) | ~8.5× Real-Time |
 | **[Seed-VC v2.0](https://github.com/Plachtaa/seed-vc)** | 22.05 kHz | Clean spoken dialogue with optional accent & speaking-style transfer | ~10.5× Real-Time |
 | **[Vevo2 FM](https://github.com/open-mmlab/Amphion)** | 24.0 kHz | Unified speech & singing conversion with natural prosody | ~3.5× Real-Time |
-| **[Seed-VC v1 Speech](https://github.com/Plachtaa/seed-vc)** | 22.05 kHz | Quick draft previews | Up to 13.5× Real-Time |
+| **[Seed-VC v1 Speech](https://github.com/Plachtaa/seed-vc)** | 22.05 kHz | Natural classic spoken dialogue (no F0 pitch warping) & fast draft previews | Up to 13.5× Real-Time |
 
 All model weights download automatically from Hugging Face on first use.
 
@@ -36,7 +36,7 @@ All model weights download automatically from Hugging Face on first use.
 - **Singing-Safe Echo Cleanup & Denoising:** Automatically reduces heavy source reverberation before voice conversion using **WPE linear-prediction dereverberation** for singing/expressive modes (preserving harmonics and vibrato without neural artifacts) and **ClearVoice SE** for noisy spoken dialogue.
 - **Synced Video Preview & Marker Playback:** Collapsible/pop-out video player stays locked to the waveforms and A/B audio controls across all 3 steps (plus in-app playback of the exported MP4). Double-clicking any marker or detected speaker plays strictly that clip in sync with the video.
 - **Multi-Speaker Diarization:** Optional **pyannote.audio** integration with BS-RoFormer vocal pre-cleaning, speaker-count bounds, ResNet34-LM cluster consolidation, speaker clip auditioning, and multi-speaker merging.
-- **Fast GPU Acceleration:** Uses CUDA 13.2, BF16/TF32, CUDA Graphs, FlashAttention SDPA, and persistent TensorRT 10 vocoder caching (`checkpoints/tensorrt_engines/`) for rapid conversions, with automatic VRAM cleanup when switching engines.
+- **Fast GPU Acceleration:** Uses CUDA 13.2, high-precision FP16/TF32, CUDA Graphs, FlashAttention SDPA, FP32 BigVGAN vocoders (avoiding FP16 quantization distortion), and persistent TensorRT 10 caching (`checkpoints/tensorrt_engines/`) for rapid conversions, with automatic VRAM cleanup when switching engines.
 - **Broadcast-Ready Export:** Per-segment EQ/compression/reverb tuning, `-1 dBFS` true-peak master limiting, and 256 kbps AAC audio muxed cleanly into the original video stream via FFmpeg.
 
 ## Requirements

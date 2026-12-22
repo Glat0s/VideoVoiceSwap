@@ -29,7 +29,7 @@ from videovoiceswap.models.acceleration import (
 )
 from videovoiceswap.models.manager import ProgressCallback, get_best_device
 from videovoiceswap.models.rt60 import select_active_speech_window
-from videovoiceswap.models.seed_vc import _trim_silence
+from videovoiceswap.models.seed_vc import select_vc_reference_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,7 @@ _VEVO2_REPO = "RMSnow/Vevo2"
 _WHISPER_REPO = "openai/whisper-medium"
 _SAMPLE_RATE = 24000
 _WHISPER_SR = 16000
-_MAX_PROMPT_SECONDS = 12.0
+_MAX_PROMPT_SECONDS = 15.0
 _MAX_CHUNK_SECONDS = 25.0
 _OVERLAP_SECONDS = 0.8
 
@@ -111,7 +111,11 @@ class Vevo2FMRunner:
     ) -> None:
         del f0_condition
         perf = self.config.performance
-        if self.bundle is not None and self.bundle.get("backend_state") == perf.backend:
+        if (
+            self.bundle is not None
+            and self.bundle.get("backend_state") == perf.backend
+            and self.bundle.get("bf16_state") == perf.enable_bf16
+        ):
             if progress_callback:
                 progress_callback(100, "Vevo2 FM already loaded.")
             return
@@ -245,6 +249,7 @@ class Vevo2FMRunner:
             "rmvpe": rmvpe,
             "autocast_dtype": autocast_dtype,
             "backend_state": perf.backend,
+            "bf16_state": perf.enable_bf16,
         }
         self._target_cache = None
 
@@ -369,12 +374,9 @@ class Vevo2FMRunner:
             return self._target_cache
 
         ref_wav, _ = load_audio(target_audio_path, target_sr=_SAMPLE_RATE, mono=True)
-        ref_wav = _trim_silence(ref_wav, _SAMPLE_RATE)
-        max_prompt_samples = int(_MAX_PROMPT_SECONDS * _SAMPLE_RATE)
-        if len(ref_wav) > max_prompt_samples:
-            ref_wav = select_active_speech_window(
-                ref_wav, _SAMPLE_RATE, target_duration_s=_MAX_PROMPT_SECONDS
-            )
+        ref_wav = select_vc_reference_prompt(
+            ref_wav, _SAMPLE_RATE, target_duration_s=_MAX_PROMPT_SECONDS
+        )
 
         ref_tensor_24k = torch.from_numpy(ref_wav).float().unsqueeze(0).to(self.device)
         ref_tensor_16k = self._resample_gpu(ref_tensor_24k, _SAMPLE_RATE, _WHISPER_SR)
@@ -393,6 +395,19 @@ class Vevo2FMRunner:
         return self._target_cache
 
     @torch.inference_mode()
+    def estimate_source_f0_median(self, audio_np: np.ndarray, source_sr: int) -> float | None:
+        """Estimate a single global median voiced F0 (Hz) across multiple markers."""
+        if self.bundle is None or self.bundle.get("rmvpe") is None or audio_np.size == 0:
+            return None
+        src_t = (
+            torch.from_numpy(np.ascontiguousarray(audio_np, dtype=np.float32))
+            .unsqueeze(0)
+            .to(self.device)
+        )
+        src_16k_np = self._resample_gpu(src_t, source_sr, _WHISPER_SR).squeeze(0).cpu().numpy()
+        return self._compute_median_f0(src_16k_np)
+
+    @torch.inference_mode()
     def convert_segment(
         self,
         source_wav: np.ndarray,
@@ -400,6 +415,7 @@ class Vevo2FMRunner:
         target_audio_path: str,
         params: VCParams,
         *,
+        source_f0_median_override: float | None = None,
         progress_callback: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
     ) -> tuple[int, np.ndarray]:
@@ -419,13 +435,24 @@ class Vevo2FMRunner:
             progress_callback(1, "Vevo2 FM: Analyzing target voice & pitch...")
         target = self._prepare_target(target_audio_path)
 
-        # Compute automatic pitch-shift steps + user semitone shift on a representative 30s active window
+        # Compute automatic pitch-shift steps + user semitone shift (using global median when provided)
         total_shift_steps = float(params.pitch_shift)
         if params.auto_f0_adjust and target.ref_f0_median is not None:
-            f0_window = select_active_speech_window(src_24k, _SAMPLE_RATE, target_duration_s=30.0)
-            src_t = torch.from_numpy(np.ascontiguousarray(f0_window, dtype=np.float32)).unsqueeze(0).to(self.device)
-            src_16k_win = self._resample_gpu(src_t, _SAMPLE_RATE, _WHISPER_SR).squeeze(0).cpu().numpy()
-            src_f0_median = self._compute_median_f0(src_16k_win)
+            if source_f0_median_override is not None and source_f0_median_override > 10.0:
+                src_f0_median: float | None = float(source_f0_median_override)
+            else:
+                f0_window = select_active_speech_window(
+                    src_24k, _SAMPLE_RATE, target_duration_s=30.0
+                )
+                src_t = (
+                    torch.from_numpy(np.ascontiguousarray(f0_window, dtype=np.float32))
+                    .unsqueeze(0)
+                    .to(self.device)
+                )
+                src_16k_win = (
+                    self._resample_gpu(src_t, _SAMPLE_RATE, _WHISPER_SR).squeeze(0).cpu().numpy()
+                )
+                src_f0_median = self._compute_median_f0(src_16k_win)
             if src_f0_median is not None and src_f0_median > 10.0:
                 auto_steps = round(12.0 * math.log2(target.ref_f0_median / src_f0_median))
                 if auto_steps > 12:

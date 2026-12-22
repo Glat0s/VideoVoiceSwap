@@ -19,6 +19,7 @@ from videovoiceswap.models.rt60 import (
     estimate_stereo_cdr_and_spatial,
     fast_blind_rt60_subband_frames,
     fuse_drr_and_stereo_cdr,
+    is_dry_room,
 )
 from videovoiceswap.models.speech2rir import (
     EstimatedRirResult,
@@ -203,14 +204,19 @@ def detect_acoustic_change_points(
             base_r = float(np.median(seg_rt60s)) if seg_rt60s else None
             base_d = float(np.median(seg_drrs)) if seg_drrs else None
 
+            both_dry = is_dry_room(base_d, base_r) and is_dry_room(d, r)
             rt60_shifted = (
-                r is not None
+                not both_dry
+                and r is not None
                 and base_r is not None
                 and abs(r - base_r) >= rt60_threshold_s
                 and abs(r - base_r) >= 0.22 * max(base_r, 0.15)
             )
             drr_shifted = (
-                d is not None and base_d is not None and abs(d - base_d) >= drr_threshold_db
+                not both_dry
+                and d is not None
+                and base_d is not None
+                and abs(d - base_d) >= drr_threshold_db
             )
 
             if rt60_shifted or drr_shifted:
@@ -646,7 +652,10 @@ def analyze_acoustic_trajectory(
                 if params.auto_adapt_wet_mix
                 else float(base_wet_mix)
             )
-            wet = round(max(0.04, raw_wet * wet_comp_factor), 3) if params.auto_adapt_wet_mix else raw_wet
+            if params.auto_adapt_wet_mix:
+                wet = 0.0 if raw_wet <= 0.0 else round(max(0.04, raw_wet * wet_comp_factor), 3)
+            else:
+                wet = raw_wet
             plans.append(
                 AcousticSegmentPlan(
                     start_s=seg_start,

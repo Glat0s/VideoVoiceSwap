@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import threading
 import uuid
@@ -26,7 +27,7 @@ from videovoiceswap.domain.markers import VoiceMarker
 from videovoiceswap.domain.params import DereverbMethod, SeparatorEngine, VCEngine, VCParams
 from videovoiceswap.models.clearvoice import ClearVoiceRunner
 from videovoiceswap.models.manager import LogCallback, ModelManager, ProgressCallback
-from videovoiceswap.models.rt60 import estimate_rt60_blind_array
+from videovoiceswap.models.rt60 import estimate_rt60_blind_array, estimate_speech_drr_proxy
 from videovoiceswap.models.seed_vc import SeedVCRunner
 from videovoiceswap.models.seed_vc_v2 import SeedVCV2Runner
 from videovoiceswap.models.separator import separate_vocals_and_background
@@ -230,6 +231,46 @@ def run_voice_swap_pipeline(
         replacements: list[tuple[float, float, np.ndarray]] = []
         converted_ranges: list[tuple[float, float]] = []
 
+        # Compute ONE global median voiced F0 across all marked spans for multi-marker F0 workflows
+        # (e.g., diarized speaker turns) so every turn receives the exact same pitch shift.
+        global_src_f0_median: float | None = None
+        convert_sig = inspect.signature(runner.convert_segment)
+        supports_f0_override = "source_f0_median_override" in convert_sig.parameters
+        if (
+            total_markers > 1
+            and params.auto_f0_adjust
+            and engine.supports_singing_f0
+            and supports_f0_override
+            and hasattr(runner, "estimate_source_f0_median")
+        ):
+            max_samples_budget = int(45.0 * source_sr)
+            collected: list[np.ndarray] = []
+            collected_len = 0
+            for m in effective_markers:
+                if m.duration_s < 0.12:
+                    continue
+                s_i = max(0, int(round(m.start_s * source_sr)))
+                e_i = min(base_audio.shape[0], int(round(m.end_s * source_sr)))
+                if e_i <= s_i:
+                    continue
+                take = min(e_i - s_i, max_samples_budget - collected_len)
+                if take <= 0:
+                    break
+                collected.append(base_audio[s_i : s_i + take])
+                collected_len += take
+            if collected:
+                try:
+                    global_src_f0_median = runner.estimate_source_f0_median(
+                        np.concatenate(collected), source_sr
+                    )
+                    if global_src_f0_median is not None:
+                        _log(
+                            f"Global speaker F0 reference: {global_src_f0_median:.1f} Hz across "
+                            f"{total_markers} markers (eliminates per-marker pitch jumps)."
+                        )
+                except Exception as exc:
+                    logger.debug("Global source F0 median estimation skipped: %s", exc)
+
         for idx, marker in enumerate(effective_markers):
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("Voice swap cancelled by user.")
@@ -276,6 +317,21 @@ def run_voice_swap_pipeline(
             dereverb_mode = params.resolved_dereverb_method()
             if dereverb_mode != DereverbMethod.OFF:
                 est_rt60 = estimate_rt60_blind_array(seg_audio, source_sr)
+                if est_rt60 is not None and params.source_echo_rt60_threshold < est_rt60 <= 3.5:
+                    # Confirm low DRR (< +8 dB) so close-miked audio with mild ambient noise
+                    # doesn't falsely trigger destructive echo cleanup.
+                    seg_8k = (
+                        resample_audio(seg_audio, source_sr, 8000)
+                        if source_sr != 8000
+                        else seg_audio
+                    )
+                    est_drr = estimate_speech_drr_proxy(seg_8k, fs=8000)
+                    if est_drr is not None and est_drr >= 8.0:
+                        _log(
+                            f"Seg {idx + 1}: close-miked voice detected (DRR={est_drr:+.1f}dB) -> "
+                            "skipping echo cleanup to preserve natural vocal clarity."
+                        )
+                        est_rt60 = None
                 if est_rt60 is not None and params.source_echo_rt60_threshold < est_rt60 <= 3.5:
                     se_span = seg_span * 0.15
 
@@ -361,13 +417,18 @@ def run_voice_swap_pipeline(
                     f"Seg {_i + 1}/{total_markers}: {desc}",
                 )
 
+            vc_kwargs: dict[str, Any] = {
+                "progress_callback": _seg_prog,
+                "cancel_event": cancel_event,
+            }
+            if supports_f0_override and global_src_f0_median is not None:
+                vc_kwargs["source_f0_median_override"] = global_src_f0_median
             vc_sr, full_seg = runner.convert_segment(
                 work_audio,
                 work_sr,
                 str(target_voice_path),
                 params,
-                progress_callback=_seg_prog,
-                cancel_event=cancel_event,
+                **vc_kwargs,
             )
             if vc_sr != source_sr:
                 full_seg = resample_audio(full_seg, vc_sr, source_sr)
