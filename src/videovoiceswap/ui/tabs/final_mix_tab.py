@@ -275,12 +275,13 @@ class FinalMixTab(QWidget):
 
         demucs_grid.addWidget(QLabel("Background Level:"), 2, 0)
         self.demucs_slider = QSlider(Qt.Orientation.Horizontal)
-        self.demucs_slider.setRange(0, 100)
-        self.demucs_slider.setValue(45)
+        self.demucs_slider.setRange(0, 150)
+        self.demucs_slider.setValue(100)
         self.demucs_slider.setToolTip(
-            "Balance between original background and converted voice (45% keeps ambience clear without burying speech)."
+            "Additive level for the original background music/ambience blended underneath full-volume\n"
+            "converted vocals (100% = exact original loudness; auto-skipped on clean dialogue videos)."
         )
-        self.demucs_label = QLabel("45%")
+        self.demucs_label = QLabel("100%")
         demucs_grid.addWidget(self.demucs_slider, 2, 1)
         demucs_grid.addWidget(self.demucs_label, 2, 2)
         right_layout.addWidget(demucs_group)

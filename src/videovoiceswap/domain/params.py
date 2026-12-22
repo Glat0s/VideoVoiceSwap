@@ -72,6 +72,7 @@ class QualityPreset(StrEnum):
     """One-click voice conversion quality & speed presets."""
 
     STUDIO_SINGING = "Recommended: Seed-VC v1 Singing (44.1 kHz F0)"
+    NATURAL_DIALOGUE = "Natural Dialogue Speech (Seed-VC v1 22 kHz — Classic)"
     PRO_SINGING = "Pro Singing / Loud Music (YingMusic-SVC 44.1 kHz)"
     HIGH_QUALITY = "Clean Dialogue Speech (Seed-VC v2.0 22 kHz)"
     UNIFIED_VEVO2 = "Unified Speech & Singing (Vevo2 FM 24 kHz)"
@@ -88,7 +89,21 @@ class QualityPreset(StrEnum):
                 auto_f0_adjust=True,
                 pitch_shift=0,
                 reduce_source_echo=True,
-                source_echo_rt60_threshold=0.65,
+                source_echo_rt60_threshold=0.85,
+                match_source_loudness=True,
+                isolate_vocals_before_vc=False,
+            )
+        if self == QualityPreset.NATURAL_DIALOGUE:
+            return VCParams(
+                engine=VCEngine.SEED_VC_V1_SPEECH,
+                diffusion_steps=35,
+                length_adjust=1.0,
+                inference_cfg_rate=0.70,
+                f0_condition=False,
+                auto_f0_adjust=False,
+                pitch_shift=0,
+                reduce_source_echo=True,
+                source_echo_rt60_threshold=0.85,
                 match_source_loudness=True,
                 isolate_vocals_before_vc=False,
             )
@@ -102,7 +117,7 @@ class QualityPreset(StrEnum):
                 auto_f0_adjust=True,
                 pitch_shift=0,
                 reduce_source_echo=False,
-                source_echo_rt60_threshold=0.65,
+                source_echo_rt60_threshold=0.85,
                 match_source_loudness=True,
                 isolate_vocals_before_vc=True,
             )
@@ -116,7 +131,7 @@ class QualityPreset(StrEnum):
                 auto_f0_adjust=True,
                 pitch_shift=0,
                 reduce_source_echo=False,
-                source_echo_rt60_threshold=0.65,
+                source_echo_rt60_threshold=0.85,
                 match_source_loudness=True,
             )
         if self == QualityPreset.FAST_PREVIEW:
@@ -129,7 +144,7 @@ class QualityPreset(StrEnum):
                 auto_f0_adjust=True,
                 pitch_shift=0,
                 reduce_source_echo=False,
-                source_echo_rt60_threshold=0.70,
+                source_echo_rt60_threshold=0.85,
                 match_source_loudness=True,
             )
         return VCParams(
@@ -143,7 +158,7 @@ class QualityPreset(StrEnum):
             auto_f0_adjust=True,
             pitch_shift=0,
             reduce_source_echo=True,
-            source_echo_rt60_threshold=0.65,
+            source_echo_rt60_threshold=0.85,
             match_source_loudness=True,
         )
 
@@ -198,7 +213,7 @@ class VCParams:
     pitch_shift: int = 0
     reduce_source_echo: bool = True
     dereverb_method: DereverbMethod = DereverbMethod.AUTO
-    source_echo_rt60_threshold: float = 0.65
+    source_echo_rt60_threshold: float = 0.85
     match_source_loudness: bool = True
     engine: VCEngine = VCEngine.SEED_VC_V1_SINGING
     convert_style: bool = False
@@ -256,7 +271,7 @@ class VCParams:
             pitch_shift=int(data.get("pitch_shift", 0)),
             reduce_source_echo=bool(data.get("reduce_source_echo", True)),
             dereverb_method=dereverb_method,
-            source_echo_rt60_threshold=float(data.get("source_echo_rt60_threshold", 0.65)),
+            source_echo_rt60_threshold=float(data.get("source_echo_rt60_threshold", 0.85)),
             match_source_loudness=bool(data.get("match_source_loudness", True)),
             engine=engine,
             convert_style=bool(data.get("convert_style", False)),
@@ -294,7 +309,9 @@ class DemucsParams:
     """Parameters for original background separation & preservation (BS-RoFormer / Demucs)."""
 
     enabled: bool = True
-    background_volume_ratio: float = 0.45  # 45% original ambience + 55% swapped vocals
+    background_volume_ratio: float = (
+        1.0  # Unity additive background gain (1.0 = exact original level)
+    )
     model_name: str = "htdemucs"
     separator: SeparatorEngine = SeparatorEngine.BS_ROFORMER
 
@@ -312,7 +329,7 @@ class DemucsParams:
             sep = SeparatorEngine.BS_ROFORMER
         return cls(
             enabled=bool(data.get("enabled", True)),
-            background_volume_ratio=float(data.get("background_volume_ratio", 0.45)),
+            background_volume_ratio=float(data.get("background_volume_ratio", 1.0)),
             model_name=str(data.get("model_name", "htdemucs")),
             separator=sep,
         )
@@ -329,7 +346,7 @@ class InferenceBackend(StrEnum):
     @property
     def display_name(self) -> str:
         labels = {
-            InferenceBackend.PYTORCH_FAST: "PyTorch Fast (BF16 / TF32 / FlashAttention)",
+            InferenceBackend.PYTORCH_FAST: "PyTorch Fast (FP16 / TF32 / FlashAttention)",
             InferenceBackend.TORCH_COMPILE: "PyTorch + torch.compile (Inductor)",
             InferenceBackend.ONNX_CUDA: "ONNX Runtime (CUDA EP)",
             InferenceBackend.ONNX_TENSORRT: "ONNX Runtime (TensorRT + CUDA EP)",
@@ -344,7 +361,7 @@ class PerformanceConfig:
     backend: InferenceBackend = InferenceBackend.PYTORCH_FAST
     enable_tf32: bool = True
     enable_cudnn_benchmark: bool = True
-    enable_bf16: bool = True
+    enable_bf16: bool = False
     enable_batched_cfg: bool = True
     enable_bigvgan_cuda_kernel: bool = False
     cpu_threads: int = 4
@@ -371,7 +388,7 @@ class PerformanceConfig:
             backend=backend,
             enable_tf32=bool(data.get("enable_tf32", True)),
             enable_cudnn_benchmark=bool(data.get("enable_cudnn_benchmark", True)),
-            enable_bf16=bool(data.get("enable_bf16", True)),
+            enable_bf16=bool(data.get("enable_bf16", False)),
             enable_batched_cfg=bool(data.get("enable_batched_cfg", True)),
             enable_bigvgan_cuda_kernel=bool(data.get("enable_bigvgan_cuda_kernel", False)),
             cpu_threads=max(1, int(data.get("cpu_threads", 4))),

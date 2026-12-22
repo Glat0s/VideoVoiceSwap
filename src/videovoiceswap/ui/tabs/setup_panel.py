@@ -141,8 +141,10 @@ class SetupPanel(QWidget):
         for preset in QualityPreset:
             self.quality_combo.addItem(preset.value, preset.value)
         self.quality_combo.setToolTip(
-            "• Recommended: Seed-VC v1 Singing (44.1 kHz F0): Best balance of quality, expressive pitch/singing, "
-            "and fast RTX speed (35 steps, RMVPE F0 + auto pitch alignment).\n"
+            "• Recommended: Seed-VC v1 Singing (44.1 kHz F0): Best all-round quality, expressive pitch/singing, "
+            "and fast RTX speed (35 steps, RMVPE F0 + global speaker pitch alignment).\n"
+            "• Natural Dialogue Speech (Seed-VC v1 22 kHz — Classic): Original WaveNet speech model without F0 "
+            "pitch warping — ideal for clean spoken dialogue & multi-speaker videos.\n"
             "• Pro Singing / Loud Music (YingMusic-SVC 44.1 kHz): Flow-GRPO singing VC + automatic BS-RoFormer "
             "lead-vocal isolation for songs with heavy accompaniment.\n"
             "• Clean Dialogue Speech (Seed-VC v2.0 22 kHz): Ultra-clean spoken dialogue & low accent bleed.\n"
@@ -151,7 +153,7 @@ class SetupPanel(QWidget):
         )
         self.perf_btn = QPushButton("GPU / Engine...")
         self.perf_btn.setToolTip(
-            "Configure hardware acceleration: PyTorch BF16/TF32/FlashAttention, torch.compile, "
+            "Configure hardware acceleration: PyTorch FP16/TF32/FlashAttention, torch.compile, "
             "ONNX Runtime (CUDA/TensorRT EP), BigVGAN CUDA kernel, and VRAM management."
         )
         self.auto_prefs_btn = QPushButton("Auto Options...")
@@ -168,8 +170,9 @@ class SetupPanel(QWidget):
         self.auto_clean_target_cb = QCheckBox("Auto-clean target voice noise before swapping")
         self.auto_clean_target_cb.setChecked(True)
         self.auto_clean_target_cb.setToolTip(
-            "Automatically runs ClearVoice speech enhancement on your target reference voice during "
-            "One-Click Auto Process so background noise in the reference clip does not bleed into output."
+            "Automatically runs ClearVoice speech enhancement on noisy or echoing target reference clips "
+            "during One-Click Auto Process (automatically skipped on already studio-clean target clips to "
+            "preserve full upper harmonics)."
         )
         express_layout.addWidget(self.auto_clean_target_cb)
 

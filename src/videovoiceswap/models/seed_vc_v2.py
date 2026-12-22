@@ -19,14 +19,12 @@ from videovoiceswap.audio.stitching import crossfade_arrays
 from videovoiceswap.config import AppConfig
 from videovoiceswap.domain.params import InferenceBackend, VCParams
 from videovoiceswap.models.acceleration import (
-    OnnxSessionWrapper,
     configure_torch_acceleration,
     get_autocast_dtype,
     maybe_compile_module,
 )
 from videovoiceswap.models.manager import ProgressCallback, get_best_device
-from videovoiceswap.models.rt60 import select_active_speech_window
-from videovoiceswap.models.seed_vc import _trim_silence
+from videovoiceswap.models.seed_vc import _trim_silence, select_vc_reference_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -96,13 +94,17 @@ class SeedVCV2Runner:
         if (
             self.bundle is not None
             and self.bundle.get("backend_state") == perf.backend
+            and self.bundle.get("bf16_state") == perf.enable_bf16
             and (not load_ar or self.bundle.get("ar") is not None)
         ):
             if progress_callback:
                 progress_callback(100, "Seed-VC v2.0 already loaded.")
             return
 
-        if self.bundle is not None and self.bundle.get("backend_state") != perf.backend:
+        if self.bundle is not None and (
+            self.bundle.get("backend_state") != perf.backend
+            or self.bundle.get("bf16_state") != perf.enable_bf16
+        ):
             self.unload()
 
         configure_torch_acceleration(perf)
@@ -211,20 +213,9 @@ class SeedVCV2Runner:
                 bigvgan, "nvidia/bigvgan_v2_22khz_80band_256x", perf.enable_bigvgan_cuda_kernel
             )
             bigvgan_22k = maybe_compile_module(bigvgan_22k, perf, name="BigVGAN-22k")
-
-            bigvgan_22k_onnx: OnnxSessionWrapper | None = None
             if perf.backend in (InferenceBackend.ONNX_CUDA, InferenceBackend.ONNX_TENSORRT):
-                bigvgan_22k_onnx = OnnxSessionWrapper.from_torch_model(
-                    bigvgan_22k,
-                    torch.randn(1, 80, 64),
-                    self.config.onnx_cache_dir / "bigvgan_22k.onnx",
-                    use_tensorrt=perf.backend == InferenceBackend.ONNX_TENSORRT,
-                    trt_cache_dir=self.config.tensorrt_cache_dir,
-                    trt_profile_shapes=("input:1x80x16", "input:1x80x1024", "input:1x80x3072"),
-                    dynamic_axes={
-                        "input": {0: "batch", 2: "frames"},
-                        "output": {0: "batch", 2: "samples"},
-                    },
+                logger.info(
+                    "Keeping Seed-VC v2 BigVGAN-22k vocoder in PyTorch FP32 for studio audio fidelity."
                 )
 
             sr = 22050
@@ -252,11 +243,11 @@ class SeedVCV2Runner:
                 "ar_lr": None,
                 "campplus": campplus,
                 "bigvgan_22k": bigvgan_22k,
-                "bigvgan_22k_onnx": bigvgan_22k_onnx,
                 "to_mel": to_mel,
                 "sr": sr,
                 "hop_length": hop_size,
                 "backend_state": perf.backend,
+                "bf16_state": perf.enable_bf16,
             }
             self._target_cache = None
 
@@ -352,7 +343,6 @@ class SeedVCV2Runner:
         self._resamplers.clear()
         if self.bundle is None:
             return
-        self.bundle["bigvgan_22k_onnx"] = None
         for key in ("cfm", "cfm_lr", "ce_wide", "ce_narrow", "ar", "ar_lr", "campplus", "bigvgan_22k"):
             mod = self.bundle.get(key)
             if mod is not None and hasattr(mod, "to"):
@@ -431,7 +421,7 @@ class SeedVCV2Runner:
         ref_np, _ = load_audio(target_path, target_sr=sr, mono=True)
         ref_trimmed = _trim_silence(ref_np, sr)
         ref_style_np = ref_trimmed[: sr * 25] if ref_trimmed.shape[0] > sr * 25 else ref_trimmed
-        ref_prompt_np = select_active_speech_window(ref_style_np, sr, target_duration_s=12.0)
+        ref_prompt_np = select_vc_reference_prompt(ref_style_np, sr, target_duration_s=18.0)
 
         style_t = torch.from_numpy(np.ascontiguousarray(ref_style_np, dtype=np.float32)).unsqueeze(0).to(self.device)
         style_16k = self._resample_gpu(style_t, sr, 16000)
@@ -594,7 +584,6 @@ class SeedVCV2Runner:
         processed_frames = 0
         chunks_out: list[np.ndarray] = []
         prev_overlap: np.ndarray | None = None
-        bigvgan_onnx: OnnxSessionWrapper | None = self.bundle.get("bigvgan_22k_onnx")
         bigvgan_fn = self.bundle["bigvgan_22k"]
         cfg_rates = [params.intelligibility_cfg_rate, params.inference_cfg_rate]
 
@@ -635,10 +624,7 @@ class SeedVCV2Runner:
                 )
                 vc_mel = vc_mel[:, :, target_cache.target_mel.size(-1) :]
 
-            if bigvgan_onnx is not None:
-                vc_wave = bigvgan_onnx.run_torch(vc_mel.float())[0, 0]
-            else:
-                vc_wave = bigvgan_fn(vc_mel.float())[0][0].float().cpu().numpy()
+            vc_wave = bigvgan_fn(vc_mel.float())[0][0].float().cpu().numpy()
 
             if progress_callback:
                 pct_done = min(100, int(cfm_base + (chunk_idx / max(1, num_chunks)) * cfm_span))

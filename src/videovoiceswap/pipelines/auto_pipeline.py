@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+import numpy as np
+
+from videovoiceswap.audio.io import load_audio
 from videovoiceswap.config import AppConfig
 from videovoiceswap.domain.markers import RirMarker, VoiceMarker
 from videovoiceswap.domain.params import (
@@ -14,17 +18,52 @@ from videovoiceswap.domain.params import (
     DemucsParams,
     EnvironmentPreset,
     SceneDetectParams,
+    SeparatorEngine,
     VCParams,
 )
 from videovoiceswap.models.acoustic_tracker import AcousticProfile
 from videovoiceswap.models.clearvoice import ClearVoiceRunner
 from videovoiceswap.models.manager import LogCallback, ModelManager, ProgressCallback
+from videovoiceswap.models.rt60 import estimate_rt60_blind_array
 from videovoiceswap.models.scenedetect import SCENEDETECT_AVAILABLE, detect_scene_cuts
 from videovoiceswap.models.speech2rir import Speech2RIRRunner
 from videovoiceswap.pipelines.auto_rir import run_adaptive_auto_rir_pipeline
 from videovoiceswap.pipelines.export import run_final_export_pipeline
 from videovoiceswap.pipelines.preview import PreviewResult, run_full_preview_pipeline
 from videovoiceswap.pipelines.voice_swap import VoiceSwapResult, run_voice_swap_pipeline
+
+
+def _needs_target_cleanup(target_voice_path: Path) -> tuple[bool, str]:
+    """Check whether the target clip actually has noise/echo before running ClearVoice SE.
+
+    Avoids dulling upper harmonics/air on already clean studio target clips.
+    """
+    try:
+        audio, sr = load_audio(target_voice_path, mono=True)
+        if audio.size < max(1600, int(0.2 * sr)):
+            return False, "target clip too short"
+
+        frame = max(1, int(0.025 * sr))
+        n_frames = audio.size // frame
+        if n_frames >= 8:
+            frames = audio[: n_frames * frame].reshape(n_frames, frame)
+            rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+            speech_lvl = float(np.percentile(rms, 90))
+            noise_lvl = float(np.percentile(rms, 15))
+            snr_db = 20.0 * math.log10(max(speech_lvl, 1e-6) / max(noise_lvl, 1e-6))
+        else:
+            snr_db = 30.0
+
+        est_rt60 = estimate_rt60_blind_array(audio, sr)
+        has_echo = est_rt60 is not None and est_rt60 >= 0.40
+        has_noise = snr_db < 22.0
+        if has_echo or has_noise:
+            rt_txt = f"{est_rt60:.2f}s" if est_rt60 is not None else "n/a"
+            return True, f"SNR≈{snr_db:.1f}dB, RT60≈{rt_txt}"
+        rt_txt = f"{est_rt60:.2f}s" if est_rt60 is not None else "dry"
+        return False, f"already studio-clean (SNR≈{snr_db:.1f}dB, RT60≈{rt_txt})"
+    except Exception:
+        return True, "quality check unavailable"
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,23 +118,42 @@ def run_one_click_auto_pipeline(
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("Auto pipeline cancelled by user.")
 
-    # 1. Optional target voice cleanup (0% -> 8%)
+    # 1. Optional target voice cleanup (0% -> 8%) — smartly skipped on studio-clean clips
     effective_target = target_voice_path
     if auto_clean_target and ClearVoiceRunner.is_available(config):
         _check_cancel()
-        _progress(2, "Auto 1/5: Enhancing target reference voice (ClearVoice)...")
-        cv = ClearVoiceRunner(config)
-        try:
-            cleaned_out = config.tmp_dir / f"{target_voice_path.stem}_auto_cleaned.wav"
-            effective_target = cv.enhance_file(target_voice_path, cleaned_out)
-            _log(f"Auto-cleaned target voice: {effective_target.name}")
-        except Exception as exc:
-            _log(f"Target auto-cleanup skipped ({exc}); using original target.", False)
-        finally:
-            cv.unload()
+        need_clean, reason = _needs_target_cleanup(target_voice_path)
+        if not need_clean:
+            _log(f"Target voice {reason} — skipping ClearVoice SE to preserve full vocal air.")
+        else:
+            _progress(2, "Auto 1/5: Enhancing target reference voice (ClearVoice)...")
+            cv = ClearVoiceRunner(config)
+            try:
+                cleaned_out = config.tmp_dir / f"{target_voice_path.stem}_auto_cleaned.wav"
+                effective_target = cv.enhance_file(target_voice_path, cleaned_out)
+                _log(f"Auto-cleaned target voice ({reason}): {effective_target.name}")
+            except Exception as exc:
+                _log(f"Target auto-cleanup skipped ({exc}); using original target.", False)
+            finally:
+                cv.unload()
 
     # 2. Voice Conversion (8% -> 55%)
+    # When Step 5 will run BS-RoFormer background preservation anyway, run BS-RoFormer once upfront
+    # before VC so Seed-VC, RMVPE, and Step 2 Acoustics all receive clean lead vocals AND Step 5
+    # reuses the cached background stem with zero extra runtime and zero double-background.
     _check_cancel()
+    effective_vc_params = vc_params
+    if (
+        demucs_params.enabled
+        and demucs_params.separator == SeparatorEngine.BS_ROFORMER
+        and not vc_params.isolate_vocals_before_vc
+    ):
+        effective_vc_params = replace(vc_params, isolate_vocals_before_vc=True)
+        _log(
+            "One-Click Auto: running BS-RoFormer upfront before VC (reused in Step 5 export for "
+            "clean RMVPE pitch, accurate acoustics, and zero double-background)."
+        )
+
     effective_markers = (
         list(voice_markers)
         if voice_markers
@@ -107,7 +165,7 @@ def run_one_click_auto_pipeline(
         source_audio_path=source_audio_path,
         target_voice_path=effective_target,
         markers=effective_markers,
-        params=vc_params,
+        params=effective_vc_params,
         preseparated_vocals_path=preseparated_vocals_path,
         preseparated_background_path=preseparated_background_path,
         progress_callback=lambda v, d: _progress(8 + int(v * 0.47), f"Auto 2/5 VC: {d}"),
@@ -178,6 +236,7 @@ def run_one_click_auto_pipeline(
         smooth_morphing=tracking.smooth_morphing,
         morph_crossfade_ms=tracking.morph_crossfade_ms,
         converted_voice_ranges=partial_ranges,
+        source_audio_path=source_audio_path,
         progress_callback=lambda v, d: _progress(72 + int(v * 0.08), f"Auto 4/5 Mix: {d}"),
         cancel_event=cancel_event,
     )

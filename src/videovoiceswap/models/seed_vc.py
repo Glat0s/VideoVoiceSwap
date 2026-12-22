@@ -22,13 +22,11 @@ from videovoiceswap.config import AppConfig
 from videovoiceswap.domain.params import VCParams
 from videovoiceswap.models.acceleration import (
     InferenceBackend,
-    OnnxSessionWrapper,
     configure_torch_acceleration,
     get_autocast_dtype,
     maybe_compile_module,
 )
 from videovoiceswap.models.manager import ProgressCallback, get_best_device
-from videovoiceswap.models.rt60 import select_active_speech_window
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +57,49 @@ def _trim_silence(
     start = max(0, int(active[0]) * frame - pad)
     end = min(audio.size, int(active[-1] + 1) * frame + pad)
     return audio[start:end]
+
+
+def select_vc_reference_prompt(
+    audio: np.ndarray,
+    sr: int,
+    *,
+    target_duration_s: float = 18.0,
+    fade_ms: float = 15.0,
+) -> np.ndarray:
+    """Prepare a clean, pause-aligned target voice prompt without mid-word boundary cuts.
+
+    Unlike BlindRT60's loudest-RMS window selector (which favors shouts/mic pops and hard-cuts
+    mid-phoneme), this trims leading/trailing dead air, keeps up to ``target_duration_s`` from the
+    natural start of the clip, snaps the cutoff to the quietest 30 ms inter-word valley within
+    ``±1.5 s`` of the target duration, and applies a gentle raised-cosine edge fade.
+    """
+    trimmed = _trim_silence(np.asarray(audio, dtype=np.float32), sr)
+    if trimmed.size == 0 or sr <= 0:
+        return trimmed
+
+    target_samples = int(round(target_duration_s * sr))
+    if trimmed.size <= target_samples or target_samples <= 0:
+        out = trimmed.copy()
+    else:
+        # Search ±1.5s around target_samples for the quietest 30 ms pause valley
+        win = max(1, int(round(0.030 * sr)))
+        search_lo = max(int(round(0.5 * target_samples)), target_samples - int(round(1.5 * sr)))
+        search_hi = min(trimmed.size, target_samples + int(round(1.5 * sr)))
+        cut = target_samples
+        if search_hi - search_lo > win * 2:
+            region = trimmed[search_lo:search_hi].astype(np.float64)
+            cs = np.concatenate(([0.0], np.cumsum(region * region)))
+            win_e = cs[win:] - cs[:-win]
+            best_rel = int(np.argmin(win_e))
+            cut = search_lo + best_rel + win // 2
+        out = trimmed[:cut].copy()
+
+    fade_samples = min(int(round((fade_ms / 1000.0) * sr)), out.size // 4)
+    if fade_samples > 1:
+        t = np.linspace(0.0, np.pi / 2.0, fade_samples, dtype=np.float32)
+        out[:fade_samples] *= np.sin(t) ** 2
+        out[-fade_samples:] *= np.cos(t) ** 2
+    return np.ascontiguousarray(out, dtype=np.float32)
 
 
 def _download_hf(
@@ -233,6 +274,7 @@ class SeedVCRunner:
             self.bundle is not None
             and self.bundle.get("f0_condition_state") == f0_condition
             and self.bundle.get("backend_state") == perf.backend
+            and self.bundle.get("bf16_state") == perf.enable_bf16
         ):
             if progress_callback:
                 progress_callback(100, "Seed-VC models already loaded.")
@@ -262,8 +304,6 @@ class SeedVCRunner:
         to_mel_f0 = None
         bigvgan_22k = None
         bigvgan_44k = None
-        bigvgan_22k_onnx: OnnxSessionWrapper | None = None
-        bigvgan_44k_onnx: OnnxSessionWrapper | None = None
         sr = 22050
         hop_length = 256
         sr_f0 = 44100
@@ -316,22 +356,13 @@ class SeedVCRunner:
                 bigvgan, "nvidia/bigvgan_v2_22khz_80band_256x", perf.enable_bigvgan_cuda_kernel
             )
             bigvgan_22k = maybe_compile_module(bigvgan_22k, perf, name="BigVGAN-22k")
-
             if perf.backend in (InferenceBackend.ONNX_CUDA, InferenceBackend.ONNX_TENSORRT):
-                bigvgan_22k_onnx = OnnxSessionWrapper.from_torch_model(
-                    bigvgan_22k,
-                    torch.randn(1, 80, 64),
-                    self.config.onnx_cache_dir / "bigvgan_22k.onnx",
-                    use_tensorrt=perf.backend == InferenceBackend.ONNX_TENSORRT,
-                    trt_cache_dir=self.config.tensorrt_cache_dir,
-                    trt_profile_shapes=("input:1x80x16", "input:1x80x1024", "input:1x80x3072"),
-                    dynamic_axes={
-                        "input": {0: "batch", 2: "frames"},
-                        "output": {0: "batch", 2: "samples"},
-                    },
+                # BigVGAN v2 SnakeBeta activations suffer severe wideband distortion in FP16 TRT
+                # (13-17 dB SNR) and PyTorch FP32 (+TF32) already outperforms ORT CUDA EP.
+                logger.info(
+                    "Keeping BigVGAN-22k vocoder in PyTorch FP32 for studio audio fidelity "
+                    "(avoids TensorRT FP16 SnakeBeta distortion)."
                 )
-                if bigvgan_22k_onnx is not None:
-                    bigvgan_22k.to("cpu")
 
             mel_args = {
                 "n_fft": cfg["preprocess_params"]["spect_params"]["n_fft"],
@@ -410,22 +441,11 @@ class SeedVCRunner:
                 bigvgan, "nvidia/bigvgan_v2_44khz_128band_512x", perf.enable_bigvgan_cuda_kernel
             )
             bigvgan_44k = maybe_compile_module(bigvgan_44k, perf, name="BigVGAN-44k")
-
             if perf.backend in (InferenceBackend.ONNX_CUDA, InferenceBackend.ONNX_TENSORRT):
-                bigvgan_44k_onnx = OnnxSessionWrapper.from_torch_model(
-                    bigvgan_44k,
-                    torch.randn(1, 128, 64),
-                    self.config.onnx_cache_dir / "bigvgan_44k.onnx",
-                    use_tensorrt=perf.backend == InferenceBackend.ONNX_TENSORRT,
-                    trt_cache_dir=self.config.tensorrt_cache_dir,
-                    trt_profile_shapes=("input:1x128x16", "input:1x128x1024", "input:1x128x3072"),
-                    dynamic_axes={
-                        "input": {0: "batch", 2: "frames"},
-                        "output": {0: "batch", 2: "samples"},
-                    },
+                logger.info(
+                    "Keeping BigVGAN-44k vocoder in PyTorch FP32 for studio audio fidelity "
+                    "(avoids TensorRT FP16 SnakeBeta distortion)."
                 )
-                if bigvgan_44k_onnx is not None:
-                    bigvgan_44k.to("cpu")
 
         if progress_callback:
             progress_callback(68, "Loading CAMPPlus speaker encoder...")
@@ -455,8 +475,6 @@ class SeedVCRunner:
             "campplus_model": campplus,
             "bigvgan_model": bigvgan_22k,
             "bigvgan_44k_model": bigvgan_44k,
-            "bigvgan_22k_onnx": bigvgan_22k_onnx,
-            "bigvgan_44k_onnx": bigvgan_44k_onnx,
             "whisper_model": whisper_model,
             "whisper_feature_extractor": whisper_fe,
             "rmvpe": rmvpe,
@@ -466,6 +484,7 @@ class SeedVCRunner:
             "hop_length": hop_f0 if f0_condition else hop_length,
             "f0_condition_state": f0_condition,
             "backend_state": perf.backend,
+            "bf16_state": perf.enable_bf16,
         }
         self._target_cache = None
         if progress_callback:
@@ -537,9 +556,9 @@ class SeedVCRunner:
         ref_trimmed = _trim_silence(ref_np, sr_vc)
         # Use up to 25s of trimmed clean speech for rich CAMPPlus speaker timbre embedding
         ref_style_np = ref_trimmed[: sr_vc * 25] if ref_trimmed.shape[0] > sr_vc * 25 else ref_trimmed
-        # Select the best 12s active-speech window for the DiT acoustic prompt:
-        # leaves >=18s of source audio per 30s DiT context (up to 3x fewer chunks + cleaner seams!)
-        ref_prompt_np = select_active_speech_window(ref_style_np, sr_vc, target_duration_s=12.0)
+        # Keep up to 18s of pause-aligned natural speech for the DiT acoustic prompt (restores
+        # full target timbre coverage with zero mid-word cuts while leaving 12s source context).
+        ref_prompt_np = select_vc_reference_prompt(ref_style_np, sr_vc, target_duration_s=18.0)
 
         ref_style_tensor = torch.from_numpy(
             np.ascontiguousarray(ref_style_np, dtype=np.float32)
@@ -586,6 +605,23 @@ class SeedVCRunner:
         return self._target_cache
 
     @torch.inference_mode()
+    def estimate_source_f0_median(self, audio_np: np.ndarray, source_sr: int) -> float | None:
+        """Estimate a single global median voiced F0 (Hz) across multiple markers."""
+        if self.bundle is None or self.bundle.get("rmvpe") is None or audio_np.size == 0:
+            return None
+        src_t = (
+            torch.from_numpy(np.ascontiguousarray(audio_np, dtype=np.float32))
+            .unsqueeze(0)
+            .to(self.device)
+        )
+        src_16k = self._resample_gpu(src_t, source_sr, 16000)
+        f0_np = self.bundle["rmvpe"].infer_from_audio(src_16k[0].cpu().numpy(), thred=0.03)
+        voiced = f0_np[f0_np > 1.0]
+        if voiced.size < 15:
+            return None
+        return float(np.median(voiced))
+
+    @torch.inference_mode()
     def convert_segment(
         self,
         source_audio_np: np.ndarray,
@@ -593,6 +629,7 @@ class SeedVCRunner:
         target_path: str,
         params: VCParams,
         *,
+        source_f0_median_override: float | None = None,
         progress_callback: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
     ) -> tuple[int, np.ndarray]:
@@ -641,10 +678,27 @@ class SeedVCRunner:
             if params.auto_f0_adjust and target_cache.f0_ori is not None:
                 voiced_ori = target_cache.f0_ori[target_cache.f0_ori > 1]
                 voiced_alt = f0_alt[f0_alt > 1]
-                if voiced_ori.numel() > 0 and voiced_alt.numel() > 0:
+                if voiced_ori.numel() > 0:
                     med_ori = torch.median(torch.log(voiced_ori + 1e-5))
-                    med_alt = torch.median(torch.log(voiced_alt + 1e-5))
-                    log_f0_alt[f0_alt > 1] = log_f0_alt[f0_alt > 1] - med_alt + med_ori
+                    med_alt: torch.Tensor | None = None
+                    if (
+                        source_f0_median_override is not None
+                        and source_f0_median_override > 1.0
+                    ):
+                        med_alt = torch.log(
+                            torch.tensor(
+                                float(source_f0_median_override),
+                                device=self.device,
+                                dtype=torch.float32,
+                            )
+                            + 1e-5
+                        )
+                    elif voiced_alt.numel() >= 15:
+                        med_alt = torch.median(torch.log(voiced_alt + 1e-5))
+                    if med_alt is not None and voiced_alt.numel() > 0:
+                        # Clamp automatic shift to +-12 semitones to prevent octave outlier distortion
+                        delta_log = torch.clamp(med_ori - med_alt, -0.6931472, 0.6931472)
+                        log_f0_alt[f0_alt > 1] = log_f0_alt[f0_alt > 1] + delta_log
             shifted_f0_alt = torch.exp(log_f0_alt)
             if params.pitch_shift != 0:
                 shifted_f0_alt[f0_alt > 1] = adjust_f0_semitones(
@@ -675,11 +729,6 @@ class SeedVCRunner:
         perf = self.config.performance
         amp_dtype = get_autocast_dtype(self.device, perf)
         use_amp = self.device.type == "cuda"
-        bigvgan_onnx: OnnxSessionWrapper | None = (
-            self.bundle.get("bigvgan_44k_onnx")
-            if params.f0_condition
-            else self.bundle.get("bigvgan_22k_onnx")
-        )
 
         chunk_idx = 0
         while processed_frames < total_frames:
@@ -720,12 +769,9 @@ class SeedVCRunner:
                 )
                 vc_mel = vc_mel[:, :, target_cache.mel2.size(-1) :]
 
-            if bigvgan_onnx is not None:
-                vc_wave = bigvgan_onnx.run_torch(vc_mel.float())[0, 0]
-            else:
-                # Run BigVGAN vocoder in FP32 (+TF32) for maximum fidelity and compatibility
-                # with both PyTorch Conv1d and fused anti-aliased CUDA kernels.
-                vc_wave = bigvgan_fn(vc_mel.float())[0][0].float().cpu().numpy()
+            # Run BigVGAN vocoder strictly in PyTorch FP32 (+TF32) for studio fidelity and
+            # compatibility with both PyTorch Conv1d and fused anti-aliased CUDA kernels.
+            vc_wave = bigvgan_fn(vc_mel.float())[0][0].float().cpu().numpy()
 
             if progress_callback:
                 pct = int((chunk_idx / num_chunks) * 100)

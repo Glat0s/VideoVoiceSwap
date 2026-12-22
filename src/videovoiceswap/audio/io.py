@@ -225,3 +225,91 @@ def mix_audio_files(
         a2 = resample_audio(a2, sr2, sr1)
     mixed = mix_audio_arrays(a1, a2, volume_ratio_audio1)
     return save_audio(output_path, mixed, sr1)
+
+
+def _align_stem_channels(
+    a1: np.ndarray,
+    a2: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Broadcast mono/stereo shapes so two audio arrays share channel layout."""
+    if a1.ndim == 1 and a2.ndim == 2:
+        a1 = np.repeat(a1[:, np.newaxis], a2.shape[1], axis=1)
+    elif a2.ndim == 1 and a1.ndim == 2:
+        a2 = np.repeat(a2[:, np.newaxis], a1.shape[1], axis=1)
+    elif a1.ndim == 2 and a2.ndim == 2 and a1.shape[1] != a2.shape[1]:
+        if a1.shape[1] == 1:
+            a1 = np.repeat(a1, a2.shape[1], axis=1)
+        elif a2.shape[1] == 1:
+            a2 = np.repeat(a2, a1.shape[1], axis=1)
+        else:
+            a1 = np.mean(a1, axis=1)
+            a2 = np.mean(a2, axis=1)
+    return a1, a2
+
+
+def mix_stems_additive(
+    vocals: np.ndarray,
+    background: np.ndarray,
+    background_gain: float = 1.0,
+    *,
+    skip_if_bg_below_db: float | None = -30.0,
+) -> tuple[np.ndarray, bool]:
+    """Recombine converted vocals with separated background at unity vocal loudness.
+
+    Because BS-RoFormer/Demucs decompose ``original = vocals + background``, true unity-loudness
+    recombination is additive (``vocals + background_gain * background``) rather than weighted
+    crossfading (which attenuates clean vocals by -5 dB).
+
+    When ``skip_if_bg_below_db`` is set and background energy is negligible relative to vocals
+    (e.g., clean speech/podcast with no music or ambience), skips adding separator residual noise
+    and returns ``(vocals_aligned, False)``.
+    """
+    voc = np.asarray(vocals, dtype=np.float32)
+    bg = np.asarray(background, dtype=np.float32)
+    voc, bg = _align_stem_channels(voc, bg)
+
+    min_len = min(voc.shape[0], bg.shape[0])
+    if min_len == 0:
+        return voc[:min_len].astype(np.float32, copy=False), False
+
+    voc_sl = voc[:min_len]
+    bg_sl = bg[:min_len]
+    gain = max(0.0, float(background_gain))
+    if gain <= 1e-4:
+        return voc_sl.astype(np.float32, copy=False), False
+
+    if skip_if_bg_below_db is not None:
+        voc_rms = float(np.sqrt(np.mean(voc_sl * voc_sl)))
+        bg_rms = float(np.sqrt(np.mean(bg_sl * bg_sl)))
+        if voc_rms > 1e-5:
+            rel_db = 20.0 * math.log10(max(bg_rms, 1e-12) / voc_rms)
+            if rel_db < float(skip_if_bg_below_db):
+                return voc_sl.astype(np.float32, copy=False), False
+
+    mixed = voc_sl + bg_sl * gain
+    peak = float(np.max(np.abs(mixed))) if mixed.size > 0 else 0.0
+    if peak > 1.0:
+        mixed = mixed / peak
+    return mixed.astype(np.float32, copy=False), True
+
+
+def mix_stem_files_additive(
+    vocals_path: Path | str,
+    background_path: Path | str,
+    output_path: Path | str,
+    background_gain: float = 1.0,
+    *,
+    skip_if_bg_below_db: float | None = -30.0,
+) -> tuple[Path, bool]:
+    """Load, align sample rates/channels, additively blend stems at unity vocal loudness, and save."""
+    voc, sr_v = load_audio(vocals_path, mono=False)
+    bg, sr_b = load_audio(background_path, mono=False)
+    if sr_b != sr_v:
+        bg = resample_audio(bg, sr_b, sr_v)
+    mixed, applied = mix_stems_additive(
+        voc,
+        bg,
+        background_gain=background_gain,
+        skip_if_bg_below_db=skip_if_bg_below_db,
+    )
+    return save_audio(output_path, mixed, sr_v), applied

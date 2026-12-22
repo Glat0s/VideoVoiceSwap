@@ -479,9 +479,9 @@ class SwapTab(QWidget):
 
         thr_row = QHBoxLayout()
         thr_row.addWidget(QLabel("Echo Cleanup RT60 Threshold (s):"))
-        self.echo_rt60_edit = QLineEdit("0.65")
+        self.echo_rt60_edit = QLineEdit("0.85")
         self.echo_rt60_edit.setToolTip(
-            "Segments with estimated RT60 above this value (default: 0.65s) get pre-cleaned."
+            "Segments with genuine reverberation above this RT60 (default: 0.85s and DRR < +8 dB) get pre-cleaned."
         )
         thr_row.addWidget(self.echo_rt60_edit)
 

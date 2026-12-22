@@ -248,6 +248,7 @@ class OnnxSessionWrapper:
         onnx_path: Path,
         *,
         use_tensorrt: bool = False,
+        enable_fp16: bool = True,
         trt_cache_dir: Path | None = None,
         trt_profile_shapes: tuple[str, str, str] | None = None,
         dynamic_axes: dict[str, dict[int, str]] | None = None,
@@ -298,11 +299,13 @@ class OnnxSessionWrapper:
         if use_tensorrt and trt_ep is not None:
             if _is_tensorrt_runtime_available():
                 trt_opts: dict[str, Any] = {
-                    "trt_fp16_enable": True,
+                    "trt_fp16_enable": bool(enable_fp16),
                     "trt_builder_optimization_level": 3,
                 }
                 if trt_cache_dir is not None:
-                    model_engine_dir = trt_cache_dir / onnx_path.stem
+                    # Separate FP32 vs FP16 engine caches so legacy FP16 engines are never reused
+                    cache_name = onnx_path.stem if enable_fp16 else f"{onnx_path.stem}_fp32"
+                    model_engine_dir = trt_cache_dir / cache_name
                     model_engine_dir.mkdir(parents=True, exist_ok=True)
                     trt_opts["trt_engine_cache_enable"] = True
                     trt_opts["trt_engine_cache_path"] = str(model_engine_dir)
@@ -310,7 +313,8 @@ class OnnxSessionWrapper:
                     trt_opts["trt_timing_cache_path"] = str(trt_cache_dir)
                     if not any(model_engine_dir.glob("*.engine")):
                         logger.info(
-                            "Building permanent TensorRT FP16 engine for %s (one-time; cached in %s)...",
+                            "Building permanent TensorRT %s engine for %s (one-time; cached in %s)...",
+                            "FP16" if enable_fp16 else "FP32",
                             onnx_path.name,
                             model_engine_dir,
                         )

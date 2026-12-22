@@ -270,6 +270,16 @@ class MainWindow(QMainWindow):
         raw_perf = self.settings.value("performance_config", None)
         if isinstance(raw_perf, dict):
             self.config.performance = PerformanceConfig.from_dict(raw_perf)
+            # One-time migration for upgrades from v0.3-v0.5 where BF16 was saved as default:
+            # restore higher-precision FP16 unless the user explicitly re-enables BF16 later.
+            migrated = self.settings.value("perf_fp16_default_migrated", False)
+            if isinstance(migrated, str):
+                migrated = migrated.lower() in ("true", "1", "yes")
+            if not migrated and self.config.performance.enable_bf16:
+                self.config.performance.enable_bf16 = False
+                self.settings.setValue("performance_config", self.config.performance.to_dict())
+            if not migrated:
+                self.settings.setValue("perf_fp16_default_migrated", True)
         raw_auto = self.settings.value("automation_config", None)
         if isinstance(raw_auto, dict):
             self.config.automation = AutomationConfig.from_dict(raw_auto)

@@ -17,7 +17,7 @@ from videovoiceswap.audio.effects import (
 )
 from videovoiceswap.audio.io import (
     load_audio,
-    mix_audio_files,
+    mix_stem_files_additive,
     mux_audio_into_video,
     resample_audio,
     save_audio,
@@ -100,8 +100,15 @@ def run_final_export_pipeline(
         )
 
     if partial_mask and converted_voice_ranges:
+        # Preserve original stereo audio outside converted ranges even when BG mixing is disabled!
+        orig_src_for_mask = base_audio
+        if source_audio_path.exists():
+            orig_loaded, orig_sr = load_audio(source_audio_path, mono=False)
+            if orig_sr != sr:
+                orig_loaded = resample_audio(orig_loaded, orig_sr, sr)
+            orig_src_for_mask = orig_loaded
         rendered = mask_audio_to_ranges(
-            rendered, base_audio, sr, converted_voice_ranges, crossfade_ms=25.0
+            rendered, orig_src_for_mask, sr, converted_voice_ranges, crossfade_ms=25.0
         )
 
     rendered = apply_master_limiter(rendered, sr, ceiling_db=-1.0)
@@ -140,16 +147,22 @@ def run_final_export_pipeline(
                     cancel_event=cancel_event,
                 )
             mixed_path = config.tmp_dir / f"{input_video_path.stem}_sep_mixed.wav"
-            _progress(78, "Mixing original background with converted vocals...")
-            mix_audio_files(
-                bg_path,
+            _progress(78, "Mixing original background with converted vocals (unity gain)...")
+            _, bg_applied = mix_stem_files_additive(
                 audio_for_mux,
+                bg_path,
                 mixed_path,
-                volume_ratio_audio1=demucs_params.background_volume_ratio,
+                background_gain=demucs_params.background_volume_ratio,
+                skip_if_bg_below_db=-30.0,
             )
+            if not bg_applied:
+                _log(
+                    "Clean dialogue detected (negligible background stem < -30 dB); "
+                    "keeping pristine unity-volume vocals."
+                )
             mix_arr, mix_sr = load_audio(mixed_path, mono=False)
             # When only partial markers were swapped on the full mix, preserve untouched original
-            # audio outside converted markers so unswapped speakers never get double background!
+            # stereo audio outside converted markers so unswapped speakers never get double background!
             if partial_mask and converted_voice_ranges:
                 orig_src, orig_sr = load_audio(source_audio_path, mono=False)
                 if orig_sr != mix_sr:

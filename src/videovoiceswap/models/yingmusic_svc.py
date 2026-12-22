@@ -21,14 +21,16 @@ from videovoiceswap.audio.stitching import crossfade_arrays
 from videovoiceswap.config import AppConfig
 from videovoiceswap.domain.params import InferenceBackend, VCParams
 from videovoiceswap.models.acceleration import (
-    OnnxSessionWrapper,
     configure_torch_acceleration,
     get_autocast_dtype,
     maybe_compile_module,
 )
 from videovoiceswap.models.manager import ProgressCallback, get_best_device
-from videovoiceswap.models.rt60 import select_active_speech_window
-from videovoiceswap.models.seed_vc import _trim_silence, extract_whisper_features
+from videovoiceswap.models.seed_vc import (
+    _trim_silence,
+    extract_whisper_features,
+    select_vc_reference_prompt,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +82,11 @@ class YingMusicSVCRunner:
     ) -> None:
         del f0_condition
         perf = self.config.performance
-        if self.bundle is not None and self.bundle.get("backend_state") == perf.backend:
+        if (
+            self.bundle is not None
+            and self.bundle.get("backend_state") == perf.backend
+            and self.bundle.get("bf16_state") == perf.enable_bf16
+        ):
             if progress_callback:
                 progress_callback(100, "YingMusic-SVC already loaded.")
             return
@@ -170,20 +176,9 @@ class YingMusicSVCRunner:
             bigvgan, "nvidia/bigvgan_v2_44khz_128band_512x", perf.enable_bigvgan_cuda_kernel
         )
         bigvgan_44k = maybe_compile_module(bigvgan_44k, perf, name="BigVGAN-44k")
-
-        bigvgan_44k_onnx: OnnxSessionWrapper | None = None
         if perf.backend in (InferenceBackend.ONNX_CUDA, InferenceBackend.ONNX_TENSORRT):
-            bigvgan_44k_onnx = OnnxSessionWrapper.from_torch_model(
-                bigvgan_44k,
-                torch.randn(1, 128, 64),
-                self.config.onnx_cache_dir / "bigvgan_44k.onnx",
-                use_tensorrt=perf.backend == InferenceBackend.ONNX_TENSORRT,
-                trt_cache_dir=self.config.tensorrt_cache_dir,
-                trt_profile_shapes=("input:1x128x16", "input:1x128x1024", "input:1x128x3072"),
-                dynamic_axes={
-                    "input": {0: "batch", 2: "frames"},
-                    "output": {0: "batch", 2: "samples"},
-                },
+            logger.info(
+                "Keeping YingMusic BigVGAN-44k vocoder in PyTorch FP32 for studio audio fidelity."
             )
 
         if progress_callback:
@@ -220,7 +215,6 @@ class YingMusicSVCRunner:
             "campplus": campplus,
             "rmvpe": rmvpe,
             "bigvgan_44k": bigvgan_44k,
-            "bigvgan_44k_onnx": bigvgan_44k_onnx,
             "whisper_model": whisper_model,
             "whisper_fe": whisper_fe,
             "to_mel": to_mel,
@@ -228,6 +222,7 @@ class YingMusicSVCRunner:
             "hop_length": hop_length,
             "use_style_residual": use_style_residual,
             "backend_state": perf.backend,
+            "bf16_state": perf.enable_bf16,
         }
         self._target_cache = None
         if progress_callback:
@@ -259,7 +254,6 @@ class YingMusicSVCRunner:
                         sub.to("cpu")
                     except Exception:
                         pass
-        self.bundle["bigvgan_44k_onnx"] = None
         for key in ("campplus", "bigvgan_44k", "whisper_model", "rmvpe"):
             mod = self.bundle.get(key)
             if mod is not None and hasattr(mod, "to"):
@@ -283,7 +277,7 @@ class YingMusicSVCRunner:
         ref_np, _ = load_audio(target_path, target_sr=sr, mono=True)
         ref_trimmed = _trim_silence(ref_np, sr)
         ref_style_np = ref_trimmed[: sr * 25] if ref_trimmed.shape[0] > sr * 25 else ref_trimmed
-        ref_prompt_np = select_active_speech_window(ref_style_np, sr, target_duration_s=12.0)
+        ref_prompt_np = select_vc_reference_prompt(ref_style_np, sr, target_duration_s=18.0)
 
         style_t = torch.from_numpy(np.ascontiguousarray(ref_style_np, dtype=np.float32)).unsqueeze(0).to(self.device)
         style_16k = self._resample_gpu(style_t, sr, 16000)
@@ -325,6 +319,23 @@ class YingMusicSVCRunner:
         return self._target_cache
 
     @torch.inference_mode()
+    def estimate_source_f0_median(self, audio_np: np.ndarray, source_sr: int) -> float | None:
+        """Estimate a single global median voiced F0 (Hz) across multiple markers."""
+        if self.bundle is None or self.bundle.get("rmvpe") is None or audio_np.size == 0:
+            return None
+        src_t = (
+            torch.from_numpy(np.ascontiguousarray(audio_np, dtype=np.float32))
+            .unsqueeze(0)
+            .to(self.device)
+        )
+        src_16k = self._resample_gpu(src_t, source_sr, 16000)
+        f0_np = self.bundle["rmvpe"].infer_from_audio(src_16k[0].cpu().numpy(), thred=0.03)
+        voiced = f0_np[f0_np > 1.0]
+        if voiced.size < 15:
+            return None
+        return float(np.median(voiced))
+
+    @torch.inference_mode()
     def convert_segment(
         self,
         source_audio_np: np.ndarray,
@@ -332,6 +343,7 @@ class YingMusicSVCRunner:
         target_path: str,
         params: VCParams,
         *,
+        source_f0_median_override: float | None = None,
         progress_callback: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
     ) -> tuple[int, np.ndarray]:
@@ -369,9 +381,14 @@ class YingMusicSVCRunner:
             progress_callback(8, "YingMusic-SVC: Extracting pitch contour (RMVPE)...")
         f0_alt_np = self.bundle["rmvpe"].infer_from_audio(src_16k[0].cpu().numpy(), thred=0.03)
         f0_alt = torch.from_numpy(f0_alt_np).to(self.device)[None]
+        voiced_src_ref = (
+            torch.tensor([float(source_f0_median_override)], device=self.device, dtype=torch.float32)
+            if source_f0_median_override is not None and source_f0_median_override > 1.0
+            else f0_alt[f0_alt > 1]
+        )
         shifted_f0, _shift = preprocess_yingmusic_f0(
             target_cache.f0_ori[target_cache.f0_ori > 1],
-            f0_alt[f0_alt > 1],
+            voiced_src_ref,
             f0_alt,
             auto_adjust=params.auto_f0_adjust,
             manual_semitones=params.pitch_shift,
@@ -406,7 +423,6 @@ class YingMusicSVCRunner:
         perf = self.config.performance
         amp_dtype = get_autocast_dtype(self.device, perf)
         use_amp = self.device.type == "cuda"
-        bigvgan_onnx: OnnxSessionWrapper | None = self.bundle.get("bigvgan_44k_onnx")
         bigvgan_fn = self.bundle["bigvgan_44k"]
 
         chunk_idx = 0
@@ -453,10 +469,7 @@ class YingMusicSVCRunner:
                 )
                 vc_mel = vc_mel[:, :, target_cache.mel2.size(-1) :]
 
-            if bigvgan_onnx is not None:
-                vc_wave = bigvgan_onnx.run_torch(vc_mel.float())[0, 0]
-            else:
-                vc_wave = bigvgan_fn(vc_mel.float())[0][0].float().cpu().numpy()
+            vc_wave = bigvgan_fn(vc_mel.float())[0][0].float().cpu().numpy()
 
             if progress_callback:
                 progress_callback(
